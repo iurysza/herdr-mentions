@@ -1,5 +1,6 @@
 // Mentions: files and URLs the focused Pi agent touched or mentioned.
-// Session file comes from the `pi.session` hc label (set by pi-herdr-attention), with a start-time fallback.
+// Session file comes from the `pi.session.file` hc label (set by pi-herdr-attention), with a start-time fallback.
+// Older pi-herdr-attention wrote the path to `pi.session`, which now holds the session name.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
 import { focused, agents, hc, exec, home, appHome, theme, run, checking, closeOverlay, props, nextCommand } from "herdr";
@@ -14,8 +15,9 @@ async function resolveSession(terminal) {
   const r = await hc(["get", terminal, "--json"]);
   if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
   const info = JSON.parse(r.stdout);
-  const labeled = info.labels?.["pi.session"];
-  if (labeled) return { cwd: info.cwd, pid: info.foreground?.pid, file: labeled, how: "pi.session label" };
+  const legacy = info.labels?.["pi.session"];
+  const labeled = info.labels?.["pi.session.file"] || (legacy?.startsWith("/") ? legacy : "");
+  if (labeled) return { cwd: info.cwd, pid: info.foreground?.pid, file: labeled, how: "pi.session.file label" };
   const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
   const pid = info.foreground?.pid, cwd = info.cwd;
   const i = argv.indexOf("--session");
