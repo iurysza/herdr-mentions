@@ -178,7 +178,7 @@ export function buildView(data, { view = "turn", q = "", opened = {}, sel = null
   const hit = (x) => !needle || [x.name, x.dir, roots[x.root].label, roots[x.root].tag, x.url ?? ""].join(" ").toLowerCase().includes(needle);
   let groups;
   if (view === "turn") {
-    groups = [...data.turns].sort((a, b) => b.ts - a.ts).map((t) => ({
+    groups = [...data.turns].sort((a, b) => a.ts - b.ts).map((t) => ({
       id: t.id, title: t.time, sub: t.label, path: t.full,
       // Written first, then read, then the rest; the newest first inside each.
       items: byTime.filter((x) => x.turn === t.id && hit(x)).sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank).map((x) => ({ ...x, id: `${t.id}|${x.fk}`, n: 1 })),

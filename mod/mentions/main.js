@@ -2,7 +2,7 @@
 // Session file comes from the `pi.session` hc label (set by pi-herdr-attention), with a start-time fallback.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
-import { focused, spaces, agents, hc, exec, home, appHome, theme, run, checking, closeOverlay, props, nextCommand } from "herdr";
+import { focused, agents, hc, exec, home, appHome, theme, run, checking, closeOverlay, props, nextCommand } from "herdr";
 
 import { baseName, buildView, clock, keepExisting, parseSession, pickRow, softPaths, stepKey } from "./model.js";
 
@@ -115,7 +115,7 @@ function listItems(rows) {
 
 export default class Mentions extends View {
   init(p, cx) {
-    this.last = this.lastPane = this.lastSpace = null;
+    this.last = this.lastPane = null;
     this.state = {};
     this.ui = freshUI();
     this.copied = false;
@@ -152,7 +152,6 @@ export default class Mentions extends View {
     if (f?.terminal && isAgent(f.terminal)) {
       this.last = f.terminal;
       this.lastPane = f.pane;
-      this.lastSpace = f.space;
     }
   }
 
@@ -288,13 +287,9 @@ export default class Mentions extends View {
       return true;
     }
     if (key === "enter") {
-      const folder = spaces().find(s => s.id === this.lastSpace)?.folder || this.state.data?.cwd;
-      const prefix = folder ? folder.replace(/\/$/, "") + "/" : null;
       if (r.isUrl) exec("open", [r.url]);
-      else if (prefix && r.path.startsWith(prefix) && r.path.length > prefix.length) run(`t3-files.open:${r.path.slice(prefix.length)}`);
-      else if (r.isImg) exec("open", [r.path]);
-      else this.nvim(r);
-    } else if (key === "v" && !r.isUrl && !r.isImg) this.nvim(r);
+      else run(`t3-files.open:${r.path}`);
+    } else if (key === "e" && !r.isUrl && !r.isImg) this.nvim(r);
     else if (key === "o" && !r.isUrl) exec("open", ["-R", r.path]);
     else if (key === "y") {
       cx.write_to_clipboard(r.url ?? r.path);
@@ -420,7 +415,7 @@ export default class Mentions extends View {
       .child(div().w_full().min_w(0).whitespace_normal().text_color(t.muted).child(d.path))
       .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step into the group"]]) :
         h_flex().flex_wrap().items_center().gap(5).child(action("Open", "enter", "↵"))
-          .when(!d.isUrl && !d.isImg, el => el.child(action("Neovim", "v")))
+          .when(!d.isUrl && !d.isImg, el => el.child(action("Neovim", "e")))
           .when(!d.isUrl, el => el.child(action("Reveal", "o")))
           .child(action(this.copied ? "Copied" : "Copy path", "y"))
           .when(d.isM, el => el.child(action("Diff", "d")))));

@@ -117,22 +117,25 @@ check("groups are collapsed by default; first header is selected", () => {
   assert.equal(v.detail.isHeader, true);
 });
 
-check("By turn: newest turn first, files then images, written first", () => {
+check("By turn: oldest turn first (chat order), files then images, written first", () => {
   const opened = allTurnOpen();
   const v = buildView(data, { view: "turn", opened });
   const heads = v.rows.filter((r) => r.isHeader);
-  assert.equal(heads[0].sub, "apply the pin button");
+  assert.equal(heads[0].sub, "read the inbox mod please");
+  assert.equal(heads[1].sub, "apply the pin button");
   assert.deepEqual(plain(heads.map((h) => h.num)), [1, 2]);
-  const t1 = v.rows.slice(1, v.rows.indexOf(heads[1]));
+  const t0 = v.rows.slice(1, v.rows.indexOf(heads[1]));
+  const t1 = v.rows.slice(v.rows.indexOf(heads[1]) + 1);
   assert.equal(t1[0].kind, "M");
   assert.equal(t1.at(-1).isImg, true);
   assert.ok(t1.findIndex((r) => r.isImg) > t1.findLastIndex((r) => r.isFile));
   // where: dir for the worktree, root label + dir elsewhere
   assert.equal(v.rows.find((r) => r.name === "row-view.js" && r.root === "wt").where, "mods/inbox");
   assert.equal(v.rows.find((r) => r.root === "live").where, "~/.config/herdr-app/mods/inbox");
-  assert.equal(v.selId, t1[0].id); // first non-header
-  assert.equal(t1[0].name, "plan.md"); // newest written file leads
-  assert.equal(v.detail.meta, "written · 3m ago");
+  assert.equal(v.selId, t0[0].id); // first non-header
+  assert.equal(t1[0].name, "plan.md"); // newest written file leads its turn
+  const pm = buildView(data, { view: "turn", opened, sel: t1[0].id });
+  assert.equal(pm.detail.meta, "written · 3m ago");
   const rv = buildView(data, { view: "turn", opened, sel: t1.find((r) => r.name === "row-view.js").id });
   assert.equal(rv.detail.meta, "written · 4m ago · 2 mentions");
   assert.equal(v.count, new Set(data.entries.map((e) => e.fk)).size);
