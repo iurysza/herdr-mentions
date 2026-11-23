@@ -3,7 +3,7 @@
 // Older pi-herdr-attention wrote the path to `pi.session`, which now holds the session name.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
-import { focused, agents, hc, exec, home, appHome, theme, run, checking, closeOverlay, props, nextCommand } from "herdr";
+import { focused, agents, spaces, shared, setShared, hc, exec, home, appHome, theme, run, checking, closeOverlay, props, nextCommand } from "herdr";
 
 import { baseName, buildView, clock, keepExisting, parseSession, pickRow, softPaths, stepKey } from "./model.js";
 
@@ -281,6 +281,26 @@ export default class Mentions extends View {
     if (this.lastPane) run("pane.focus", { pane: this.lastPane });
   }
 
+  openInFiles(absPath) {
+    const sp = spaces().find(s => s.active);
+    if (!sp) { exec("open", [absPath]); return; }
+    const root = sp.folder?.replace(/\/$/, "");
+    const rel = root && absPath.startsWith(root + "/") ? absPath.slice(root.length + 1) : absPath;
+    const all = shared("t3.panels") ?? {}, was = all[sp.id] ?? {}, tabs = was.tabs ?? [];
+    const maxBorn = tabs.reduce((m, t) => Math.max(m, Number(t.born) || 0), 0);
+    const born = (globalThis.t3LastBorn = Math.max(Date.now(), globalThis.t3LastBorn ?? 0, maxBorn) + 1);
+    const id = `file:${rel}`, had = tabs.find(t => t.id === id);
+    const tab = had && !had.folder
+      ? { ...had, reveal: (had.reveal ?? 0) + 1 }
+      : { id, path: rel, born: had?.born ?? born, reveal: had ? (had.reveal ?? 0) + 1 : 0 };
+    const generic = tabs.findIndex(t => t.id === "files");
+    const nextTabs = tabs.flatMap((t, i) => t.id === id ? [tab] : i === generic ? (had ? [] : [tab]) : [t]);
+    const finalTabs = had || generic >= 0 ? nextTabs : [...nextTabs, tab];
+    setShared("t3.panels", { ...all, [sp.id]: { tabs: finalTabs, active: id, open: true, wide: Boolean(was.wide) } });
+    run("layout.select", { stack: "panel-body", child: "files" });
+    run("layout.show", { id: "panel" });
+  }
+
   act(key, r, cx) {
     if (!r) return false;
     if (r.isHeader) {
@@ -290,7 +310,7 @@ export default class Mentions extends View {
     }
     if (key === "enter") {
       if (r.isUrl) exec("open", [r.url]);
-      else run(`t3-files.open:${r.path}`);
+      else this.openInFiles(r.path);
     } else if (key === "e" && !r.isUrl && !r.isImg) this.nvim(r);
     else if (key === "o" && !r.isUrl) exec("open", ["-R", r.path]);
     else if (key === "y") {
