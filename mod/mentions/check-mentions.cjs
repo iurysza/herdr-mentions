@@ -85,6 +85,123 @@ check("URLs: host as name, path as where, trailing dot cut, no file found inside
   assert.equal(data.entries.filter((e) => e.name === "2").length, 0);
 });
 
+// ---- Markdown link captions ----
+const linkSession = (...messages) => parseSession(messages.map((m) => JSON.stringify(m)).join("\n"), { cwd: CWD, home: HOME, now: NOW });
+const LINK = "https://example.com/reports/weekly?lang=pt#summary";
+const CAPTION = "Relatório semanal · decisões e ações 📝";
+
+check("inline Markdown captions accompany the same URL, plain URL fallback stays unchanged", () => {
+  const links = scan(`[Read the report](${LINK}) and ${LINK}.`).filter((e) => e.url);
+  assert.equal(links.length, 2);
+  assert.equal(links[0].caption, "Read the report");
+  assert.equal(links[0].url, LINK);
+  assert.equal(links[1].caption, undefined);
+  assert.equal(links[1].url, LINK);
+  const d = linkSession(user(0, "Links"), asst(1, text(`Read the report: ${LINK}.`)));
+  assert.equal(d.entries[0].name, "example.com");
+  assert.equal(d.entries[0].dir, "/reports/weekly?lang=pt#summary");
+  assert.equal(d.entries[0].caption, undefined);
+});
+
+check("report table captions preserve Unicode and stay paired with their own target", () => {
+  const other = "http://example.org/notes";
+  const links = scan(`| Report | Notes |\n| --- | --- |\n| [${CAPTION}](${LINK}) | [Notizen für nächste Woche ✓](${other}) |`).filter((e) => e.url);
+  assert.deepEqual(plain(links.map(({ caption, url }) => ({ caption, url }))), [
+    { caption: CAPTION, url: LINK }, { caption: "Notizen für nächste Woche ✓", url: other },
+  ]);
+});
+
+check("captions are not capped at the prompt label length or inferred from incomplete links", () => {
+  const caption = "A report caption with detailed context. ".repeat(8).trim();
+  assert.equal(scan(`[${caption}](${LINK})`)[0].caption, caption);
+  assert.equal(scan(`[Unfinished](${LINK}`)[0].caption, undefined);
+  assert.equal(scan(`[](${LINK})`)[0].caption, undefined);
+});
+
+check("unmatched opening brackets do not become part of a later link caption", () => {
+  for (const prefix of ["Type [ then click ", "[".repeat(100000)]) {
+    const links = scan(`${prefix}[Report](${LINK})`).filter((e) => e.url);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].caption, "Report");
+    assert.equal(links[0].url, LINK);
+  }
+});
+
+check("later bare URLs retain captions in a turn, across text blocks and messages", () => {
+  const d = linkSession(user(0, "Links"),
+    asst(1, text(`[${CAPTION}](${LINK}) then ${LINK}`), text(LINK)), asst(2, text(LINK)));
+  assert.equal(d.entries.length, 1);
+  assert.equal(d.entries[0].name, CAPTION);
+  assert.equal(d.entries[0].url, LINK);
+  assert.equal(d.entries[0].ts, T0 + 2 * 60000);
+  const v = buildView(d, { q: "decisões" });
+  assert.equal(v.cur.name, CAPTION);
+  assert.equal(v.cur.url, LINK);
+  assert.equal(v.detail.name, CAPTION);
+  assert.equal(v.detail.path, LINK);
+});
+
+check("captions survive command priority regardless of whether the caption comes first", () => {
+  const captioned = text(`[${CAPTION}](${LINK})`), bare = call("bash", { command: `open ${LINK}` });
+  for (const content of [[captioned, bare], [bare, captioned]]) {
+    const d = linkSession(user(0, "Links"), asst(1, ...content));
+    assert.equal(d.entries.length, 1);
+    assert.equal(d.entries[0].kind, "S");
+    assert.equal(d.entries[0].name, CAPTION);
+    assert.equal(d.entries[0].url, LINK);
+  }
+});
+
+check("a later caption replaces an older one without changing higher-priority command metadata", () => {
+  const d = linkSession(user(0, "Links"), asst(1, text(`[Old](${LINK})`)),
+    asst(2, call("bash", { command: `open ${LINK}` })), asst(3, text(`[New](${LINK})`)));
+  assert.equal(d.entries.length, 1);
+  assert.equal(d.entries[0].name, "New");
+  assert.equal(d.entries[0].caption, "New");
+  assert.equal(d.entries[0].kind, "S");
+  assert.equal(d.entries[0].ts, T0 + 2 * 60000);
+  assert.equal(d.entries[0].snippet, `open ${LINK}`);
+  for (const view of ["turn", "root"]) {
+    const v = buildView(d, { view, q: "New" });
+    assert.equal(v.cur.name, "New");
+    assert.equal(v.cur.url, LINK);
+  }
+});
+
+check("By root keeps captions from earlier turns, searchable with URL and target intact", () => {
+  const d = linkSession(user(0, "Report"), asst(1, text(`[${CAPTION}](${LINK})`)),
+    user(5, "Revisit"), asst(6, text(LINK)));
+  const v = buildView(d, { view: "root", opened: { "r:urls": true } });
+  const links = v.rows.filter((r) => !r.isHeader);
+  assert.equal(links.length, 1);
+  assert.equal(links[0].name, CAPTION);
+  assert.equal(links[0].url, LINK);
+  assert.equal(links[0].where, "/reports/weekly?lang=pt#summary");
+  assert.equal(links[0].meta, "×2 · 9m");
+  assert.equal(v.detail.path, LINK);
+  for (const q of ["DECISÕES", "example.com", "lang=pt#summary"]) {
+    const filtered = buildView(d, { view: "root", q });
+    assert.equal(filtered.cur.name, CAPTION);
+    assert.equal(filtered.cur.url, LINK);
+    assert.equal(filtered.detail.path, LINK);
+  }
+});
+
+check("By root retains captions across kind priority and uses the newest caption", () => {
+  for (const content of [text(LINK), call("bash", { command: `open ${LINK}` })]) {
+    const d = linkSession(user(0, "Report"), asst(1, text(`[${CAPTION}](${LINK})`)),
+      user(5, "Revisit"), asst(6, content));
+    assert.equal(buildView(d, { view: "root", q: "decisões" }).cur.name, CAPTION);
+  }
+  const d = linkSession(user(0, "Report"), asst(1, call("bash", { command: `open ${LINK}` })),
+    user(5, "Revisit"), asst(6, text(`[${CAPTION}](${LINK})`)),
+    user(7, "Rename"), asst(8, text(`[Updated caption](${LINK})`)));
+  const v = buildView(d, { view: "root", q: "Updated caption" });
+  assert.equal(v.cur.name, "Updated caption");
+  assert.equal(v.cur.kind, "S");
+  assert.equal(v.cur.url, LINK);
+});
+
 check("soft (regex) paths must exist, tool paths stay", () => {
   assert.ok(softPaths(raw).includes(`${CWD}/nothing/here.txt`));
   assert.equal(raw.entries.some((e) => e.name === "here.txt"), true);

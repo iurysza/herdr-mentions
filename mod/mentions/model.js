@@ -90,10 +90,14 @@ export function around(text, at, len) {
   const from = Math.max(0, at - SNIPPET_BEFORE), to = Math.min(text.length, at + len + SNIPPET_AFTER);
   return (from > 0 ? "…" : "") + text.slice(from, to).replace(/\s+/g, " ").trim() + (to < text.length ? "…" : "");
 }
-// URLs and paths in free text: `{ url } | { path, line }`, each with the snippet it came from. A path inside a URL is part of that URL.
+// URLs and paths in free text: `{ url, caption? } | { path, line }`, each with its snippet. A path inside a URL is part of that URL.
 export function scan(text) {
-  const out = [];
-  for (const m of text.matchAll(URL_RE)) out.push({ url: m[0].replace(/[.,;:]+$/, ""), snippet: around(text, m.index, m[0].length) });
+  const out = [], captions = new Map();
+  for (const m of text.matchAll(/\[([^\[\]\n]+)\]\((?=https?:\/\/)/g)) captions.set(m.index + m[0].length, m[1].trim());
+  for (const m of text.matchAll(URL_RE)) {
+    const caption = text[m.index + m[0].length] === ")" ? captions.get(m.index) : null;
+    out.push({ url: m[0].replace(/[.,;:]+$/, ""), ...(caption ? { caption } : {}), snippet: around(text, m.index, m[0].length) });
+  }
   const bare = text.replace(URL_RE, (u) => " ".repeat(u.length));
   for (const m of bare.matchAll(PATH_RE)) {
     const [p, line] = m[1].split(/:(\d+)$/), clean = p.replace(/[.,;:]+$/, "");
@@ -131,7 +135,12 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
       roots[c.id] = { label: c.label, tag: c.tag, path: c.path };
     }
     const old = cur.mentions.get(fk);
-    if (old && KINDS[old.kind].rank > rank) return;
+    if (old && KINDS[old.kind].rank > rank) {
+      if (m.caption) cur.mentions.set(fk, { ...old, caption: m.caption, name: m.caption });
+      return;
+    }
+    const caption = m.caption || old?.caption;
+    if (e.isUrl && caption) { e.caption = caption; e.name = caption; }
     cur.mentions.set(fk, { ...e, turn: cur.id, kind: m.kind, ts, fk, line: m.line ?? old?.line ?? null, snippet: m.snippet ?? "", soft: Boolean(m.soft) });
   };
   for (const raw of tail.split("\n")) {
@@ -173,7 +182,9 @@ export function buildView(data, { view = "turn", q = "", opened = {}, sel = null
   for (const e of byTime) {
     total[e.fk] = (total[e.fk] ?? 0) + 1;
     newest[e.fk] ??= e.ts;
+    const caption = rep[e.fk]?.caption || e.caption;
     if (!rep[e.fk] || KINDS[e.kind].rank > KINDS[rep[e.fk].kind].rank) rep[e.fk] = e;
+    if (caption) rep[e.fk] = { ...rep[e.fk], caption, name: caption };
   }
   const hit = (x) => !needle || [x.name, x.dir, roots[x.root].label, roots[x.root].tag, x.url ?? ""].join(" ").toLowerCase().includes(needle);
   let groups;
@@ -186,7 +197,7 @@ export function buildView(data, { view = "turn", q = "", opened = {}, sel = null
   } else {
     const seen = new Set(), by = {};
     for (const x of byTime) {
-      if (seen.has(x.fk) || !hit(x)) continue;
+      if (seen.has(x.fk) || !hit(rep[x.fk])) continue;
       seen.add(x.fk);
       (by[x.root] ??= []).push({ ...rep[x.fk], id: x.fk, n: total[x.fk], age: ageOf(now - newest[x.fk]) });
     }

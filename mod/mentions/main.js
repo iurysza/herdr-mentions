@@ -383,7 +383,8 @@ export default class Mentions extends View {
       .child(label(r.sub).flex_1().text_size(11).text_color(t.dim))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(String(r.count)))
       .child(r.num ? cap(String(r.num), t) : div().w(16).flex_none());
-    return el.child(div().w(12).flex_none().font_bold().text_color(t[KIND_COLOR[r.kind]]).child(r.letter))
+    return el.when(r.isUrl, el => el.tooltip(r.url))
+      .child(div().w(12).flex_none().font_bold().text_color(t[KIND_COLOR[r.kind]]).child(r.letter))
       .child(h_flex().flex_1().min_w(0).gap(7).items_center().overflow_hidden()
         .child(label(r.name).font_medium()).when(Boolean(r.where), el => el.child(label(r.where).flex_1().text_size(11).text_color(t.dim))))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(r.meta));
