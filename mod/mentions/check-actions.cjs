@@ -4,9 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8")
-  .replace(/^import [^;]*;\r?\n/gm, "")
-  .replace("export default class Mentions", "globalThis.Mentions = class Mentions");
+const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8").replace(/^import [^;]*;\r?\n/gm, "").replace(/^export function /gm, "function ");
+const source = strip("panel-focus.js") + strip("main.js").replace("export default class Mentions", "globalThis.Mentions = class Mentions");
 const plain = (x) => JSON.parse(JSON.stringify(x));
 const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R" };
@@ -18,12 +17,14 @@ function element() {
 }
 const texts = (node) => typeof node === "string" ? [node] : (node?.children ?? []).flatMap(texts);
 
-function make({ result = { code: 0, stdout: "", stderr: "" }, error = null } = {}) {
-  const calls = [], launched = [], notices = [];
+function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false } = {}) {
+  const calls = [], launched = [], notices = [], kept = {};
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
+  // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
+  const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
-    View: class {}, div: element, h_flex: element, v_flex: element,
-    spaces: forbidden, shared: forbidden, setShared: forbidden,
+    View: class {}, div: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), Date,
+    spaces: forbidden, shared: only((k) => kept[k]), setShared: only((k, v) => { kept[k] = plain(v); }),
     run: (...args) => calls.push(plain(args)),
     exec: (command, args) => {
       launched.push({ command, args: plain(args) });
@@ -34,7 +35,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null } = {
   vm.runInContext(source, ctx);
   const mod = new ctx.Mentions();
   mod.cached = new Map();
-  return { mod, calls, launched, notices };
+  return { mod, calls, launched, notices, kept };
 }
 
 let passed = 0;
@@ -58,6 +59,18 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     mod.openInFiles(FILE);
     assert.equal(calls.length, 6);
     assert.deepEqual(calls.slice(0, 3), calls.slice(3));
+  });
+
+  await check("Herdr Files asks for the keyboard, so Ctrl+Tab goes on from the preview; the overlay copy doesn't", () => {
+    const { mod, kept } = make();
+    mod.openInFiles(FILE);
+    assert.equal(kept["t3.panelFocus"].slot, "files");
+    const first = kept["t3.panelFocus"].n;
+    mod.openInFiles(FILE);
+    assert.ok(kept["t3.panelFocus"].n > first, "a new request each time");
+    const popup = make({ overlay: true });
+    popup.mod.openInFiles(FILE);
+    assert.deepEqual(popup.kept, {});
   });
 
   await check("Neovim keeps the tracked pane, safe argv and positive line number", () => {

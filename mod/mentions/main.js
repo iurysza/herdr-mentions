@@ -5,6 +5,7 @@ import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
 import { focused, agents, hc, exec, home, appHome, theme, run, notify, checking, closeOverlay, props, nextCommand } from "herdr";
 
+import { askPanelFocus, watchPanelFocus } from "./panel-focus.js";
 import { baseName, buildView, clock, keepExisting, parseSession, pickRow, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
@@ -131,6 +132,7 @@ export default class Mentions extends View {
     this.filterInput = InputState.new({ placeholder: "Filter" });
     if (checking()) return;
     if (p?.overlay) cx.timer.after(0, () => this.listFocus.focus());
+    else watchPanelFocus(this, "mentions", cx, () => this.listFocus);
     this.filterInput.on("change", (_e, cx) => this.setFilter(this.filterInput.value(), cx));
     this.filterInput.on("submit", () => this.listFocus.focus());
     this.refresh(cx);
@@ -285,6 +287,8 @@ export default class Mentions extends View {
     run("layout.select", { stack: "panel-body", child: "files" });
     run("layout.show", { id: "panel" });
     run(`t3-files.open:${absPath}`);
+    // Files comes to the front and takes the keyboard, so ⌃Tab goes on from there (as the layout's `mod:t3-files` keys).
+    if (!props()?.overlay) askPanelFocus("files");
   }
 
   openDefault(absPath) {
