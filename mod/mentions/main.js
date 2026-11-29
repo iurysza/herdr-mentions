@@ -588,8 +588,6 @@ export default class Mentions extends View {
       this.copied = true;
       cx.notify();
       cx.timer.after(1200, (cx) => { if (!this.closed && this.copiedSeq === seq) { this.copied = false; cx.notify(); } });
-    } else if (key === "d" && r.kind === "M" && !r.isUrl) {
-      this.split(["sh", "-c", 'git -C "$(dirname "$1")" diff -- "$1" | less -R', "diff", r.path]);
     } else return false;
     return true;
   }
@@ -766,8 +764,7 @@ export default class Mentions extends View {
           .child(actBtn(d.isUrl ? "Open" : "Herdr Files", "enter", d.isUrl ? "external-link" : "folder-tree", "↵"))
           .when(!d.isUrl && !d.isImg, (el) => el.child(actBtn("Neovim", "e", "square-pen")))
           .when(!d.isUrl, (el) => el.child(actBtn("Default app", "o", "app-window")))
-          .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy"))
-          .when(d.isM, (el) => el.child(actBtn("Diff", "d", "git-branch"))));
+          .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
   }
 
   render(cx) {

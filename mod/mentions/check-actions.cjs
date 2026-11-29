@@ -121,13 +121,14 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.act("e", { ...row, isImg: true }, {}), false);
   });
 
-  await check("text files offer exactly three named openers, with Copy path and Diff unchanged", () => {
+  await check("text files offer exactly three named openers and Copy path, with Diff removed", () => {
     const { mod } = make();
     const detail = { isHeader: false, isUrl: false, isImg: false, isM: true, kind: "M", name: "draft.txt", path: FILE };
     const labels = texts(mod.inspector({ detail, cur: row }, {}));
     assert.deepEqual(labels.filter((s) => ["Herdr Files", "Neovim", "Default app", "Open", "Reveal"].includes(s)), ["Herdr Files", "Neovim", "Default app"]);
     assert.ok(labels.includes("Copy path"));
-    assert.ok(labels.includes("Diff"));
+    assert.equal(labels.includes("Diff"), false);
+    assert.equal(mod.act("d", { ...row, kind: "M" }, {}), false);
     const urlLabels = texts(mod.inspector({ detail: { ...detail, isUrl: true, isM: false }, cur: row }, {}));
     assert.deepEqual(urlLabels.filter((s) => ["Herdr Files", "Neovim", "Default app", "Open", "Reveal"].includes(s)), ["Open"]);
   });
