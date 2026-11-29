@@ -1,11 +1,11 @@
 // Mentions: files and URLs the focused agent touched or mentioned.
 // Supports Pi, Antigravity CLI (agy), Claude Code, Codex, Cursor and OpenCode.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
-import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand } from "herdr";
+import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, TextView } from "gpui-base";
+import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile } from "herdr";
 
 import { askPanelFocus, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, extractFlag, keepExisting, parseSession, pickRow, piSessionDir, sessionStartOf, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, editorLanguage, extractDocExcerpt, extractFlag, extractHtmlTitle, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 const sh = (script, args = []) => exec("sh", ["-c", script, "sh", ...args]);
@@ -279,12 +279,13 @@ async function resolveSession(terminal, agentEntry = null) {
   const agent = detectAgent(info, agentEntry);
   const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
   const pid = info.foreground?.pid, cwd = info.foreground?.cwd || info.cwd;
-  if (agent === "agy") return resolveAgy(argv, cwd, pid);
-  if (agent === "claude") return resolveClaude(argv, cwd, pid);
-  if (agent === "codex") return resolveCodex(argv, cwd, pid);
-  if (agent === "cursor") return resolveCursor(argv, cwd, pid);
-  if (agent === "opencode") return resolveOpencode(argv, cwd, pid);
-  if (agent === "pi") return resolvePi(info, argv, cwd, pid);
+  const finish = async (p) => ({ ...(await p), title: sessionTitle(agentEntry, info, AGENTS[agent]?.label ?? "") });
+  if (agent === "agy") return finish(resolveAgy(argv, cwd, pid));
+  if (agent === "claude") return finish(resolveClaude(argv, cwd, pid));
+  if (agent === "codex") return finish(resolveCodex(argv, cwd, pid));
+  if (agent === "cursor") return finish(resolveCursor(argv, cwd, pid));
+  if (agent === "opencode") return finish(resolveOpencode(argv, cwd, pid));
+  if (agent === "pi") return finish(resolvePi(info, argv, cwd, pid));
   throw new Error(`Unsupported agent in ${terminal} (${info.status?.app || info.foreground?.name || "unknown"}).`);
 }
 
@@ -333,10 +334,35 @@ const MOD = "mods/mentions";
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
 const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
 const CACHE = "cache/mentions";
-const freshUI = () => ({ view: "turn", q: "", opened: {}, sel: null, selFile: null });
+const freshUI = () => ({ view: "turn", q: "", category: "all", opened: {}, sel: null, selFile: null });
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
 const label = (s) => div().min_w(0).truncate().child(s);
+const programIcon = (p, size, color) => {
+  if (!p?.icon) return null;
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+};
+const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org)$/i;
+
+function makeReadonlyEditor(name, text, t) {
+  const lang = editorLanguage(name);
+  return EditorState.new({
+    language: lang || undefined,
+    value: text,
+    readonly: true,
+    soft_wrap: true,
+    font_family: monoFont(),
+    font_size: 12,
+    syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 },
+  });
+}
+
+function readProblemMessage(error) {
+  const e = String(error ?? "");
+  if (e.includes("exceeds 1 MiB")) return "This file is larger than 1 MB, too large to preview inline.";
+  if (e.includes("UTF-8")) return "This is a binary file, so there's no text to preview inline.";
+  return "Couldn't read this file for preview.";
+}
 
 // Scale a theme color's alpha (#rgb, #rrggbb, #rrggbbaa), matching herdr-t3's shared/color.js.
 function alpha(color, share) {
@@ -392,8 +418,15 @@ export default class Mentions extends View {
     this.copiedSeq = 0;
     this.filterFocused = false;
     this.usingKeys = false;
+    this.panelWidth = 420;
     this.branches = new Map();
     this.cached = new Map();
+    this.excerpts = new Map();
+    this.htmlTitles = new Map();
+    this.qlThumbs = new Map();
+    this.previewItem = null;
+    this.previewState = null;
+    this.previewSeq = 0;
     this.cacheId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     this.cacheSerial = 0;
     this.listFocus = cx.focus_handle();
@@ -413,13 +446,18 @@ export default class Mentions extends View {
     cx.timer.every(4000, (cx) => this.refresh(cx));
   }
 
+  releasePreviewState() {
+    try { this.previewState?.editor?.release(); } catch { /* ignore */ }
+  }
+
   async close() {
     this.closed = true;
+    this.releasePreviewState();
     try { this.listFocus?.release(); } catch { /* ignore */ }
     try { this.scroll?.release(); } catch { /* ignore */ }
     try { this.filterInput?.release(); } catch { /* ignore */ }
     // Drop only this view's files. An embedded and an overlay copy may coexist.
-    await sh('for f in "$1"/"$2"-*; do [ ! -f "$f" ] || rm -f "$f"; done', [`${appHome()}/${CACHE}`, this.cacheId]);
+    await sh('rm -rf "$1"/"$2"-ql; for f in "$1"/"$2"-*; do [ ! -e "$f" ] || rm -f "$f"; done', [`${appHome()}/${CACHE}`, this.cacheId]);
   }
 
   follow() {
@@ -447,9 +485,15 @@ export default class Mentions extends View {
         const st = await load(session, session.cwd ? this.branches.get(session.cwd) : null);
         if (this.closed || this.last !== terminal) return;
         if (this.state.key !== session.key) {
-          this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q };
+          this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q, category: this.ui.category };
+          this.releasePreviewState();
+          this.previewItem = null;
+          this.previewState = null;
         }
-        this.state = { ...st, terminal, key: session.key, file: session.file ?? null, agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "" };
+        this.state = {
+          ...st, terminal, key: session.key, file: session.file ?? null,
+          agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "", sessionTitle: session.title ?? "",
+        };
         this.sync(cx);
       } catch (e) {
         if (this.closed || this.last !== terminal) return;
@@ -467,16 +511,18 @@ export default class Mentions extends View {
   sync(cx, reveal = false) {
     const v = this.view();
     this.ui = { ...this.ui, sel: v.selId, selFile: v.selFile };
-    if (reveal && v.selId) this.scroll.scroll_to_item(listItems(v.rows).findIndex(rs => rs.some(r => r.id === v.selId)));
+    if (reveal && v.selId && v.view !== "artifacts") this.scroll.scroll_to_item(listItems(v.rows).findIndex(rs => rs.some(r => r.id === v.selId)));
     this.cacheImages(v, cx);
+    if (v.view === "artifacts") this.cacheArtifacts(v, cx);
     cx.notify();
   }
 
   cacheImages(v, cx) {
     const paths = new Map();
+    if (this.previewItem?.isImg && this.previewItem?.path) paths.set(this.previewItem.path, this.previewItem.name);
     for (const r of [v.cur, ...v.rows]) {
-      if (r?.isImg) paths.set(r.path, r.name);
-      if (paths.size === 24) break;
+      if (r?.isImg && r.path) paths.set(r.path, r.name);
+      if (paths.size === 32) break;
     }
     this.wanted = paths;
     if (this.caching || this.closed) return;
@@ -510,6 +556,66 @@ export default class Mentions extends View {
     });
   }
 
+  async generateQuickLook(src, size = 480) {
+    const dir = `${appHome()}/${CACHE}`;
+    const tmp = `${dir}/${this.cacheId}-ql`;
+    const destName = `${this.cacheId}-ql-${++this.cacheSerial}.png`;
+    const out = await sh(`mkdir -p "$1" && qlmanage -t -s "$4" -o "$1" "$2" >/dev/null 2>&1
+      bn=$(basename "$2")
+      if [ -f "$1/$bn.png" ]; then mv -f "$1/$bn.png" "$3" && printf ok; fi`, [tmp, src, `${dir}/${destName}`, String(size)]);
+    return out.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
+  }
+
+  cacheArtifacts(v, cx) {
+    if (this.closed) return;
+    const textTodo = [], qlTodo = [];
+    for (const r of v.rows) {
+      if (!r.path) continue;
+      if ((r.previewKind === "markdown" || r.previewKind === "text") && TEXT_CARD_RE.test(r.path) && !this.excerpts.has(r.path)) {
+        if (textTodo.length < 24) textTodo.push(r);
+      } else if (r.previewKind === "html" && !this.htmlTitles.has(r.path)) {
+        if (textTodo.length < 24) textTodo.push(r);
+      }
+      if ((r.previewKind === "html" || r.previewKind === "pdf" || r.previewKind === "video") && !this.qlThumbs.has(r.path)) {
+        if (qlTodo.length < 12) qlTodo.push(r);
+      }
+    }
+    if (textTodo.length && !this.readingExcerpts) {
+      this.readingExcerpts = true;
+      cx.spawn(async (cx) => {
+        try {
+          for (const r of textTodo) {
+            if (this.closed) break;
+            if (r.previewKind === "html") {
+              if (this.htmlTitles.has(r.path)) continue;
+              const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path]);
+              this.htmlTitles.set(r.path, res.code === 0 ? extractHtmlTitle(res.stdout) : "");
+            } else {
+              if (this.excerpts.has(r.path)) continue;
+              const res = await sh('head -c 4096 "$1" 2>/dev/null', [r.path]);
+              this.excerpts.set(r.path, res.code === 0 ? extractDocExcerpt(res.stdout) : null);
+            }
+          }
+          if (!this.closed) cx.notify();
+        } finally { this.readingExcerpts = false; }
+      });
+    }
+    if (qlTodo.length && !this.makingQl) {
+      this.makingQl = true;
+      cx.spawn(async (cx) => {
+        try {
+          for (const r of qlTodo) {
+            if (this.closed) break;
+            if (this.qlThumbs.has(r.path)) continue;
+            const rel = await this.generateQuickLook(r.path, 480);
+            this.qlThumbs.set(r.path, rel);
+            if (!this.closed) cx.notify();
+          }
+        } finally { this.makingQl = false; }
+      });
+    }
+  }
+
   pick(r, cx, reveal = false) {
     if (!r) return;
     this.ui = pickRow(r, this.ui);
@@ -526,13 +632,18 @@ export default class Mentions extends View {
   expand(gid, cx) {
     this.ui = { ...this.ui, opened: { ...this.ui.opened, [gid]: true } };
     const rows = this.view().rows;
-    const child = rows.find(r => !r.isHeader && r.gid === gid) ?? rows.find(r => r.isHeader && r.gid === gid);
+    const child = rows.find((r) => r.parentId === gid) ?? rows.find((r) => !r.isHeader && r.gid === gid) ?? rows.find((r) => r.isHeader && r.gid === gid);
     if (child) this.ui = pickRow(child, this.ui);
     this.sync(cx, true);
   }
 
   setView(view, cx) {
     this.ui = { ...this.ui, view };
+    this.sync(cx, true);
+  }
+
+  setCategory(category, cx) {
+    this.ui = { ...this.ui, category };
     this.sync(cx, true);
   }
 
@@ -570,6 +681,87 @@ export default class Mentions extends View {
       .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
   }
 
+  openPreview(r, cx) {
+    if (!r || r.isHeader) return;
+    this.ui = pickRow(r, this.ui);
+    const seq = ++this.previewSeq;
+    const kind = r.previewKind ?? previewKind(r);
+    this.releasePreviewState();
+    this.previewItem = r;
+    this.previewState = { loading: kind !== "url", kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null };
+    this.listFocus?.focus();
+    cx.notify();
+    if (kind === "url") return;
+    cx.spawn(async (cx) => {
+      if (kind === "image") {
+        if (!this.cached.has(r.path) && r.path) {
+          const dir = `${appHome()}/${CACHE}`;
+          const name = `${this.cacheId}-${++this.cacheSerial}-${r.name.replace(/[^\w.-]/g, "_").slice(-80)}`;
+          const out = await sh('mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', [dir, r.path, name]);
+          if (out.stdout.trim() === "ok") this.cached.set(r.path, `${CACHE}/${name}`);
+        }
+        if (this.closed || this.previewSeq !== seq) return;
+        this.previewState = { ...this.previewState, loading: false, error: this.cached.has(r.path) ? null : "Image preview unavailable." };
+        cx.notify();
+        return;
+      }
+      if (kind === "markdown" || kind === "text") {
+        let text = null, error = null;
+        try { text = await readTextFile(r.path); }
+        catch (e) { error = readProblemMessage(e); }
+        if (this.closed || this.previewSeq !== seq) return;
+        if (text === null && !error) error = "This file is no longer on disk.";
+        const editor = !error && kind === "text" ? makeReadonlyEditor(r.name, text, theme()) : null;
+        this.previewState = { ...this.previewState, loading: false, text, editor, error };
+        cx.notify();
+        return;
+      }
+      if (kind === "html") {
+        const [ql, text] = await Promise.all([
+          this.generateQuickLook(r.path, 1024),
+          readTextFile(r.path).catch(() => null),
+        ]);
+        if (this.closed || this.previewSeq !== seq) return;
+        this.previewState = { ...this.previewState, loading: false, qlLarge: ql || this.previewState.qlLarge, text };
+        cx.notify();
+        return;
+      }
+      // video or pdf
+      const ql = await this.generateQuickLook(r.path, 1024);
+      if (this.closed || this.previewSeq !== seq) return;
+      this.previewState = { ...this.previewState, loading: false, qlLarge: ql || this.previewState.qlLarge };
+      cx.notify();
+    });
+  }
+
+  closePreview(cx) {
+    ++this.previewSeq;
+    this.releasePreviewState();
+    this.previewItem = null;
+    this.previewState = null;
+    this.listFocus?.focus();
+    cx.notify();
+  }
+
+  togglePreviewSource(cx) {
+    const st = this.previewState, r = this.previewItem;
+    if (!st || !r || st.text == null) return;
+    const next = st.mode === "source" ? "preview" : "source";
+    if (next === "source" && !st.editor) st.editor = makeReadonlyEditor(r.name, st.text, theme());
+    this.previewState = { ...st, mode: next };
+    cx.notify();
+  }
+
+  stepPreview(delta, cx) {
+    const v = this.view();
+    const items = v.rows.filter((r) => !r.isHeader);
+    if (!items.length || !this.previewItem) return;
+    const idx = items.findIndex((r) => r.fk === this.previewItem.fk || r.id === this.previewItem.id);
+    if (idx < 0) return;
+    const next = items[idx + delta];
+    if (next) this.openPreview(next, cx);
+  }
+
   act(key, r, cx) {
     if (!r) return false;
     if (r.isHeader) {
@@ -578,9 +770,11 @@ export default class Mentions extends View {
       return true;
     }
     if (key === "enter") {
+      if (this.ui?.view === "artifacts") { this.openPreview(r, cx); return true; }
       if (r.isUrl) exec("open", [r.url]);
       else this.openInFiles(r.path);
-    } else if (key === "e" && !r.isUrl && !r.isImg) this.nvim(r);
+    } else if (key === "p") this.openPreview(r, cx);
+    else if (key === "e" && !r.isUrl && !r.isImg) this.nvim(r);
     else if (key === "o" && !r.isUrl) this.openDefault(r.path);
     else if (key === "y") {
       cx.write_to_clipboard(r.url ?? r.path);
@@ -593,9 +787,26 @@ export default class Mentions extends View {
   }
 
   key(key, cx) {
+    if (this.previewItem) {
+      if (key === "escape" || key === "backspace" || key === "Backspace") { this.closePreview(cx); return true; }
+      if (key === "[") { this.stepPreview(-1, cx); return true; }
+      if (key === "]") { this.stepPreview(1, cx); return true; }
+      if (key === "s") { this.togglePreviewSource(cx); return true; }
+      if (key === "o") {
+        if (this.previewItem.isUrl) exec("open", [this.previewItem.url]);
+        else this.openDefault(this.previewItem.path);
+        return true;
+      }
+      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg) { this.nvim(this.previewItem); return true; }
+      if (key === "y") return this.act("y", this.previewItem, cx);
+      return false;
+    }
     if (key === "/") { this.filterInput.focus(); return true; }
     if (key === "escape") { this.back(); return true; }
-    if (key === "t" || key === "r") { this.setView(key === "t" ? "turn" : "root", cx); return true; }
+    if (key === "t" || key === "f" || key === "r" || key === "a") {
+      this.setView(key === "t" ? "turn" : key === "a" ? "artifacts" : "files", cx);
+      return true;
+    }
     const v = this.view(), move = stepKey(key, v.rows, v.selId, this.ui.opened, Boolean(this.ui.q.trim()));
     if (!move) return this.act(key, v.cur, cx);
     if (move.toggle) this.toggle(move.toggle, cx);
@@ -605,8 +816,9 @@ export default class Mentions extends View {
   }
 
   command(c, cx) {
-    if (c === "view-turn" || c === "view-root") this.setView(c.slice(5), cx);
-    else if (c.startsWith("filter:")) { this.filterInput.set_value(c.slice(7)); this.setFilter(c.slice(7), cx); }
+    if (c === "view-turn" || c === "view-files" || c === "view-root" || c === "view-artifacts") {
+      this.setView(c === "view-turn" ? "turn" : c === "view-artifacts" ? "artifacts" : "files", cx);
+    } else if (c.startsWith("filter:")) { this.filterInput.set_value(c.slice(7)); this.setFilter(c.slice(7), cx); }
     else if (/^select:\d+$/.test(c)) this.pick(this.view().rows[Number(c.slice(7))], cx, true);
     else if (c.startsWith("toggle:")) this.toggle(c.slice(7), cx);
     else if (c.startsWith("key:")) this.key(c.slice(4), cx);
@@ -614,36 +826,32 @@ export default class Mentions extends View {
 
   header(v, t) {
     const overlay = Boolean(props()?.overlay);
-    const agent = this.state.agentLabel;
-    const meta = this.last ? `${this.last} · ${this.state.time ?? "—"}` : "";
-    const countPill = v.count > 0 && mono(div().h(18).px(5).flex().flex_none().items_center().justify_center().rounded(4)
-      .bg(alpha(t.foreground, "12")).text_size(11).font_medium().text_color(t.muted).child(String(v.count)));
+    const title = this.last ? sessionTitle(this.lastAgent, null, this.state.sessionTitle || this.state.agentLabel) : "No agent session";
+    const agent = this.state.agentLabel || this.lastAgent?.program?.name || "";
+    const tipText = this.last ? [agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : ""].filter(Boolean).join(" · ") : "";
+    const iconEl = this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
+    const countLabel = v.count > 0 ? `${v.count} ${v.count === 1 ? "item" : "items"}` : "";
     const switcher = h_flex().flex_none().items_center().gap(2).p(2).rounded(6).bg(alpha(t.foreground, "0a"))
-      .children([["turn", "By turn", "t"], ["root", "By root", "r"]].map(([view, title, k]) => {
-        const active = this.ui.view === view;
-        return h_flex().id(`m-btn-${view}`).h(22).px(7).gap(4).flex_none().items_center().rounded(4)
-          .text_size(11).font_medium().role("button").accessibility_label(`${title} (${k})`)
+      .children([["turn", "Turns", "t"], ["files", "Files", "f"], ["artifacts", "Artifacts", "a"]].map(([view, name, k]) => {
+        const active = v.view === view;
+        return h_flex().id(`m-btn-${view}`).h(22).px(8).gap(4).flex_none().items_center().rounded(4)
+          .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(`${name} (${k})`)
           .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
           .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
           .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setView(view, cx); })
-          .child(div().child(title));
+          .child(div().child(name));
       }));
-    return v_flex().flex_none().px(12).pt(overlay ? 10 : 8).pb(8).gap(8).border_b(1).border_color(alpha(t.foreground, "12"))
-      .when(overlay, (el) => el.child(h_flex().items_center().gap(8)
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Mentions"))
-        .when(Boolean(countPill), (e) => e.child(countPill))
-        .child(div().flex_1())
-        .child(h_flex().id("m-close").size(24).flex_none().items_center().justify_center().rounded(6)
-          .role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
-          .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(14).text_color(t.dim)))))
-      .child(h_flex().items_center().gap(8).min_h(26)
+    return v_flex().flex_none().px(12).pt(overlay ? 10 : 8).pb(8).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
+      .child(h_flex().items_center().gap(8).min_h(22)
         .child(h_flex().flex_1().min_w(0).items_center().gap(6)
-          .when(Boolean(this.last), (e) => e
-            .when(Boolean(agent), (a) => a.child(label(agent).text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
-            .child(mono(label(meta).text_size(11).text_color(t.dim)))
-            .when(!overlay && Boolean(countPill), (c) => c.child(countPill)))
-          .when(!this.last, (e) => e.child(label("No agent session").text_size(12).text_color(t.dim))))
-        .child(switcher))
+          .when(Boolean(tipText), (e) => e.tooltip(tipText))
+          .when(Boolean(iconEl), (e) => e.child(iconEl))
+          .child(label(title).flex_1().text_size(12).font_semibold().text_color(this.last ? t.foreground : t.dim)))
+        .when(Boolean(countLabel), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(countLabel)))
+        .when(overlay, (e) => e.child(h_flex().id("m-close").size(22).flex_none().items_center().justify_center().rounded(6)
+          .cursor_pointer().role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
+          .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim)))))
+      .child(h_flex().items_center().gap(8).child(switcher))
       .child(this.toolbar(t));
   }
 
@@ -687,20 +895,29 @@ export default class Mentions extends View {
   }
 
   row(r, v, t, first = false) {
+    const byTurn = v.view === "turn";
+    const depth = r.depth ?? (r.isHeader ? 0 : 1);
+    const guides = (el, n) => !byTurn && n > 0
+      ? el.children(Array.from({ length: n }, (_, lvl) => div().absolute().top(0).bottom(0).left(12 + lvl * 14).w(1).bg(alpha(t.foreground, "14"))))
+      : el;
     if (r.isHeader) {
-      const byTurn = this.ui.view === "turn";
-      return this.rowFrame(h_flex().flex_none().h(28).px(6).gap(6).items_center().when(!first, (el) => el.mt(6)), r, v, t)
+      const base = this.rowFrame(h_flex().relative().flex_none().h(28).pl(6 + depth * 14).pr(6).gap(6).items_center()
+        .when(!first && depth === 0, (el) => el.mt(6)), r, v, t);
+      return guides(base, depth)
         .child(svg(`${MOD}/icons/chevron-${r.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
         .when(byTurn, (el) => el
           .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.title)))
           .child(label(r.sub).flex_1().text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
         .when(!byTurn, (el) => el
-          .child(label(r.title).max_w(220).text_size(12).font_medium().text_color(alpha(t.foreground, "e6")))
-          .child(label(r.sub).flex_1().text_size(11).text_color(t.dim)))
-        .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(String(r.count))))
-        .when(Boolean(r.num), (el) => el.child(div().opacity(0.75).child(keycap(String(r.num), t))));
+          .child(svg(`${MOD}/icons/${r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(13).flex_none().text_color(t.dim))
+          .child(label(r.title).when(Boolean(r.sub), (l) => l.max_w(220)).when(!r.sub, (l) => l.flex_1())
+            .text_size(12).font_medium().text_color(alpha(t.foreground, depth === 0 ? "e6" : "d9")))
+          .when(Boolean(r.sub), (e) => e.child(label(r.sub).flex_1().text_size(11).text_color(t.dim))))
+        .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(String(r.count))));
     }
-    return this.rowFrame(h_flex().flex_none().h(28).pl(24).pr(6).gap(8).items_center(), r, v, t)
+    const padL = byTurn ? 24 : 6 + depth * 14;
+    const base = this.rowFrame(h_flex().relative().flex_none().h(28).pl(padL).pr(6).gap(8).items_center(), r, v, t);
+    return guides(base, depth)
       .when(r.isUrl, (el) => el.tooltip(r.url))
       .child(kindBadge(t, r.kind, r.letter, r.isUrl))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
@@ -717,13 +934,17 @@ export default class Mentions extends View {
   }
 
   thumbs(rows, v, t) {
-    return h_flex().pl(24).pr(6).py(3).gap(6).flex_none().children(Array.from({ length: 4 }, (_, i) => {
-      const r = rows[i];
-      if (!r) return div().flex_1().min_w(0);
-      return this.rowFrame(v_flex().flex_1().p(3).gap(4), r, v, t)
-        .child(this.preview(r, 56, t).child(div().absolute().top(4).left(4).child(kindBadge(t, r.kind, r.letter, false))))
-        .child(label(r.name).w_full().text_size(10).text_color(t.muted));
-    }));
+    const depth = rows[0].depth ?? 1;
+    const padL = v.view === "turn" ? 24 : 6 + depth * 14;
+    return h_flex().relative().pl(padL).pr(6).py(3).gap(6).flex_none()
+      .when(v.view !== "turn" && depth > 0, (el) => el.children(Array.from({ length: depth }, (_, lvl) => div().absolute().top(0).bottom(0).left(12 + lvl * 14).w(1).bg(alpha(t.foreground, "14")))))
+      .children(Array.from({ length: 4 }, (_, i) => {
+        const r = rows[i];
+        if (!r) return div().flex_1().min_w(0);
+        return this.rowFrame(v_flex().flex_1().p(3).gap(4), r, v, t)
+          .child(this.preview(r, 56, t).child(div().absolute().top(4).left(4).child(kindBadge(t, r.kind, r.letter, false))))
+          .child(label(r.name).w_full().text_size(10).text_color(t.muted));
+      }));
   }
 
   list(v, t) {
@@ -744,6 +965,216 @@ export default class Mentions extends View {
         .children(keys.map((k) => keycap(k, t))).child(div().child(s))));
   }
 
+  categoryBar(v, t) {
+    const counts = v.counts ?? {};
+    return h_flex().id("m-art-cats").flex_none().flex_wrap().items_center().gap(4).px(12).pt(8).pb(4)
+      .children(ARTIFACT_CATEGORIES.map(({ id, label: name }) => {
+        const active = v.category === id;
+        const n = counts[id] ?? 0;
+        return h_flex().id(`m-cat-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(6)
+          .text_size(11).cursor_pointer().role("button").accessibility_label(`${name} (${n})`)
+          .when(active, (el) => el.bg(alpha(t.foreground, "16")).text_color(t.foreground).font_medium())
+          .when(!active, (el) => el.text_color(n > 0 ? t.dim : alpha(t.foreground, "45")).hover((s) => s.bg(alpha(t.foreground, "0a")).text_color(t.foreground)))
+          .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setCategory(id, cx); })
+          .child(div().child(name))
+          .when(n > 0 && (id === "all" || active), (el) => mono(div().text_size(10).text_color(active ? t.muted : t.dim).child(String(n))));
+      }));
+  }
+
+  artifactThumb(r, t) {
+    const kind = r.previewKind;
+    const box = h_flex().relative().flex_none().h(112).w_full().min_w(0).items_center().justify_center().overflow_hidden()
+      .rounded(6).border_1().border_color(alpha(t.foreground, "10")).bg(t.background);
+    if (kind === "image") {
+      const cached = this.cached.get(r.path);
+      return box.child(cached
+        ? image(cached).size_full()
+        : svg(`${MOD}/icons/image.svg`).size(22).text_color(t.dim));
+    }
+    if (kind === "html" || kind === "pdf" || kind === "video") {
+      const ql = this.qlThumbs.get(r.path);
+      if (ql) {
+        return box
+          .child(image(ql).size_full())
+          .when(kind === "video", (el) => el.child(h_flex().absolute().size(30).items_center().justify_center().rounded(15)
+            .bg(alpha("#000000", "99")).border_1().border_color(alpha("#ffffff", "40"))
+            .child(svg(`${MOD}/icons/play.svg`).size(13).text_color("#ffffff"))));
+      }
+      if (kind === "video") {
+        return box.child(v_flex().items_center().gap(6)
+          .child(h_flex().size(32).items_center().justify_center().rounded(16).bg(alpha(t.foreground, "12"))
+            .child(svg(`${MOD}/icons/play.svg`).size(14).text_color(t.foreground)))
+          .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+      }
+      if (kind === "html") {
+        const htmlTitle = this.htmlTitles.get(r.path) || r.name;
+        return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
+          .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))
+            .child(svg(`${MOD}/icons/globe.svg`).size(10).flex_none().text_color(t.ansi4))
+            .child(label(r.name).flex_1().text_size(9).text_color(t.dim)))
+          .child(v_flex().flex_1().p(8).gap(4).justify_center().min_w(0)
+            .child(div().text_size(11).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(htmlTitle))
+            .child(div().text_size(9).text_color(t.dim).child("HTML page"))));
+      }
+      return box.child(v_flex().w("74%").h_full().mt(10).px(8).pt(8).gap(4).rounded(4).bg(t.raised)
+        .border_1().border_color(alpha(t.foreground, "12")).items_center().justify_center()
+        .child(svg(`${MOD}/icons/file-text.svg`).size(20).text_color(t.ansi1))
+        .child(mono(div().text_size(10).font_semibold().text_color(t.dim).child("PDF"))));
+    }
+    if (kind === "url") {
+      const host = (/^https?:\/\/([^/?#]+)/.exec(r.url ?? "")?.[1]) || r.name;
+      return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
+        .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))
+          .child(svg(`${MOD}/icons/globe.svg`).size(10).flex_none().text_color(t.ansi4))
+          .child(label(host).flex_1().text_size(9).text_color(t.dim)))
+        .child(v_flex().flex_1().p(8).gap(3).justify_center().min_w(0)
+          .child(label(r.name).text_size(11).font_medium().text_color(alpha(t.foreground, "e6")))
+          .when(Boolean(r.dir), (el) => el.child(mono(label(r.dir).text_size(9).text_color(t.dim))))));
+    }
+    // Markdown / text / code: Plannotator-style miniature paper sheet excerpt.
+    const ex = this.excerpts.get(r.path);
+    if (ex && (ex.title || ex.lines.length)) {
+      return box.items_end().justify_center().child(v_flex().w("78%").h(102).px(8).pt(7).pb(4).gap(3).overflow_hidden()
+        .rounded(4).bg(t.raised).border_1().border_color(alpha(t.foreground, "12"))
+        .when(Boolean(ex.title), (el) => el.child(div().text_size(9).font_semibold().text_color(alpha(t.foreground, "e6")).truncate().child(ex.title)))
+        .children(ex.lines.slice(0, 6).map((ln) => div().text_size(8).truncate()
+          .text_color(ln.heading ? alpha(t.foreground, "bf") : t.dim)
+          .when(ln.heading, (e) => e.font_medium())
+          .child(ln.text))));
+    }
+    return box.child(v_flex().items_center().gap(5)
+      .child(svg(`${MOD}/icons/${r.category === "documents" ? "file-text" : "file"}.svg`).size(20).text_color(t.dim))
+      .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+  }
+
+  artifactCard(r, v, t) {
+    const selected = v.selId === r.id;
+    const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
+    return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(8).border_1().cursor_pointer()
+      .border_color(ringed ? t.accent : selected ? alpha(t.foreground, "26") : alpha(t.foreground, "10"))
+      .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
+      .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
+      .on_click((_e, cx) => { this.usingKeys = false; this.openPreview(r, cx); })
+      .child(this.artifactThumb(r, t))
+      .child(v_flex().min_w(0).gap(1).px(2)
+        .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
+        .child(h_flex().items_center().gap(6)
+          .child(label(r.typeLabel).flex_1().text_size(11).text_color(t.dim))
+          .child(mono(div().flex_none().text_size(10).text_color(alpha(t.foreground, "66")).child(r.age)))));
+  }
+
+  artifactsGrid(v, t) {
+    const st = this.state;
+    const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
+    const empty = st.error || (this.ui.q ? "No artifact matches that filter." : v.category !== "all" ? `No ${v.category} in this session.` : st.data ? "No artifacts in this session yet." : this.last ? "Reading session…" : "Focus an agent to see its artifacts.");
+    const children = [];
+    if (v.empty) {
+      children.push(div().px(12).py(28).text_center().text_size(12).whitespace_normal().text_color(st.error ? t.ansi1 : t.dim).child(empty));
+    } else {
+      (v.sections ?? []).forEach((sec, si) => {
+        children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
+        for (let i = 0; i < sec.items.length; i += cols) {
+          const slice = sec.items.slice(i, i + cols);
+          children.push(h_flex().w_full().min_w(0).gap(8).mb(8).children(
+            Array.from({ length: cols }, (_, j) => slice[j] ? this.artifactCard(slice[j], v, t) : div().flex_1().min_w(0))
+          ));
+        }
+      });
+    }
+    return v_flex().flex_1().min_h(0).w_full()
+      .child(this.categoryBar(v, t))
+      .child(v_flex().id("m-art-grid").flex_1().min_h(0).w_full().px(10).py(4).overflow_y_scrollbar()
+        .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
+        .children(children));
+  }
+
+  previewView(t) {
+    const r = this.previewItem, st = this.previewState ?? { loading: true, kind: previewKind(r), mode: "preview" };
+    const kind = st.kind;
+    const typeLbl = r.typeLabel || fileTypeLabel(r);
+    const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
+    const shownPath = r.isUrl ? r.url : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
+    const openExternal = () => { if (r.isUrl) exec("open", [r.url]); else this.openDefault(r.path); };
+    const topBar = v_flex().flex_none().px(12).pt(8).pb(8).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
+      .child(h_flex().items_center().gap(8).min_h(26)
+        .child(h_flex().id("m-preview-back").h(26).px(7).gap(4).flex_none().items_center().rounded(6)
+          .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
+          .role("button").accessibility_label("Back to Mentions").hover((s) => s.bg(alpha(t.foreground, "14")))
+          .on_click((_e, cx) => this.closePreview(cx))
+          .child(svg(`${MOD}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
+          .child(div().child("Back")))
+        .child(label(r.name).flex_1().text_size(13).font_semibold().text_color(t.foreground))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(typeLbl))
+        .when(canToggleSource, (el) => el.child(actionButton(t, {
+          id: "preview-mode", text: st.mode === "source" ? "Preview" : "Source",
+          icon: st.mode === "source" ? "eye" : "code-xml", key: "s",
+          onClick: (_e, cx) => this.togglePreviewSource(cx),
+        }))))
+      .child(mono(label(shownPath).w_full().text_size(11).text_color(t.dim)))
+      .child(h_flex().flex_wrap().items_center().gap(4)
+        .when(kind === "url" || kind === "html", (el) => el.child(actionButton(t, { id: "p-browser", text: "Open in Browser", icon: "external-link", key: "o", primary: true, onClick: openExternal })))
+        .when(kind === "video" || kind === "pdf", (el) => el.child(actionButton(t, { id: "p-open", text: "Open in Default app", icon: "app-window", key: "o", primary: true, onClick: openExternal })))
+        .when(kind === "markdown" || kind === "text" || kind === "image", (el) => el
+          .child(actionButton(t, { id: "p-files", text: "Herdr Files", icon: "folder-tree", primary: true, onClick: () => this.openInFiles(r.path) }))
+          .child(actionButton(t, { id: "p-default", text: "Default app", icon: "app-window", key: "o", onClick: openExternal })))
+        .when(kind === "html" || kind === "video" || kind === "pdf", (el) => el.child(actionButton(t, { id: "p-files2", text: "Herdr Files", icon: "folder-tree", onClick: () => this.openInFiles(r.path) })))
+        .when(kind === "markdown" || kind === "text" || kind === "html", (el) => el.child(actionButton(t, { id: "p-nvim", text: "Neovim", icon: "square-pen", key: "e", onClick: () => this.nvim(r) })))
+        .child(actionButton(t, { id: "p-copy", text: this.copied ? "Copied" : (r.isUrl ? "Copy URL" : "Copy path"), icon: this.copied ? "check" : "copy", key: "y", onClick: (_e, cx) => this.act("y", r, cx) })));
+
+    let body;
+    if (st.loading) {
+      body = h_flex().size_full().items_center().justify_center().bg(t.background)
+        .child(div().text_size(12).text_color(t.dim).child("Loading preview…"));
+    } else if (st.error) {
+      body = v_flex().size_full().p(20).gap(10).items_center().justify_center().bg(t.background)
+        .child(div().text_size(12).text_color(t.dim).text_center().whitespace_normal().child(st.error))
+        .when(!r.isUrl, (el) => el.child(actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal })));
+    } else if (kind === "image") {
+      const cached = this.cached.get(r.path);
+      body = h_flex().size_full().p(12).items_center().justify_center().bg(t.background)
+        .child(cached ? image(cached).max_w_full().max_h_full() : div().text_size(12).text_color(t.dim).child("Preview unavailable"));
+    } else if (kind === "markdown" && st.mode === "preview") {
+      body = div().id("m-preview-md").size_full().overflow_y_scrollbar().px(14).py(12).bg(t.background)
+        .child(TextView.markdown(`m-md-${this.previewSeq}-${r.path}`, st.text ?? "").selectable(true).scrollable(false).text_size(13));
+    } else if ((kind === "text" || st.mode === "source") && st.editor) {
+      body = div().id("m-preview-code").size_full().min_w(0).overflow_hidden().bg(t.background)
+        .child(Editor.new(st.editor).size_full());
+    } else if (kind === "html" || kind === "video" || kind === "pdf") {
+      const ql = st.qlLarge;
+      const note = kind === "html"
+        ? "Static QuickLook snapshot · Open in Browser for live interactive page"
+        : kind === "video"
+          ? "Video poster · Open in Default app to play with audio"
+          : "First page preview · Open in Default app to read all pages";
+      body = v_flex().size_full().p(14).gap(12).items_center().justify_center().overflow_y_scrollbar().bg(t.background)
+        .when(Boolean(ql), (el) => el.child(h_flex().relative().flex_1().min_h(160).w_full().items_center().justify_center().overflow_hidden()
+          .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome)
+          .child(image(ql).max_w_full().max_h_full())
+          .when(kind === "video", (vEl) => vEl.child(h_flex().absolute().size(48).items_center().justify_center().rounded(24)
+            .bg(alpha("#000000", "a6")).border_1().border_color(alpha("#ffffff", "4d")).cursor_pointer()
+            .on_click(openExternal)
+            .child(svg(`${MOD}/icons/play.svg`).size(20).text_color("#ffffff"))))))
+        .when(!ql, (el) => el.child(v_flex().items_center().gap(8).py(24)
+          .child(svg(`${MOD}/icons/${kind === "html" ? "globe" : kind === "video" ? "film" : "file-text"}.svg`).size(28).text_color(t.dim))
+          .child(div().text_size(12).text_color(t.muted).child(r.name))))
+        .child(div().text_size(11).text_color(t.dim).text_center().whitespace_normal().child(note));
+    } else {
+      // URL
+      body = v_flex().size_full().p(18).gap(12).items_center().justify_center().bg(t.background)
+        .child(h_flex().size(40).items_center().justify_center().rounded(10).bg(alpha(t.ansi4, "1a"))
+          .child(svg(`${MOD}/icons/globe.svg`).size(20).text_color(t.ansi4)))
+        .child(div().text_size(14).font_semibold().text_color(t.foreground).text_center().whitespace_normal().child(r.name))
+        .child(mono(div().max_w_full().px(10).py(6).rounded(6).bg(alpha(t.foreground, "08")).text_size(11).text_color(t.muted).whitespace_normal().child(r.url ?? "")))
+        .when(Boolean(r.snippet), (el) => el.child(div().max_w_full().text_size(11).text_color(t.dim).text_center().whitespace_normal().child(r.snippet)));
+    }
+
+    return v_flex().size_full().min_h(0)
+      .child(topBar)
+      .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(body))
+      .child(div().flex_none().px(12).py(7).border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
+        .child(this.hints(t, [[["esc"], "back"], [["[", "]"], "prev/next"], [["o"], "open"], [["y"], "copy"]])));
+  }
+
   inspector(v, t) {
     const d = v.detail, r = v.cur;
     if (!d) return null;
@@ -756,12 +1187,14 @@ export default class Mentions extends View {
       .when(d.isImg && this.cached.has(r.path), (el) => el.child(this.preview(r, 128, t)))
       .child(h_flex().items_center().gap(8)
         .when(!d.isHeader, (el) => el.child(kindBadge(t, d.kind, d.letter, d.isUrl)))
+        .when(d.isHeader && d.isFolder, (el) => el.child(svg(`${MOD}/icons/folder.svg`).size(14).flex_none().text_color(t.dim)))
         .child(label(d.name).flex_1().font_semibold().text_size(13).text_color(t.foreground))
         .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(d.meta))))
       .child(mono(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.dim).child(d.path)))
       .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step in"]]) :
         h_flex().flex_wrap().items_center().gap(4)
           .child(actBtn(d.isUrl ? "Open" : "Herdr Files", "enter", d.isUrl ? "external-link" : "folder-tree", "↵"))
+          .child(actBtn("Preview", "p", "eye"))
           .when(!d.isUrl && !d.isImg, (el) => el.child(actBtn("Neovim", "e", "square-pen")))
           .when(!d.isUrl, (el) => el.child(actBtn("Default app", "o", "app-window")))
           .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
@@ -777,18 +1210,31 @@ export default class Mentions extends View {
     const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)
       .when(overlay, (s) => s.border_1().border_color(t.border).rounded(12))
       .overflow_hidden().track_focus(this.listFocus).tab_index(0)
+      .on_size_change((size, cx) => {
+        const z = Number(settings()?.zoom) || 1;
+        const w = Math.round((size?.width ?? 420) / z);
+        if (Math.abs(w - this.panelWidth) >= 24) { this.panelWidth = w; cx.notify(); }
+      })
       .on_key_down((e, cx) => {
         if (!this.listFocus.is_focused() || e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return;
         const printable = /^[\x21-\x7e]$/.test(e.key_char ?? "") ? e.key_char : null;
         const key = printable || (e.key === "g" && e.modifiers?.shift ? "G" : e.key);
         this.usingKeys = true;
         if (this.key(key, cx)) cx.stop_propagation();
-      })
-      .child(this.header(v, t)).child(this.list(v, t));
+      });
+    if (this.previewItem) return el.child(this.previewView(t));
+    el.child(this.header(v, t));
+    if (v.view === "artifacts") {
+      return el.child(this.artifactsGrid(v, t))
+        .child(div().flex_none().px(12).py(7)
+          .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
+          .child(this.hints(t, [[["↵"], "preview"], [["j", "k"], "move"], [["t", "f", "a"], "view"], [["esc"], "terminal"]])));
+    }
+    el.child(this.list(v, t));
     const detail = this.inspector(v, t);
     if (detail) el.child(detail);
     return el.child(div().flex_none().px(12).py(7)
       .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["1–9"], "group"], [["esc"], "terminal"]])));
+      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["p"], "preview"], [["esc"], "terminal"]])));
   }
 }

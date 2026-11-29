@@ -23,7 +23,8 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
-    View: class {}, div: element, svg: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), Date,
+    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), Date,
+    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "",
     spaces: forbidden, shared: only((k) => kept[k]), setShared: only((k, v) => { kept[k] = plain(v); }),
     run: (...args) => calls.push(plain(args)),
     exec: (command, args) => {

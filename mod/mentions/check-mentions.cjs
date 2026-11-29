@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, detectAgent, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf };", ctx);
-const { parseSession, buildView, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractDocExcerpt, extractHtmlTitle };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractDocExcerpt, extractHtmlTitle } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -224,7 +224,17 @@ check("ages, paths, snippets", () => {
 
 // ---- buildView ----
 const allTurnOpen = () => Object.fromEntries(data.turns.map((t) => [t.id, true]));
-const allRootOpen = () => Object.fromEntries(Object.keys(data.roots).map((id) => [`r:${id}`, true]));
+const allFilesOpen = (d = data) => {
+  const opened = {};
+  for (let pass = 0; pass < 8; pass++) {
+    let added = false;
+    for (const r of buildView(d, { view: "files", opened }).rows) {
+      if (r.isHeader && !opened[r.id]) { opened[r.id] = true; added = true; }
+    }
+    if (!added) break;
+  }
+  return opened;
+};
 
 check("groups are collapsed by default; first header is selected", () => {
   const v = buildView(data, { view: "turn" });
@@ -240,7 +250,7 @@ check("By turn: oldest turn first (chat order), files then images, written first
   const heads = v.rows.filter((r) => r.isHeader);
   assert.equal(heads[0].sub, "read the inbox mod please");
   assert.equal(heads[1].sub, "apply the pin button");
-  assert.deepEqual(plain(heads.map((h) => h.num)), [1, 2]);
+  assert.equal(heads[0].num, undefined);
   const t0 = v.rows.slice(1, v.rows.indexOf(heads[1]));
   const t1 = v.rows.slice(v.rows.indexOf(heads[1]) + 1);
   assert.equal(t1[0].kind, "M");
@@ -258,22 +268,68 @@ check("By turn: oldest turn first (chat order), files then images, written first
   assert.equal(v.count, new Set(data.entries.map((e) => e.fk)).size);
 });
 
-check("By root: wt first, live second, links last, deduped with ×N and best kind", () => {
-  const v = buildView(data, { view: "root", opened: allRootOpen() });
-  const heads = v.rows.filter((r) => r.isHeader).map((h) => h.gid);
-  assert.equal(heads[0], "r:wt");
-  assert.equal(heads[1], "r:live");
-  assert.equal(heads.at(-1), "r:urls");
+check("Files tree: wt first, live second, links last, nested folders compacted, deduped with ×N and best kind", () => {
+  const v = buildView(data, { view: "files", opened: allFilesOpen() });
+  const roots = v.rows.filter((r) => r.isRoot).map((h) => h.id);
+  assert.equal(roots[0], "r:wt");
+  assert.equal(roots[1], "r:live");
+  assert.equal(roots.at(-1), "r:urls");
+  const sub = v.rows.find((r) => r.isHeader && r.parentId === "r:wt");
+  assert.equal(sub.title, "mods/inbox");
+  assert.equal(sub.depth, 1);
   const rv = v.rows.filter((r) => r.name === "row-view.js" && r.root === "wt");
   assert.equal(rv.length, 1);
   assert.equal(rv[0].kind, "M");
   assert.equal(rv[0].meta, "×2 · 4m");
-  assert.equal(rv[0].where, "mods/inbox");
+  assert.equal(rv[0].where, "");
+  assert.equal(rv[0].depth, 2);
+  assert.equal(rv[0].parentId, sub.id);
   assert.equal(v.rows.find((r) => r.name === "after.png").meta, "4m");
 });
 
+check("Files tree: shared parent directories group, single-file subfolders inline, UUIDs compact", () => {
+  const treeLines = [
+    user(0, "Inspect agents2 and plannotator"),
+    asst(1,
+      call("read", { path: `${HOME}/dev/personal/tools/agents2/docs/catalog.md` }),
+      call("read", { path: `${HOME}/dev/personal/tools/agents2/docs/guide.md` }),
+      call("read", { path: `${HOME}/dev/personal/tools/agents2/src/apply/apply.ts` }),
+      call("read", { path: `${HOME}/dev/personal/tools/agents2/pi/agent/extensions/a.ts` }),
+      call("read", { path: `${HOME}/.plannotator/inbox/index.json` }),
+      call("read", { path: `${HOME}/.plannotator/inbox/projects/agents2/thread.json` }),
+      call("read", { path: `${HOME}/.gemini/antigravity-cli/brain/d83e9df2-97c7-4e6c-97c0-ddedfa46399c/.system_generated/logs/transcript.jsonl` }),
+      call("read", { path: `${HOME}/.gemini/antigravity-cli/brain/d83e9df2-97c7-4e6c-97c0-ddedfa46399c/.system_generated/steps/5/output.txt` }),
+      call("read", { path: "/opt/homebrew/bin/node" }),
+    ),
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const td = parseSession(treeLines, { cwd: CWD, home: HOME, now: NOW });
+  const collapsed = buildView(td, { view: "files" });
+  const topTitles = collapsed.rows.map((r) => r.title);
+  assert.deepEqual(plain(topTitles.slice().sort()), [
+    "/opt/homebrew/bin",
+    "~/.plannotator/inbox",
+    "~/dev/personal/tools/agents2",
+    "~/…/d83e9df2…/.system_generated",
+  ]);
+  // agents2: docs (2 files) stays a folder; single-file src/apply and pi/agent/extensions inline directly with `where`.
+  const agentsRoot = collapsed.rows.find((r) => r.title === "~/dev/personal/tools/agents2");
+  assert.equal(agentsRoot.count, 4);
+  const openedAgents = buildView(td, { view: "files", opened: { [agentsRoot.id]: true } });
+  const kids = openedAgents.rows.filter((r) => r.parentId === agentsRoot.id);
+  assert.equal(kids[0].isFolder && kids[0].title === "docs" && kids[0].count === 2, true);
+  assert.equal(kids.find((r) => r.name === "a.ts").where, "pi/agent/extensions");
+  assert.equal(kids.find((r) => r.name === "apply.ts").where, "src/apply");
+  // .system_generated: logs/transcript.jsonl and steps/5/output.txt inline directly without 1-file folder wrappers.
+  const gemRoot = collapsed.rows.find((r) => r.title.includes("d83e9df2…"));
+  const openedGem = buildView(td, { view: "files", opened: { [gemRoot.id]: true } });
+  const gemKids = openedGem.rows.filter((r) => r.parentId === gemRoot.id);
+  assert.equal(gemKids.find((r) => r.name === "transcript.jsonl").where, "logs");
+  assert.equal(gemKids.find((r) => r.name === "output.txt").where, "steps/5");
+  assert.equal(compactLabel("brain/d83e9df2-97c7-4e6c-97c0-ddedfa46399c/.system_generated"), "brain/d83e9df2…/.system_generated");
+});
+
 check("filter matches name, dir, root label, tag and URL, auto-expanding collapsed groups", () => {
-  const names = (q) => buildView(data, { view: "root", q }).rows.filter((r) => !r.isHeader).map((r) => r.name).sort();
+  const names = (q) => buildView(data, { view: "files", q }).rows.filter((r) => !r.isHeader).map((r) => r.name).sort();
   assert.deepEqual(plain(names("store")), ["store.js"]);
   assert.deepEqual(plain(names("SCRATCH")), ["after.png", "shot.png"]);
   assert.deepEqual(plain(names("pull/2")), ["github.com"]);
@@ -282,25 +338,27 @@ check("filter matches name, dir, root label, tag and URL, auto-expanding collaps
   assert.equal(buildView(data, { q: "zzz" }).detail, null);
 });
 
-check("opening one group shows only its rows", () => {
-  const v = buildView(data, { view: "root", opened: { "r:live": true } });
-  const wt = v.rows.find((r) => r.gid === "r:wt");
-  const live = v.rows.find((r) => r.gid === "r:live");
+check("opening one group shows only its rows (single-file subfolder inlined straight into live root)", () => {
+  const v = buildView(data, { view: "files", opened: { "r:live": true } });
+  const wt = v.rows.find((r) => r.id === "r:wt");
+  const live = v.rows.find((r) => r.id === "r:live");
+  const file = v.rows.find((r) => r.parentId === "r:live");
   assert.equal(wt.isHeader && wt.isClosed, true);
   assert.equal(live.isHeader && live.isClosed, false);
-  assert.equal(v.rows.filter((r) => r.gid === "r:wt").length, 1);
-  assert.ok(v.rows.filter((r) => r.gid === "r:live").length > 1);
-  assert.equal(v.selId, v.rows.find((r) => !r.isHeader).id);
+  assert.equal(v.rows.filter((r) => r.parentId === "r:wt").length, 0);
+  assert.equal(file.name, "row-view.js");
+  assert.equal(file.where, "mods/inbox");
+  assert.equal(v.selId, file.id);
 });
 
 check("selection follows the file across view switches", () => {
   const turn = buildView(data, { view: "turn", opened: allTurnOpen() });
   const store = turn.rows.find((r) => r.name === "store.js");
   const ui = pickRow(store, { view: "turn" });
-  const root = buildView(data, { ...ui, view: "root", opened: allRootOpen() });
-  assert.equal(root.cur.name, "store.js");
-  assert.equal(root.cur.id, store.fk);
-  const back = buildView(data, { ...ui, view: "turn", opened: allTurnOpen(), sel: root.selId, selFile: root.selFile });
+  const files = buildView(data, { ...ui, view: "files", opened: allFilesOpen() });
+  assert.equal(files.cur.name, "store.js");
+  assert.equal(files.cur.id, store.fk);
+  const back = buildView(data, { ...ui, view: "turn", opened: allTurnOpen(), sel: files.selId, selFile: files.selFile });
   assert.equal(back.selId, store.id);
   const head = buildView(data, { view: "turn", sel: turn.rows[0].id });
   assert.equal(head.cur.isHeader, true);
@@ -309,8 +367,8 @@ check("selection follows the file across view switches", () => {
 
 // ---- stepKey ----
 check("j/k/Home/End move and clamp", () => {
-  const opened = allRootOpen();
-  const v = buildView(data, { view: "root", opened }), r = v.rows, ids = r.map((x) => x.id);
+  const opened = allFilesOpen();
+  const v = buildView(data, { view: "files", opened }), r = v.rows, ids = r.map((x) => x.id);
   assert.equal(stepKey("j", r, ids[1], opened).sel, ids[2]);
   assert.equal(stepKey("ArrowDown", r, ids[1], opened).sel, ids[2]);
   assert.equal(stepKey("k", r, ids[0], opened).sel, ids[0]);
@@ -322,30 +380,36 @@ check("j/k/Home/End move and clamp", () => {
   assert.equal(stepKey("j", [], null), null);
 });
 
-check("[ ] and 1–9 jump to groups (expanding collapsed ones on 1–9)", () => {
-  const opened = allRootOpen();
-  const r = buildView(data, { view: "root", opened }).rows;
-  const heads = r.map((x, i) => (x.isHeader ? i : -1)).filter((i) => i >= 0);
+check("[ ] jump between top-level groups and 1–9 are disabled", () => {
+  const opened = allFilesOpen();
+  const r = buildView(data, { view: "files", opened }).rows;
+  const heads = r.map((x, i) => (x.isRoot ? i : -1)).filter((i) => i >= 0);
   assert.equal(stepKey("]", r, r[1].id, opened).sel, r[heads[1] + 1].id);
   assert.equal(stepKey("[", r, r[heads[1] + 1].id, opened).sel, r[heads[0] + 1].id);
   assert.equal(stepKey("[", r, r[1].id, opened).sel, r[1].id);
-  assert.equal(stepKey("2", r, r[0].id, opened).sel, r[heads[1] + 1].id);
-  assert.equal(stepKey("9", r, r[0].id, opened).sel, r[0].id);
+  assert.equal(stepKey("2", r, r[0].id, opened), null);
+  assert.equal(stepKey("9", r, r[0].id, opened), null);
   const last = heads.at(-1);
   assert.equal(stepKey("]", r, r[last + 1].id, opened).sel, r[last + 1].id);
-  // Collapsed by default: 1-9 requests expand
-  const collapsed = buildView(data, { view: "root" }).rows;
-  assert.deepEqual(plain(stepKey("2", collapsed, collapsed[0].id, {})), { expand: collapsed[1].gid });
 });
 
-check("h/l fold, unfold, step out and in", () => {
-  const opened = allRootOpen();
-  const r = buildView(data, { view: "root", opened }).rows;
-  assert.deepEqual(plain(stepKey("h", r, r[0].id, opened)), { toggle: r[0].gid });
-  assert.equal(stepKey("h", r, r[2].id, opened).sel, r[0].id);
-  assert.equal(stepKey("l", r, r[0].id, opened).sel, r[1].id);
-  assert.equal(stepKey("l", r, r[1].id, opened), null);
-  const shut = {}, r2 = buildView(data, { view: "root", opened: shut }).rows;
+check("h/l fold, unfold, and step through multi-level tree", () => {
+  const opened = allFilesOpen();
+  const r = buildView(data, { view: "files", opened }).rows;
+  // r[0] is r:wt (depth 0), r[1] is mods/inbox (depth 1), r[2] is row-view.js (depth 2)
+  assert.equal(r[0].depth, 0);
+  assert.equal(r[1].depth, 1);
+  assert.equal(r[2].depth, 2);
+  assert.deepEqual(plain(stepKey("h", r, r[0].id, opened)), { toggle: r[0].id });
+  assert.equal(stepKey("h", r, r[2].id, opened).sel, r[1].id, "file jumps to its direct folder");
+  assert.deepEqual(plain(stepKey("h", r, r[1].id, opened)), { toggle: r[1].id }, "open subfolder folds");
+  const subClosed = { ...opened, [r[1].id]: false };
+  const rSub = buildView(data, { view: "files", opened: subClosed }).rows;
+  assert.equal(stepKey("h", rSub, r[1].id, subClosed).sel, r[0].id, "closed subfolder jumps to parent root");
+  assert.equal(stepKey("l", r, r[0].id, opened).sel, r[1].id, "open root steps into subfolder");
+  assert.equal(stepKey("l", r, r[1].id, opened).sel, r[2].id, "open subfolder steps into first file");
+  assert.equal(stepKey("l", r, r[2].id, opened), null, "file is a leaf");
+  const shut = {}, r2 = buildView(data, { view: "files", opened: shut }).rows;
   assert.deepEqual(plain(stepKey("ArrowRight", r2, r2[0].id, shut)), { toggle: r2[0].gid });
   assert.equal(stepKey("left", r2, r2[0].id, shut).sel, r2[0].id);
 });
@@ -501,6 +565,93 @@ check("parseSession: OpenCode exported messages and parts", () => {
   assert.equal(d.entries.find((e) => e.name === "sync.sh").kind, "S");
   assert.equal(d.entries.find((e) => e.name === "lint.ts").kind, "R");
   assert.equal(d.entries.find((e) => e.isUrl).url, "https://opencode.ai/docs");
+});
+
+check("sessionTitle prefers human pane/tab/status names and skips generic shells, numbers, and prompts", () => {
+  assert.equal(sessionTitle({ pane_name: "Mentions Redesign", tab_name: "1" }, null, "Antigravity"), "Mentions Redesign");
+  assert.equal(sessionTitle({ pane_name: null, tab_name: "Mentions UI Support" }, null, "Antigravity"), "Mentions UI Support");
+  assert.equal(sessionTitle({ tab_name: "1", title: "iurysouza@mac:~/dev" }, { status: { msg: "Fix auth race" } }, "Antigravity"), "Fix auth race");
+  assert.equal(sessionTitle({ tab_name: "agy", title: "zsh" }, null, "Antigravity"), "Antigravity");
+  assert.equal(sessionTitle(null, null, ""), "Current session");
+});
+
+check("artifactCategory, fileTypeLabel, previewKind and editorLanguage classify every media type", () => {
+  assert.equal(artifactCategory({ path: "/tmp/shot.png" }), "images");
+  assert.equal(fileTypeLabel({ path: "/tmp/shot.png" }), "PNG image");
+  assert.equal(previewKind({ path: "/tmp/shot.png" }), "image");
+  assert.equal(artifactCategory({ path: "/tmp/demo.mp4" }), "videos");
+  assert.equal(fileTypeLabel({ path: "/tmp/demo.mp4" }), "MP4 video");
+  assert.equal(previewKind({ path: "/tmp/demo.mp4" }), "video");
+  assert.equal(artifactCategory({ path: "/tmp/report.html" }), "pages");
+  assert.equal(fileTypeLabel({ path: "/tmp/report.html" }), "HTML page");
+  assert.equal(previewKind({ path: "/tmp/report.html" }), "html");
+  assert.equal(artifactCategory({ isUrl: true, url: "https://example.com" }), "pages");
+  assert.equal(fileTypeLabel({ isUrl: true, url: "https://example.com" }), "Web page");
+  assert.equal(previewKind({ isUrl: true, url: "https://example.com" }), "url");
+  assert.equal(artifactCategory({ path: "/tmp/plan.md" }), "documents");
+  assert.equal(fileTypeLabel({ path: "/tmp/plan.md" }), "Markdown");
+  assert.equal(previewKind({ path: "/tmp/plan.md" }), "markdown");
+  assert.equal(artifactCategory({ path: "/tmp/spec.pdf" }), "documents");
+  assert.equal(fileTypeLabel({ path: "/tmp/spec.pdf" }), "PDF document");
+  assert.equal(previewKind({ path: "/tmp/spec.pdf" }), "pdf");
+  assert.equal(artifactCategory({ path: "/tmp/app.tsx" }), "other");
+  assert.equal(fileTypeLabel({ path: "/tmp/app.tsx" }), "TSX");
+  assert.equal(previewKind({ path: "/tmp/app.tsx" }), "text");
+  assert.equal(editorLanguage("app.tsx"), "js");
+  assert.equal(editorLanguage("Makefile"), "makefile");
+});
+
+check("timeBucket groups Today, Yesterday, and Earlier cleanly", () => {
+  const now = new Date(2026, 10, 29, 15, 30, 0).getTime();
+  assert.equal(timeBucket(new Date(2026, 10, 29, 9, 0, 0).getTime(), now), "Today");
+  assert.equal(timeBucket(new Date(2026, 10, 28, 22, 0, 0).getTime(), now), "Yesterday");
+  assert.equal(timeBucket(new Date(2026, 10, 26, 12, 0, 0).getTime(), now), "Earlier");
+});
+
+check("extractDocExcerpt strips frontmatter/markdown and extractHtmlTitle grabs <title> or <h1>", () => {
+  const ex = extractDocExcerpt("---\ntitle: ignored\n---\n\n# Daily Report\n\nAll **four** pieces [fit](https://x.test).\n\n## Next\n- Ship it\n");
+  assert.equal(ex.title, "Daily Report");
+  assert.equal(ex.lines[0].text, "All four pieces fit.");
+  assert.equal(ex.lines[1].text, "Next");
+  assert.equal(ex.lines[1].heading, true);
+  assert.equal(extractHtmlTitle("<html><head><title>  PR Explainer  </title></head><body><h1>Ignored</h1></body></html>"), "PR Explainer");
+  assert.equal(extractHtmlTitle("<html><body><h1>Fallback Heading</h1></body></html>"), "Fallback Heading");
+});
+
+check("buildArtifacts counts categories, filters by category and search, groups by day, and supports flat stepKey", () => {
+  const now = new Date(2026, 10, 29, 16, 0, 0).getTime();
+  const iso = (d) => d.toISOString();
+  const artLines = [
+    { type: "message", timestamp: iso(new Date(2026, 10, 27, 10, 0, 0)), message: { role: "user", content: [{ type: "text", text: "Earlier work" }] } },
+    { type: "message", timestamp: iso(new Date(2026, 10, 27, 10, 5, 0)), message: { role: "assistant", content: [
+      call("write", { path: `${CWD}/demo.mp4` }),
+      call("write", { path: `${CWD}/explainer.html` }),
+    ] } },
+    { type: "message", timestamp: iso(new Date(2026, 10, 28, 14, 0, 0)), message: { role: "user", content: [{ type: "text", text: "Yesterday" }] } },
+    { type: "message", timestamp: iso(new Date(2026, 10, 28, 14, 5, 0)), message: { role: "assistant", content: [
+      call("write", { path: `${CWD}/shot.png` }),
+      text("See https://example.com/live"),
+    ] } },
+    { type: "message", timestamp: iso(new Date(2026, 10, 29, 15, 0, 0)), message: { role: "user", content: [{ type: "text", text: "Today" }] } },
+    { type: "message", timestamp: iso(new Date(2026, 10, 29, 15, 10, 0)), message: { role: "assistant", content: [
+      call("write", { path: `${CWD}/report.md` }),
+      call("edit", { path: `${CWD}/main.js` }),
+    ] } },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const ad = parseSession(artLines, { cwd: CWD, home: HOME, now });
+  const all = buildArtifacts(ad);
+  assert.equal(all.view, "artifacts");
+  assert.deepEqual(plain(all.counts), { all: 6, images: 1, videos: 1, pages: 2, documents: 1, other: 1 });
+  assert.deepEqual(plain(all.sections.map((s) => s.label)), ["Today", "Yesterday", "Earlier"]);
+  const pages = buildArtifacts(ad, { category: "pages" });
+  assert.equal(pages.rows.length, 2);
+  assert.equal(pages.counts.all, 6, "category counts stay visible across category clicks");
+  const search = buildArtifacts(ad, { q: "html" });
+  assert.equal(search.rows.length, 1);
+  assert.equal(search.rows[0].name, "explainer.html");
+  // Flat grid left/right navigation
+  assert.equal(stepKey("l", all.rows, all.rows[0].id).sel, all.rows[1].id);
+  assert.equal(stepKey("h", all.rows, all.rows[1].id).sel, all.rows[0].id);
 });
 
 console.log(`\n${passed} checks passed`);

@@ -28,6 +28,25 @@ const BIN_MAP = {
   agent: "cursor",
 };
 
+const GENERIC_TITLES = new Set(["zsh", "bash", "fish", "sh", "tcsh", "dash", "agy", "pi", "claude", "codex", "cursor", "opencode", "agent", "antigravity", "claude-code"]);
+
+// Human-friendly title for the Mentions header (skips bare numbers, shell prompts and raw binary names).
+export function sessionTitle(agentEntry, info = null, fallbackLabel = "") {
+  const usable = (s) => {
+    if (typeof s !== "string") return "";
+    const t = s.trim();
+    if (!t || /^\d+$/.test(t)) return "";
+    if (GENERIC_TITLES.has(t.toLowerCase())) return "";
+    if (/^[^\s@]+@[^\s:]+:/.test(t)) return "";
+    return t;
+  };
+  for (const cand of [agentEntry?.pane_name, agentEntry?.tab_name, info?.status?.msg, info?.name, agentEntry?.title, info?.title]) {
+    const hit = usable(cand);
+    if (hit) return hit;
+  }
+  return fallbackLabel || "Current session";
+}
+
 // Detect which supported agent is running in a Herdr terminal from `hc get --json` (`info`) and optional `agents()` entry.
 export function detectAgent(info, agentEntry = null) {
   if (info?.labels?.["pi.session.file"] || info?.labels?.["pi.session"]?.startsWith("/")) return "pi";
@@ -97,6 +116,124 @@ export const KINDS = {
 };
 export const URLS = { id: "urls", label: "Links", tag: "urls", path: "URLs" };
 const IMAGE = /\.(png|jpe?g|webp|gif|svg)$/i;
+const EXT_IMAGES = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "avif", "heic"]);
+const EXT_VIDEOS = new Set(["mp4", "mov", "webm", "mkv", "m4v", "avi"]);
+const EXT_PAGES = new Set(["html", "htm"]);
+const EXT_DOCS = new Set(["md", "markdown", "mdx", "pdf", "txt", "rst", "adoc", "org", "rtf", "doc", "docx"]);
+const EXT_MARKDOWN = new Set(["md", "markdown", "mdx"]);
+
+const TYPE_LABELS = {
+  md: "Markdown", markdown: "Markdown", mdx: "MDX",
+  html: "HTML page", htm: "HTML page",
+  pdf: "PDF document", txt: "Text", log: "Log", csv: "CSV", xml: "XML", rtf: "RTF", doc: "Word doc", docx: "Word doc",
+  png: "PNG image", jpg: "JPEG image", jpeg: "JPEG image", webp: "WebP image", gif: "GIF image", svg: "SVG image", bmp: "BMP image", ico: "Icon", avif: "AVIF image", heic: "HEIC image",
+  mp4: "MP4 video", mov: "MOV video", webm: "WebM video", mkv: "MKV video", m4v: "M4V video", avi: "AVI video",
+  js: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", jsx: "JSX",
+  ts: "TypeScript", mts: "TypeScript", cts: "TypeScript", tsx: "TSX",
+  json: "JSON", jsonc: "JSON", jsonl: "JSONL", yaml: "YAML", yml: "YAML", toml: "TOML",
+  css: "CSS", scss: "SCSS", py: "Python", rs: "Rust", go: "Go",
+  sh: "Shell script", bash: "Shell script", zsh: "Shell script",
+  sql: "SQL", rb: "Ruby", java: "Java", kt: "Kotlin", kts: "Kotlin", swift: "Swift",
+  c: "C", h: "C header", cpp: "C++", cc: "C++", hpp: "C++", lua: "Lua", php: "PHP", graphql: "GraphQL", gql: "GraphQL",
+};
+
+const EDITOR_LANGUAGES = {
+  js: "js", mjs: "js", cjs: "js", jsx: "js", ts: "js", mts: "js", cts: "js", tsx: "js",
+  json: "json", jsonc: "json", yaml: "yaml", yml: "yaml", rs: "rust", go: "go", py: "python",
+  sh: "sh", bash: "bash", zsh: "zsh", css: "css", c: "c", h: "c", cpp: "cpp", cc: "cpp", cxx: "cpp", hpp: "cpp",
+  java: "java", kt: "kotlin", kts: "kotlin", rb: "ruby", php: "php", sql: "sql", lua: "lua", graphql: "graphql", gql: "graphql",
+};
+
+export const ARTIFACT_CATEGORIES = [
+  { id: "all", label: "All" },
+  { id: "images", label: "Images" },
+  { id: "videos", label: "Videos" },
+  { id: "pages", label: "Pages" },
+  { id: "documents", label: "Documents" },
+  { id: "other", label: "Other" },
+];
+
+export function extOf(pathOrName) {
+  const base = baseName(String(pathOrName ?? ""));
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+}
+
+export function artifactCategory(entry) {
+  if (!entry) return "other";
+  if (entry.isUrl) return "pages";
+  const ext = extOf(entry.path || entry.name);
+  if (EXT_IMAGES.has(ext)) return "images";
+  if (EXT_VIDEOS.has(ext)) return "videos";
+  if (EXT_PAGES.has(ext)) return "pages";
+  if (EXT_DOCS.has(ext)) return "documents";
+  return "other";
+}
+
+export function fileTypeLabel(entry) {
+  if (!entry) return "File";
+  if (entry.isUrl) return "Web page";
+  const ext = extOf(entry.path || entry.name);
+  if (TYPE_LABELS[ext]) return TYPE_LABELS[ext];
+  return ext && ext.length <= 8 ? `${ext.toUpperCase()} file` : "File";
+}
+
+export function previewKind(entry) {
+  if (!entry) return "text";
+  if (entry.isUrl) return "url";
+  const ext = extOf(entry.path || entry.name);
+  if (EXT_IMAGES.has(ext)) return "image";
+  if (EXT_VIDEOS.has(ext)) return "video";
+  if (ext === "pdf") return "pdf";
+  if (EXT_PAGES.has(ext)) return "html";
+  if (EXT_MARKDOWN.has(ext)) return "markdown";
+  return "text";
+}
+
+export const editorLanguage = (name) => (/^(gnu)?makefile$/i.test(baseName(String(name ?? ""))) ? "makefile" : EDITOR_LANGUAGES[extOf(name)]);
+
+export function timeBucket(ts, now) {
+  if (!Number.isFinite(ts) || !Number.isFinite(now) || ts <= 0 || now <= 0) return "Earlier";
+  const dNow = new Date(now);
+  const startToday = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate()).getTime();
+  if (ts >= startToday) return "Today";
+  const startYesterday = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate() - 1).getTime();
+  if (ts >= startYesterday) return "Yesterday";
+  return "Earlier";
+}
+
+// Extract a short heading + body lines from text/markdown for the miniature document card thumbnail.
+export function extractDocExcerpt(text, maxLines = 6) {
+  if (typeof text !== "string" || !text.trim()) return { title: "", lines: [] };
+  const stripped = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+  const clean = (s) => s
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[`*_~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  let title = "";
+  const lines = [];
+  for (const raw of stripped.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^[-=*_]{3,}$/.test(trimmed) || /^```/.test(trimmed)) continue;
+    const isHeading = /^#{1,6}\s+/.test(trimmed);
+    const c = clean(trimmed);
+    if (!c) continue;
+    if (!title && (isHeading || lines.length === 0)) { title = c.slice(0, 64); continue; }
+    lines.push({ text: c.slice(0, 80), heading: isHeading });
+    if (lines.length >= maxLines) break;
+  }
+  return { title, lines };
+}
+
+export function extractHtmlTitle(text) {
+  if (typeof text !== "string") return "";
+  const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text) || /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(text);
+  if (!m) return "";
+  return m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+}
 const URL_RE = /https?:\/\/[^\s<>"'`)\]}]+/g;
 const PATH_RE = /(?:^|[\s"'`(=:])((?:~\/|\.{1,2}\/|\/)[\w.@+\-\/]+(?::\d+|#L\d+(?:-L?\d+)?)?|[\w.\-]+(?:\/[\w.\-@+]+)+\.\w+(?::\d+|#L\d+(?:-L?\d+)?)?)/g;
 const LABEL_MAX = 48, SNIPPET_BEFORE = 60, SNIPPET_AFTER = 100;
@@ -471,10 +608,149 @@ export const softPaths = (data) => [...new Set(data.entries.filter((e) => e.soft
 export const keepExisting = (data, exists) => ({ ...data, entries: data.entries.filter((e) => !e.soft || exists.has(e.path)) });
 
 // ---- data -> rows ----
-// Same rules as Board G's renderVals, with all groups collapsed by default. `view` "turn" or "root"; `q` filters (and
-// auto-expands matching groups); `opened[gid]` expands a group; `sel` (a row id) is kept while visible, else `selFile`
-// (a file key) is found again after a view switch, else the first file, else the first header.
-export function buildView(data, { view = "turn", q = "", opened = {}, sel = null, selFile = null } = {}) {
+const sortKey = (s) => s.toLowerCase().replace(/\d+/g, (d) => d.padStart(16, "0"));
+const naturalCompare = (a, b) => {
+  const ka = sortKey(a), kb = sortKey(b);
+  return ka < kb ? -1 : ka > kb ? 1 : a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+};
+
+// Build a trie of files below `base` (using `relOf(item)` for folder segments), compute subtree counts/recency,
+// and collapse single-child folder chains (`keepRoot` keeps the root's own name separate from its first child).
+function buildTrie(items, base, name, relOf, newestMap) {
+  const root = { name, fullPath: base, dirs: new Map(), files: [], count: 0, newest: 0 };
+  for (const item of items) {
+    let node = root;
+    let cur = base;
+    for (const seg of relOf(item)) {
+      cur = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+      let next = node.dirs.get(seg);
+      if (!next) { next = { name: seg, fullPath: cur, dirs: new Map(), files: [], count: 0, newest: 0 }; node.dirs.set(seg, next); }
+      node = next;
+    }
+    node.files.push(item);
+  }
+  const finish = (node) => {
+    let count = node.files.length;
+    let latest = 0;
+    for (const f of node.files) latest = Math.max(latest, newestMap[f.fk] ?? f.ts ?? 0);
+    for (const child of node.dirs.values()) {
+      finish(child);
+      count += child.count;
+      latest = Math.max(latest, child.newest);
+    }
+    node.count = count;
+    node.newest = latest;
+  };
+  finish(root);
+  return root;
+}
+
+// Shorten UUIDs / long hex hashes and overly deep compacted folder labels for the tree; the inspector keeps the full path.
+export function compactLabel(name, max = 36) {
+  if (!name) return "";
+  const short = name.split("/").map((seg) => {
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return seg.slice(0, 8) + "…";
+    if (/^[0-9a-f]{24,}$/i.test(seg)) return seg.slice(0, 8) + "…";
+    return seg;
+  });
+  const joined = short.join("/");
+  if (joined.length <= max || short.length <= 3) return joined;
+  const lead = short[0] === "" && short.length > 4 ? `/${short[1]}` : short[0];
+  const tail = short.slice(-2).join("/");
+  return `${lead}/…/${tail}`;
+}
+
+function compactTrie(node, keepRoot = false) {
+  const dirs = [];
+  const files = [...node.files];
+  const canInline = keepRoot || node.files.length > 0 || node.dirs.size > 1;
+  for (const child of node.dirs.values()) {
+    const c = compactTrie(child, false);
+    // Inline a nested subfolder that holds only one file when this folder has siblings/files of its own.
+    if (canInline && c.dirs.length === 0 && c.files.length === 1) {
+      const f = c.files[0];
+      const subWhere = f.treeWhere ? `${c.name}/${f.treeWhere}` : c.name;
+      files.push({ ...f, treeWhere: subWhere });
+    } else {
+      dirs.push(c);
+    }
+  }
+  dirs.sort((a, b) => naturalCompare(a.name, b.name));
+  const out = { ...node, dirs, files };
+  if (!keepRoot && out.files.length === 0 && out.dirs.length === 1) {
+    const only = out.dirs[0];
+    return { ...only, name: out.name ? `${out.name}/${only.name}` : only.name };
+  }
+  return out;
+}
+
+function buildFileRoots(items, { cwd, home, roots, newest }) {
+  const liveDir = home ? `${home}/.config/herdr-app` : "";
+  const wtFiles = [], liveFiles = [], homeFiles = [], sysFiles = [], urlItems = [];
+  for (const x of items) {
+    if (x.isUrl) urlItems.push(x);
+    else if (inside(x.path, cwd)) wtFiles.push(x);
+    else if (liveDir && inside(x.path, liveDir)) liveFiles.push(x);
+    else if (home && inside(x.path, home)) homeFiles.push(x);
+    else sysFiles.push(x);
+  }
+  const relSegs = (path, base) => {
+    const d = dirBelow(path, base);
+    return d ? d.split("/") : [];
+  };
+  const rootTag = (fullPath) => (/^(?:\/private)?\/tmp(?:\/|$)/.test(fullPath) ? "scratch" : "");
+  const top = [];
+  if (wtFiles.length) {
+    const t = compactTrie(buildTrie(wtFiles, cwd, baseName(cwd), (x) => relSegs(x.path, cwd), newest), true);
+    top.push({ id: "r:wt", title: roots.wt?.label ?? baseName(cwd), sub: roots.wt?.tag ?? "workspace", path: tilde(cwd, home), rank: 0, isFolder: true, node: t });
+  }
+  if (liveFiles.length) {
+    const t = compactTrie(buildTrie(liveFiles, liveDir, "~/.config/herdr-app", (x) => relSegs(x.path, liveDir), newest), true);
+    top.push({ id: "r:live", title: "~/.config/herdr-app", sub: "live setup", path: "~/.config/herdr-app", rank: 1, isFolder: true, node: t });
+  }
+  if (homeFiles.length) {
+    const ht = buildTrie(homeFiles, home, "~", (x) => relSegs(x.path, home), newest);
+    if (ht.files.length) {
+      const t = compactTrie(ht, true);
+      top.push({ id: `f:${home}`, title: "~", sub: "", path: "~", rank: 2, isFolder: true, node: t });
+    } else {
+      for (const child of ht.dirs.values()) {
+        const c = compactTrie(child, false);
+        const label = tilde(c.fullPath, home);
+        top.push({ id: `f:${c.fullPath}`, title: label, sub: rootTag(c.fullPath), path: label, rank: 2, isFolder: true, node: c });
+      }
+    }
+  }
+  if (sysFiles.length) {
+    const st = buildTrie(sysFiles, "/", "/", (x) => {
+      const d = dirName(x.path);
+      return d === "/" ? [] : d.slice(1).split("/");
+    }, newest);
+    if (st.files.length) {
+      const t = compactTrie(st, true);
+      top.push({ id: "f:/", title: "/", sub: "", path: "/", rank: 2, isFolder: true, node: t });
+    } else {
+      for (const child of st.dirs.values()) {
+        const c = compactTrie(child, false);
+        top.push({ id: `f:${c.fullPath}`, title: c.fullPath, sub: rootTag(c.fullPath), path: c.fullPath, rank: 2, isFolder: true, node: c });
+      }
+    }
+  }
+  if (urlItems.length) {
+    let latest = 0;
+    for (const u of urlItems) latest = Math.max(latest, newest[u.fk] ?? u.ts ?? 0);
+    top.push({ id: `r:${URLS.id}`, title: URLS.label, sub: URLS.tag, path: URLS.path, rank: 3, isFolder: false, node: { dirs: [], files: urlItems, count: urlItems.length, newest: latest } });
+  }
+  top.sort((a, b) => a.rank - b.rank || b.node.newest - a.node.newest || naturalCompare(a.title, b.title));
+  return top;
+}
+
+// `view` is "turn", "files" ("root" is accepted as an alias for "files") or "artifacts"; `q` filters (and auto-expands
+// matching groups/folders); `category` filters Artifacts ("all" | "images" | "videos" | "pages" | "documents" | "other");
+// `opened[id]` expands a group or folder; `sel` (a row id) is kept while visible, else `selFile` (a file key) is found
+// again after a view switch, else the first file, else the first header.
+export function buildView(data, { view = "turn", q = "", category = "all", opened = {}, sel = null, selFile = null } = {}) {
+  const mode = view === "root" ? "files" : view;
   const needle = q.trim().toLowerCase(), filtering = needle.length > 0, roots = data.roots, now = data.now;
   const byTime = [...data.entries].sort((a, b) => b.ts - a.ts);
   const total = {}, rep = {}, newest = {};
@@ -485,55 +761,111 @@ export function buildView(data, { view = "turn", q = "", opened = {}, sel = null
     if (!rep[e.fk] || KINDS[e.kind].rank > KINDS[rep[e.fk].kind].rank) rep[e.fk] = e;
     if (caption) rep[e.fk] = { ...rep[e.fk], caption, name: caption };
   }
-  const hit = (x) => !needle || [x.name, x.dir, roots[x.root].label, roots[x.root].tag, x.url ?? ""].join(" ").toLowerCase().includes(needle);
-  let groups;
-  if (view === "turn") {
-    groups = [...data.turns].sort((a, b) => a.ts - b.ts).map((t) => ({
-      id: t.id, title: t.time, sub: t.label, path: t.full,
-      // Written first, then read, then the rest; the newest first inside each.
-      items: byTime.filter((x) => x.turn === t.id && hit(x)).sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank).map((x) => ({ ...x, id: `${t.id}|${x.fk}`, n: 1 })),
-    }));
-  } else {
-    const seen = new Set(), by = {};
+  const hit = (x) => !needle || [x.name, x.dir, x.path ? tilde(x.path, data.home) : "", roots[x.root]?.label ?? "", roots[x.root]?.tag ?? "", x.url ?? "", fileTypeLabel(x)].join(" ").toLowerCase().includes(needle);
+  const rows = [];
+  let sections = null, counts = null;
+
+  if (mode === "artifacts") {
+    const seen = new Set(), allItems = [];
     for (const x of byTime) {
       if (seen.has(x.fk) || !hit(rep[x.fk])) continue;
       seen.add(x.fk);
-      (by[x.root] ??= []).push({ ...rep[x.fk], id: x.fk, n: total[x.fk], age: ageOf(now - newest[x.fk]) });
+      const best = rep[x.fk];
+      const ts = newest[x.fk] ?? best.ts;
+      const cat = artifactCategory(best);
+      const pkind = previewKind(best);
+      allItems.push({
+        id: x.fk, gid: "artifacts", parentId: null, depth: 0, fk: x.fk,
+        isHeader: false, isRoot: false, isFolder: false, isFile: !best.img, isImg: best.img,
+        kind: best.kind, letter: KINDS[best.kind].letter, name: best.name,
+        where: best.isUrl ? best.dir : tilde(dirName(best.path), data.home),
+        meta: (total[x.fk] > 1 ? `×${total[x.fk]} · ` : "") + ageOf(now - ts),
+        age: ageOf(now - ts), ts, n: total[x.fk], root: best.root, dir: best.dir,
+        path: best.path, url: best.url, isUrl: best.isUrl, line: best.line, snippet: best.snippet, mentions: total[x.fk],
+        category: cat, typeLabel: fileTypeLabel(best), previewKind: pkind, bucket: timeBucket(ts, now),
+      });
     }
-    const recent = (id) => newest[by[id][0].fk];
-    const rank = (id) => (id === "wt" ? 0 : id === "live" ? 1 : id === URLS.id ? 3 : 2);
-    groups = Object.keys(by).sort((a, b) => rank(a) - rank(b) || recent(b) - recent(a)).map((id) => ({ id: `r:${id}`, title: roots[id].label, sub: roots[id].tag, path: roots[id].path, items: by[id] }));
-  }
-  groups = groups.filter((g) => g.items.length);
-
-  const rows = [];
-  groups.forEach((g, gi) => {
-    const isClosed = !filtering && !opened[g.id];
-    rows.push({ id: g.id, gid: g.id, isHeader: true, isFile: false, isImg: false, title: g.title, sub: g.sub, count: g.items.length, num: gi < 9 ? gi + 1 : null, isClosed, path: g.path });
-    if (isClosed) return;
-    const put = (x, img) => rows.push({
-      id: x.id, gid: g.id, fk: x.fk, isHeader: false, isFile: !img, isImg: img, kind: x.kind, letter: KINDS[x.kind].letter, name: x.name,
-      where: view === "root" || x.root === "wt" || x.root === URLS.id ? x.dir : roots[x.root].label + (x.dir ? `/${x.dir}` : ""),
-      meta: (view === "root" && x.n > 1 ? `×${x.n} · ` : "") + x.age, age: x.age, n: x.n, root: x.root, dir: x.dir,
+    counts = { all: allItems.length, images: 0, videos: 0, pages: 0, documents: 0, other: 0 };
+    for (const it of allItems) counts[it.category] = (counts[it.category] ?? 0) + 1;
+    const activeCat = ARTIFACT_CATEGORIES.some((c) => c.id === category) ? category : "all";
+    const filtered = activeCat === "all" ? allItems : allItems.filter((it) => it.category === activeCat);
+    const byBucket = { Today: [], Yesterday: [], Earlier: [] };
+    for (const it of filtered) byBucket[it.bucket].push(it);
+    sections = [];
+    for (const label of ["Today", "Yesterday", "Earlier"]) {
+      if (byBucket[label].length) {
+        sections.push({ id: label.toLowerCase(), label, items: byBucket[label] });
+        for (const it of byBucket[label]) rows.push(it);
+      }
+    }
+  } else if (mode === "turn") {
+    const groups = [...data.turns].sort((a, b) => a.ts - b.ts).map((t) => ({
+      id: t.id, title: t.time, sub: t.label, path: t.full,
+      // Written first, then read, then the rest; the newest first inside each.
+      items: byTime.filter((x) => x.turn === t.id && hit(x)).sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank).map((x) => ({ ...x, id: `${t.id}|${x.fk}`, n: 1 })),
+    })).filter((g) => g.items.length);
+    groups.forEach((g) => {
+      const isClosed = !filtering && !opened[g.id];
+      rows.push({ id: g.id, gid: g.id, parentId: null, depth: 0, isHeader: true, isRoot: true, isFolder: false, isFile: false, isImg: false, title: g.title, sub: g.sub, count: g.items.length, isClosed, path: g.path });
+      if (isClosed) return;
+      const put = (x, img) => rows.push({
+        id: x.id, gid: g.id, parentId: g.id, depth: 1, fk: x.fk, isHeader: false, isRoot: false, isFolder: false, isFile: !img, isImg: img, kind: x.kind, letter: KINDS[x.kind].letter, name: x.name,
+        where: x.root === "wt" || x.root === URLS.id ? x.dir : roots[x.root].label + (x.dir ? `/${x.dir}` : ""),
+        meta: x.age, age: x.age, n: x.n, root: x.root, dir: x.dir,
+        path: x.path, url: x.url, isUrl: x.isUrl, line: x.line, snippet: x.snippet, mentions: total[x.fk],
+      });
+      for (const x of g.items.filter((x) => !x.img)) put(x, false);
+      for (const x of g.items.filter((x) => x.img)) put(x, true);
+    });
+  } else {
+    const seen = new Set(), items = [];
+    for (const x of byTime) {
+      if (seen.has(x.fk) || !hit(rep[x.fk])) continue;
+      seen.add(x.fk);
+      items.push({ ...rep[x.fk], id: x.fk, n: total[x.fk], age: ageOf(now - newest[x.fk]) });
+    }
+    const top = buildFileRoots(items, { cwd: data.cwd, home: data.home, roots, newest });
+    const putFile = (x, parentId, depth, img) => rows.push({
+      id: x.id, gid: parentId, parentId, depth, fk: x.fk, isHeader: false, isRoot: false, isFolder: false, isFile: !img, isImg: img,
+      kind: x.kind, letter: KINDS[x.kind].letter, name: x.name,
+      where: x.isUrl ? x.dir : (x.treeWhere ? compactLabel(x.treeWhere, 28) : ""),
+      meta: (x.n > 1 ? `×${x.n} · ` : "") + x.age, age: x.age, n: x.n, root: x.root, dir: x.dir,
       path: x.path, url: x.url, isUrl: x.isUrl, line: x.line, snippet: x.snippet, mentions: total[x.fk],
     });
-    for (const x of g.items.filter((x) => !x.img)) put(x, false);
-    for (const x of g.items.filter((x) => x.img)) put(x, true);
-  });
+    const emitNode = (node, { id, parentId, depth, title, sub, path, isFolder }) => {
+      const isClosed = !filtering && !opened[id];
+      const shown = isFolder ? compactLabel(title) : title;
+      rows.push({ id, gid: id, parentId, depth, isHeader: true, isRoot: depth === 0, isFolder, isFile: false, isImg: false, title: shown, sub, count: node.count, isClosed, path });
+      if (isClosed) return;
+      for (const child of node.dirs) {
+        emitNode(child, { id: `f:${child.fullPath}`, parentId: id, depth: depth + 1, title: child.name, sub: "", path: tilde(child.fullPath, data.home), isFolder: true });
+      }
+      const files = isFolder
+        ? [...node.files].sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank || naturalCompare(a.name, b.name))
+        : node.files;
+      for (const x of files.filter((x) => !x.img)) putFile(x, id, depth + 1, false);
+      for (const x of files.filter((x) => x.img)) putFile(x, id, depth + 1, true);
+    };
+    top.forEach((g) => emitNode(g.node, { id: g.id, parentId: null, depth: 0, title: g.title, sub: g.sub, path: g.path, isFolder: g.isFolder }));
+  }
 
   let cur = rows.find((r) => r.id === sel);
   if (!cur && selFile) cur = rows.find((r) => r.fk === selFile);
   if (!cur) cur = rows.find((r) => !r.isHeader) ?? rows[0];
-  return { view, rows, count: Object.keys(total).length, empty: rows.length === 0, selId: cur ? cur.id : null, selFile: cur && !cur.isHeader ? cur.fk : selFile, cur: cur ?? null, detail: detailOf(cur, data) };
+  return { view: mode, rows, sections, counts, category: mode === "artifacts" ? (ARTIFACT_CATEGORIES.some((c) => c.id === category) ? category : "all") : "all", count: Object.keys(total).length, empty: rows.length === 0, selId: cur ? cur.id : null, selFile: cur && !cur.isHeader ? cur.fk : selFile, cur: cur ?? null, detail: detailOf(cur, data) };
+}
+
+export function buildArtifacts(data, opts = {}) {
+  return buildView(data, { ...opts, view: "artifacts" });
 }
 
 // What the inspector shows for the selected row.
 export function detailOf(cur, data) {
   if (!cur) return null;
-  if (cur.isHeader) return { isHeader: true, isFile: false, isImg: false, isUrl: false, isM: false, kind: "", letter: "", name: cur.title, meta: `${cur.count} ${cur.count === 1 ? "file" : "files"}`, path: cur.path };
+  if (cur.isHeader) return { isHeader: true, isFolder: Boolean(cur.isFolder), isFile: false, isImg: false, isUrl: false, isM: false, kind: "", letter: "", name: cur.title, meta: `${cur.count} ${cur.count === 1 ? "file" : "files"}`, path: cur.path };
   const words = KINDS[cur.kind].word;
   return {
-    isHeader: false, isFile: true, isImg: cur.isImg, isUrl: cur.isUrl, isM: cur.kind === "M", kind: cur.kind, letter: cur.letter, name: cur.name,
+    isHeader: false, isFolder: false, isFile: true, isImg: cur.isImg, isUrl: cur.isUrl, isM: cur.kind === "M", kind: cur.kind, letter: cur.letter, name: cur.name,
     meta: `${words} · ${cur.age} ago${cur.mentions > 1 ? ` · ${cur.mentions} mentions` : ""}`,
     path: cur.isUrl ? cur.url : tilde(cur.path, data.home), snippet: cur.snippet,
   };
@@ -549,40 +881,47 @@ const KEY_NAMES = {
   h: "left", left: "left", ArrowLeft: "left", l: "right", right: "right", ArrowRight: "right",
 };
 // A key pressed on the list, as a move: `{ sel: rowId }`, `{ toggle: groupId }` (folds or unfolds, selecting its header),
-// `{ expand: groupId }` (expands a collapsed group and jumps into it), or null when the key is not the list's own.
+// or null when the key is not the list's own.
 export function stepKey(key, rows, selId, opened = {}, filtering = false) {
   if (!rows.length) return null;
-  const name = KEY_NAMES[key] ?? (key.length === 1 && key >= "1" && key <= "9" ? `group${key}` : null);
+  const name = KEY_NAMES[key] ?? null;
   if (!name) return null;
   const i = Math.max(0, rows.findIndex((r) => r.id === selId)), cur = rows[i];
-  const heads = [];
-  rows.forEach((r, j) => { if (r.isHeader) heads.push(j); });
+  const topHeads = [];
+  rows.forEach((r, j) => { if (r.isHeader && (r.depth ?? 0) === 0) topHeads.push(j); });
   const at = (j) => ({ sel: rows[Math.max(0, Math.min(rows.length - 1, j))].id });
   const isClosed = (gid) => !filtering && !opened[gid];
-  // A group's first file when it has one showing, else its header.
-  const enter = (h) => at(rows[h + 1] && !rows[h + 1].isHeader ? h + 1 : h);
+  // A group's first direct child when open, else its header.
+  const enter = (h) => at(rows[h + 1] && (rows[h + 1].depth ?? 1) > (rows[h].depth ?? 0) ? h + 1 : h);
+  const parentOf = (idx) => {
+    const r = rows[idx];
+    if (r.parentId) {
+      const pi = rows.findIndex((x) => x.id === r.parentId);
+      if (pi >= 0) return pi;
+    }
+    const d = r.depth ?? (r.isHeader ? 0 : 1);
+    for (let j = idx - 1; j >= 0; j--) if (rows[j].isHeader && (rows[j].depth ?? 0) < d) return j;
+    return -1;
+  };
   switch (name) {
     case "down": return at(i + 1);
     case "up": return at(i - 1);
     case "home": return at(0);
     case "end": return at(rows.length - 1);
-    case "next": { const h = heads.find((j) => j > i); return h === undefined ? at(i) : enter(h); }
+    case "next": { const h = topHeads.find((j) => j > i); return h === undefined ? at(i) : enter(h); }
     case "prev": {
-      const mine = heads.filter((j) => j <= i).pop(), prev = heads.filter((j) => j < mine).pop();
+      const mine = topHeads.filter((j) => j <= i).pop(), prev = topHeads.filter((j) => j < mine).pop();
       return enter(prev !== undefined ? prev : mine);
     }
     case "left": {
-      if (cur.isHeader) return isClosed(cur.gid) ? at(i) : { toggle: cur.gid };
-      const h = heads.filter((j) => j < i).pop();
-      return h === undefined ? at(i) : at(h);
+      if (!topHeads.length) return at(i - 1);
+      if (cur.isHeader && !isClosed(cur.gid)) return { toggle: cur.gid };
+      const p = parentOf(i);
+      return p < 0 ? at(i) : at(p);
     }
     case "right":
+      if (!topHeads.length) return at(i + 1);
       if (!cur.isHeader) return null;
-      return isClosed(cur.gid) ? { toggle: cur.gid } : at(i + 1);
-    default: {
-      const h = heads[Number(name.slice(5)) - 1];
-      if (h === undefined) return at(i);
-      return isClosed(rows[h].gid) ? { expand: rows[h].gid } : enter(h);
-    }
+      return isClosed(cur.gid) ? { toggle: cur.gid } : enter(i);
   }
 }
