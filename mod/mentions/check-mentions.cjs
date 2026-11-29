@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS };", ctx);
-const { parseSession, buildView, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, detectAgent, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf };", ctx);
+const { parseSession, buildView, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -355,6 +355,152 @@ check("assistant before any prompt goes to a fallback turn", () => {
   assert.equal(d.turns.length, 1);
   assert.equal(d.turns[0].label, "earlier in the session");
   assert.equal(d.entries[0].path, `${CWD}/a.js`);
+});
+
+// ---- multi-agent detection, helpers & parsers ----
+check("detectAgent identifies Pi, AGY, Claude, Codex, Cursor and OpenCode", () => {
+  assert.equal(detectAgent({ labels: { "pi.session.file": "/tmp/a.jsonl" } }), "pi");
+  assert.equal(detectAgent({ status: { app: "antigravity" }, foreground: { argv: ["agy"] } }), "agy");
+  assert.equal(detectAgent({ foreground: { argv: ["/Users/u/.local/bin/agy"], name: "agy" } }), "agy");
+  assert.equal(detectAgent({ status: { app: "claude-code" }, foreground: { argv: ["claude"], name: "2.1.322" } }), "claude");
+  assert.equal(detectAgent({ foreground: { argv: ["codex", "--no-daemon"], name: "codex" } }), "codex");
+  assert.equal(detectAgent({ status: { app: "cursor" } }), "cursor");
+  assert.equal(detectAgent({ foreground: { argv: ["/Users/u/.local/bin/cursor-agent"], name: "cursor-agent" } }), "cursor");
+  assert.equal(detectAgent({ foreground: { argv: ["agent"], name: "agent" } }), "cursor");
+  assert.equal(detectAgent({ status: { app: "opencode" }, foreground: { argv: ["opencode"] } }), "opencode");
+  assert.equal(detectAgent({}, { program: { key: "opencode" } }), "opencode");
+  assert.equal(detectAgent({ foreground: { argv: ["/bin/zsh"], name: "zsh" } }), null);
+});
+
+check("slug encoders, flag extraction and start-time parsing", () => {
+  assert.equal(piSessionDir("/Users/u/dev/app", HOME), "/Users/u/.pi/agent/sessions/--Users-u-dev-app--");
+  assert.equal(claudeProjectDir("/Users/u/.local/share/app", HOME), "/Users/u/.claude/projects/-Users-u--local-share-app");
+  assert.equal(cursorProjectDir("/Users/u/.local/share/nice-mermaid.nvim", HOME), "/Users/u/.cursor/projects/Users-u-local-share-nice-mermaid-nvim");
+  assert.equal(extractFlag(["agy", "--conversation", "abc-123"], ["--conversation", "-r"]), "abc-123");
+  assert.equal(extractFlag(["opencode", "--session=ses_1"], ["-s", "--session"]), "ses_1");
+  assert.equal(extractFlag(["claude", "--resume", "--other"], ["--resume"]), null);
+  assert.equal(unwrapAgyArg('"/Users/u/a.js"'), "/Users/u/a.js");
+  assert.equal(unwrapAgyArg("42"), 42);
+  assert.equal(unwrapAgyArg("/raw/path.js"), "/raw/path.js");
+  assert.deepEqual(plain(parseApplyPatchPaths("*** Begin Patch\n*** Update File: src/a.ts\n*** Add File: src/b.ts\n*** Move to: src/c.ts\n")), ["src/a.ts", "src/b.ts", "src/c.ts"]);
+  assert.ok(Number.isFinite(parseCursorTimestamp("<timestamp>Saturday, Nov 28, 2026, 2:34 PM (UTC+1)</timestamp>")));
+  assert.ok(Number.isFinite(sessionStartOf('{"type":"USER_INPUT","created_at":"2026-11-29T12:15:30Z"}')));
+  assert.ok(Number.isFinite(sessionStartOf("", "rollout-2026-11-28T13-47-07-01a22231.jsonl")));
+});
+
+check("parseSession: Antigravity CLI (agy) transcript with JSON-encoded tool args and file:// links", () => {
+  const agyLines = [
+    { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: at(0), content: "<USER_REQUEST>\nFix the panel layout\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nTime: now\n</ADDITIONAL_METADATA>" },
+    { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: at(1), tool_calls: [
+      { name: "read_file", args: { Path: JSON.stringify(`${CWD}/src/panel.js`), StartLine: "15" } },
+      { name: "edit_file", args: { Path: JSON.stringify(`${CWD}/src/panel.js`), Target: '"a"', Replacement: '"b"' } },
+      { name: "write_file", args: { Path: JSON.stringify(`${CWD}/src/new.js`), Content: '"hi"' } },
+      { name: "run_command", args: { CommandLine: JSON.stringify("cat mods/cmd.js && open https://antigravity.google/docs") } },
+    ] },
+    { step_index: 2, source: "MODEL", type: "GENERIC", created_at: at(1), content: "Command output: ignore /tmp/noise/output.txt" },
+    { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: at(2), content: `Updated [panel.js](file://${CWD}/src/panel.js#L20-L30) and [guide.md](file://${CWD}/docs/guide.md#L10).` },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const rawAgy = parseSession(agyLines, { cwd: CWD, home: HOME, now: NOW });
+  const d = keepExisting(rawAgy, new Set([`${CWD}/mods/cmd.js`, `${CWD}/docs/guide.md`]));
+  assert.equal(d.turns.length, 1);
+  assert.equal(d.turns[0].label, "Fix the panel layout");
+  assert.equal(d.entries.find((e) => e.name === "panel.js").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "panel.js").line, 15);
+  assert.equal(d.entries.find((e) => e.name === "new.js").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "cmd.js").kind, "S");
+  assert.equal(d.entries.find((e) => e.name === "guide.md").kind, "T");
+  assert.equal(d.entries.find((e) => e.name === "guide.md").line, 10);
+  assert.equal(d.entries.find((e) => e.isUrl).url, "https://antigravity.google/docs");
+  assert.equal(d.entries.some((e) => e.name === "output.txt"), false, "tool output GENERIC skipped");
+});
+
+check("parseSession: Claude Code JSONL skips tool_result and sidechain records", () => {
+  const claudeLines = [
+    { type: "user", isSidechain: false, timestamp: at(0), message: { role: "user", content: "Inspect the auth flow" } },
+    { type: "assistant", isSidechain: false, timestamp: at(1), message: { role: "assistant", content: [
+      { type: "tool_use", name: "Read", input: { file_path: `${CWD}/src/auth.ts`, offset: 12 } },
+      { type: "tool_use", name: "Edit", input: { file_path: `${CWD}/src/auth.ts`, old_string: "a", new_string: "b" } },
+      { type: "tool_use", name: "Bash", input: { command: "node scripts/check.js" } },
+      { type: "tool_use", name: "WebFetch", input: { url: "https://docs.anthropic.com/claude" } },
+    ] } },
+    { type: "user", isSidechain: false, timestamp: at(2), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "1", content: "ok" }] } },
+    { type: "assistant", isSidechain: true, timestamp: at(2), message: { role: "assistant", content: [{ type: "tool_use", name: "Write", input: { file_path: `${CWD}/sidechain.ts` } }] } },
+    { type: "assistant", isSidechain: false, timestamp: at(3), message: { role: "assistant", content: [{ type: "text", text: "See [Claude docs](https://docs.anthropic.com/claude) and README.md." }] } },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const rawClaude = parseSession(claudeLines, { cwd: CWD, home: HOME, now: NOW });
+  const d = keepExisting(rawClaude, new Set([`${CWD}/scripts/check.js`, `${CWD}/README.md`]));
+  assert.equal(d.turns.length, 1, "tool_result did not open a second turn");
+  assert.equal(d.turns[0].label, "Inspect the auth flow");
+  assert.equal(d.entries.find((e) => e.name === "auth.ts").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "auth.ts").line, 12);
+  assert.equal(d.entries.find((e) => e.name === "check.js").kind, "S");
+  assert.equal(d.entries.find((e) => e.isUrl).name, "Claude docs");
+  assert.equal(d.entries.some((e) => e.name === "sidechain.ts"), false, "sidechain ignored");
+});
+
+check("parseSession: Codex rollout parses apply_patch, exec wrapper, function_call and filters boilerplate", () => {
+  const codexLines = [
+    { type: "session_meta", timestamp: at(0), payload: { cwd: CWD } },
+    { type: "response_item", timestamp: at(0), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions\n\n<INSTRUCTIONS>..." }] } },
+    { type: "response_item", timestamp: at(0), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<recommended_plugins>\n- Foo" }] } },
+    { type: "event_msg", timestamp: at(1), payload: { type: "user_message", message: "Patch the config" } },
+    { type: "response_item", timestamp: at(1), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Patch the config" }] } },
+    { type: "response_item", timestamp: at(2), payload: { type: "custom_tool_call", name: "apply_patch", input: `*** Begin Patch\n*** Update File: ${CWD}/config.toml\n@@\n-a\n+b\n` } },
+    { type: "response_item", timestamp: at(2), payload: { type: "custom_tool_call", name: "exec", input: `await tools.exec_command({cmd: "cat ${CWD}/scripts/run.sh"});` } },
+    { type: "response_item", timestamp: at(3), payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "open https://openai.com/codex" }) } },
+    { type: "response_item", timestamp: at(4), payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `Done updating ${CWD}/config.toml.` }] } },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const rawCodex = parseSession(codexLines, { cwd: CWD, home: HOME, now: NOW });
+  const d = keepExisting(rawCodex, new Set([`${CWD}/scripts/run.sh`, `${CWD}/config.toml`]));
+  assert.equal(d.turns.length, 1, "boilerplate skipped and duplicate user turn merged");
+  assert.equal(d.turns[0].label, "Patch the config");
+  assert.equal(d.entries.find((e) => e.name === "config.toml").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "run.sh").kind, "S");
+  assert.equal(d.entries.find((e) => e.isUrl).url, "https://openai.com/codex");
+});
+
+check("parseSession: Cursor transcript parses <timestamp>/<user_query> and tool_use blocks", () => {
+  const cursorLines = [
+    { role: "user", message: { content: [{ type: "text", text: "<timestamp>Saturday, Nov 28, 2026, 2:34 PM (UTC+1)</timestamp>\n<user_query>\nRefactor the parser\n</user_query>" }] } },
+    { role: "assistant", message: { content: [
+      { type: "tool_use", name: "Read", input: { path: `${CWD}/src/parser.js`, offset: 5 } },
+      { type: "tool_use", name: "StrReplace", input: { path: `${CWD}/src/parser.js`, old_string: "x", new_string: "y" } },
+      { type: "tool_use", name: "Write", input: { path: `${CWD}/src/helper.js`, contents: "export {}" } },
+      { type: "tool_use", name: "Shell", input: { command: "node test/parser.test.js" } },
+      { type: "text", text: "See https://cursor.com/docs for details." },
+    ] } },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const rawCursor = parseSession(cursorLines, { cwd: CWD, home: HOME, now: NOW });
+  const d = keepExisting(rawCursor, new Set([`${CWD}/test/parser.test.js`]));
+  assert.equal(d.turns.length, 1);
+  assert.equal(d.turns[0].label, "Refactor the parser");
+  assert.equal(d.entries.find((e) => e.name === "parser.js").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "parser.js").line, 5);
+  assert.equal(d.entries.find((e) => e.name === "helper.js").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "parser.test.js").kind, "S");
+  assert.equal(d.entries.find((e) => e.isUrl).url, "https://cursor.com/docs");
+});
+
+check("parseSession: OpenCode exported messages and parts", () => {
+  const ocLines = [
+    { oc_type: "user", ts: T0, data: { text: "Audit the hooks" } },
+    { oc_type: "assistant", ts: T0 + 60000, data: { content: [
+      { type: "tool", name: "read", state: { input: { path: `${CWD}/hooks.json` } } },
+      { type: "tool", name: "edit", state: { input: { path: `${CWD}/hooks.json` } } },
+      { type: "tool", name: "shell", state: { input: { command: "cat scripts/sync.sh" } } },
+      { type: "tool", name: "webfetch", state: { input: { url: "https://opencode.ai/docs" } } },
+      { type: "text", text: "Checked hooks." },
+    ] } },
+    { oc_type: "part", ts: T0 + 120000, data: { type: "tool", name: "cursor_readLints", state: { input: { paths: [`${CWD}/src/lint.ts`] } } } },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  const rawOc = parseSession(ocLines, { cwd: CWD, home: HOME, now: NOW });
+  const d = keepExisting(rawOc, new Set([`${CWD}/scripts/sync.sh`]));
+  assert.equal(d.turns.length, 1);
+  assert.equal(d.turns[0].label, "Audit the hooks");
+  assert.equal(d.entries.find((e) => e.name === "hooks.json").kind, "M");
+  assert.equal(d.entries.find((e) => e.name === "sync.sh").kind, "S");
+  assert.equal(d.entries.find((e) => e.name === "lint.ts").kind, "R");
+  assert.equal(d.entries.find((e) => e.isUrl).url, "https://opencode.ai/docs");
 });
 
 console.log(`\n${passed} checks passed`);

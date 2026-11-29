@@ -1,33 +1,69 @@
-// Mentions: files and URLs the focused Pi agent touched or mentioned.
-// Session file comes from the `pi.session.file` hc label (set by pi-herdr-attention), with a start-time fallback.
-// Older pi-herdr-attention wrote the path to `pi.session`, which now holds the session name.
+// Mentions: files and URLs the focused agent touched or mentioned.
+// Supports Pi, Antigravity CLI (agy), Claude Code, Codex, Cursor and OpenCode.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
 import { focused, agents, hc, exec, home, appHome, theme, run, notify, checking, closeOverlay, props, nextCommand } from "herdr";
 
 import { askPanelFocus, watchPanelFocus } from "./panel-focus.js";
-import { baseName, buildView, clock, keepExisting, parseSession, pickRow, softPaths, stepKey } from "./model.js";
+import { AGENTS, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, extractFlag, keepExisting, parseSession, pickRow, piSessionDir, sessionStartOf, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 const sh = (script, args = []) => exec("sh", ["-c", script, "sh", ...args]);
+const sqlQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+const cwdVariants = (cwd) => {
+  if (!cwd) return [];
+  if (cwd === "/tmp" || cwd.startsWith("/tmp/")) return [cwd, "/private" + cwd];
+  if (cwd === "/private/tmp" || cwd.startsWith("/private/tmp/")) return [cwd, cwd.slice(8)];
+  return [cwd];
+};
 
-// ---- terminal -> Pi session file ----
-async function resolveSession(terminal) {
-  const r = await hc(["get", terminal, "--json"]);
-  if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
-  const info = JSON.parse(r.stdout);
+async function procStartMs(pid) {
+  if (!pid) return NaN;
+  const r = await sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s 2>/dev/null', [String(pid)]);
+  const n = Number(r.stdout.trim());
+  return r.code === 0 && Number.isFinite(n) && n > 0 ? n * 1000 : NaN;
+}
+
+async function lsofPaths(pid) {
+  if (!pid) return [];
+  const r = await exec("lsof", ["-Fn", "-p", String(pid)]);
+  if (r.code !== 0) return [];
+  return r.stdout.split("\n").filter((l) => l.startsWith("n")).map((l) => l.slice(1));
+}
+
+async function sqliteQuery(db, sql) {
+  return exec("sqlite3", ["-cmd", ".timeout 1000", `file:${db}?mode=ro`, sql]);
+}
+
+function pickByTime(items, start, maxDeltaMs = 15000) {
+  if (!items.length) return null;
+  if (Number.isFinite(start)) {
+    const byCreated = items
+      .filter((x) => Number.isFinite(x.created) && x.created > 0)
+      .map((x) => ({ x, d: Math.abs(x.created - start) }))
+      .sort((a, b) => a.d - b.d);
+    if (byCreated[0] && byCreated[0].d <= maxDeltaMs) return { pick: byCreated[0].x, how: `start-time match (${byCreated[0].d} ms)` };
+    const active = items
+      .filter((x) => Number.isFinite(x.updated) && x.updated >= start - 2000)
+      .sort((a, b) => b.updated - a.updated);
+    if (active[0]) return { pick: active[0], how: "active session match" };
+  }
+  const newest = [...items].sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0))[0];
+  return { pick: newest, how: "most recent session" };
+}
+
+// ---- per-agent session resolvers ----
+async function resolvePi(info, argv, cwd, pid) {
   const legacy = info.labels?.["pi.session"];
   const labeled = info.labels?.["pi.session.file"] || (legacy?.startsWith("/") ? legacy : "");
-  if (labeled) return { cwd: info.cwd, pid: info.foreground?.pid, file: labeled, how: "pi.session.file label" };
-  const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
-  const pid = info.foreground?.pid, cwd = info.cwd;
-  const i = argv.indexOf("--session");
-  if (i >= 0 && argv[i + 1]) return { cwd, pid, file: argv[i + 1], how: "argv --session" };
+  if (labeled) return { agent: "pi", cwd, pid, file: labeled, key: labeled, how: "pi.session.file label" };
+  const flag = extractFlag(argv, ["--session"]);
+  if (flag) return { agent: "pi", cwd, pid, file: flag, key: flag, how: "argv --session" };
   if (!pid || !cwd) throw new Error("no foreground pid/cwd (not an agent?)");
-  const dir = `${home()}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`;
+  const dir = piSessionDir(cwd, home());
   // process start epoch + candidate files (name carries UTC timestamp)
   const s = await sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s; ls -1 "$2"', [String(pid), dir]);
-  if (s.code !== 0) throw new Error("no session dir " + dir + " " + s.stderr.trim());
+  if (s.code !== 0) throw new Error("no Pi session dir " + dir + " " + s.stderr.trim());
   const [startS, ...names] = s.stdout.split("\n").filter(Boolean);
   const start = Number(startS) * 1000;
   const cands = [];
@@ -58,32 +94,241 @@ async function resolveSession(terminal) {
       }
       if (how.startsWith("start-time match")) how += ` AMBIGUOUS (${roots.length} candidates)`;
     }
-    return { cwd, pid, file: `${dir}/${pick.n}`, how };
+    const file = `${dir}/${pick.n}`;
+    return { agent: "pi", cwd, pid, file, key: file, how };
   }
-  throw new Error(`no session within 4s of process start (cands ${cands.slice(0, 3).map(c => c.n.slice(0, 23) + "~" + c.d).join(", ")})`);
+  throw new Error(`no Pi session within 4s of process start (cands ${cands.slice(0, 3).map(c => c.n.slice(0, 23) + "~" + c.d).join(", ")})`);
+}
+
+async function resolveAgy(argv, cwd, pid) {
+  const agyHome = `${home()}/.gemini/antigravity-cli`;
+  const make = (id, how) => {
+    const file = `${agyHome}/brain/${id}/.system_generated/logs/transcript.jsonl`;
+    return { agent: "agy", cwd, pid, file, key: file, how, mayBeEmpty: true };
+  };
+  const open = await lsofPaths(pid);
+  for (const p of open) {
+    const m = /\/\.gemini\/antigravity-cli\/presence\/([0-9a-f-]{36})\.lock$/i.exec(p);
+    if (m) return make(m[1], "presence lock");
+  }
+  for (const p of open) {
+    const m = /\/\.gemini\/antigravity-cli\/conversations\/([0-9a-f-]{36})\.db(?:-wal|-shm)?$/i.exec(p);
+    if (m) return make(m[1], "open conversation db");
+  }
+  const flag = extractFlag(argv, ["--conversation", "--resume", "-r"]);
+  if (flag) return make(flag, "argv --conversation");
+  if (cwd) {
+    const db = `${agyHome}/conversation_summaries.db`;
+    const uris = [...new Set(cwdVariants(cwd).flatMap((c) => [c, encodeURI(c)]))];
+    const likes = uris.map((c) => `workspace_uris LIKE ${sqlQuote(`%"file://${c}"%`)}`).join(" OR ");
+    const q = await sqliteQuery(db, `SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = '' AND (${likes}) ORDER BY last_modified_time DESC LIMIT 1;`);
+    const id = q.code === 0 ? q.stdout.trim() : "";
+    if (id) return make(id, "conversation_summaries.db");
+  }
+  throw new Error("No Antigravity CLI session found for this terminal.");
+}
+
+async function resolveClaude(argv, cwd, pid) {
+  const claudeHome = `${home()}/.claude`;
+  const findById = async (id, prefCwd, how, created = NaN) => {
+    for (const c of [...cwdVariants(prefCwd), ...cwdVariants(cwd)]) {
+      const cand = `${claudeProjectDir(c, home())}/${id}.jsonl`;
+      const chk = await sh('[ -f "$1" ]', [cand]);
+      if (chk.code === 0) return { agent: "claude", cwd: prefCwd || cwd, pid, file: cand, key: cand, created, how };
+    }
+    const found = await sh('find "$1" -maxdepth 2 -name "$2.jsonl" -print -quit 2>/dev/null', [`${claudeHome}/projects`, id]);
+    const path = found.stdout.trim();
+    if (path) return { agent: "claude", cwd: prefCwd || cwd, pid, file: path, key: path, created, how };
+    const fallback = `${claudeProjectDir(prefCwd || cwd || "", home())}/${id}.jsonl`;
+    return { agent: "claude", cwd: prefCwd || cwd, pid, file: fallback, key: fallback, created, how, mayBeEmpty: true };
+  };
+  if (pid) {
+    const s = await sh('cat "$1" 2>/dev/null', [`${claudeHome}/sessions/${pid}.json`]);
+    if (s.code === 0 && s.stdout.trim()) {
+      try {
+        const meta = JSON.parse(s.stdout);
+        if (meta.sessionId) return findById(meta.sessionId, meta.cwd, "claude pid session", Number(meta.startedAt));
+      } catch { /* fall through */ }
+    }
+  }
+  const flag = extractFlag(argv, ["--resume", "--session-id"]);
+  if (flag) return findById(flag, cwd, "argv --resume");
+  if (!cwd) throw new Error("No Claude Code session found (missing cwd).");
+  const start = await procStartMs(pid);
+  for (const c of cwdVariants(cwd)) {
+    const dir = claudeProjectDir(c, home());
+    const st = await sh('stat -f "%B %m %N" "$1"/*.jsonl 2>/dev/null', [dir]);
+    const items = st.stdout.split("\n").filter(Boolean).map((line) => {
+      const m = /^(\d+) (\d+) (.+)$/.exec(line);
+      return m ? { created: Number(m[1]) * 1000, updated: Number(m[2]) * 1000, file: m[3] } : null;
+    }).filter(Boolean);
+    const chosen = pickByTime(items, start);
+    if (chosen) return { agent: "claude", cwd: c, pid, file: chosen.pick.file, key: chosen.pick.file, how: chosen.how };
+  }
+  throw new Error(`No Claude Code session found for ${cwd}.`);
+}
+
+async function resolveCodex(argv, cwd, pid) {
+  const codexHome = `${home()}/.codex`;
+  const db = `${codexHome}/state_5.sqlite`;
+  const byId = async (id, how) => {
+    const q = await sqliteQuery(db, `SELECT rollout_path FROM threads WHERE id = ${sqlQuote(id)} LIMIT 1;`);
+    const p = q.code === 0 ? q.stdout.trim() : "";
+    if (p) return { agent: "codex", cwd, pid, file: p, key: p, how };
+    const found = await sh('find "$1" -name "*$2.jsonl" -print -quit 2>/dev/null', [`${codexHome}/sessions`, id]);
+    const fp = found.stdout.trim();
+    if (fp) return { agent: "codex", cwd, pid, file: fp, key: fp, how };
+    return null;
+  };
+  const open = await lsofPaths(pid);
+  for (const p of open) {
+    if (/\/\.codex\/sessions\/.*\.jsonl$/.test(p)) return { agent: "codex", cwd, pid, file: p, key: p, how: "open rollout" };
+  }
+  for (const p of open) {
+    const m = /\/\.codex\/thread-writer-locks\/([0-9a-f-]{36})\.lock$/i.exec(p);
+    if (m) {
+      const hit = await byId(m[1], "thread-writer-lock");
+      if (hit) return hit;
+    }
+  }
+  const ri = argv.indexOf("resume");
+  const resumeId = (ri >= 0 && typeof argv[ri + 1] === "string" && !argv[ri + 1].startsWith("-")) ? argv[ri + 1] : extractFlag(argv, ["--session", "--thread"]);
+  if (resumeId) {
+    const hit = await byId(resumeId, "argv resume");
+    if (hit) return hit;
+  }
+  if (cwd) {
+    const start = await procStartMs(pid);
+    const inList = cwdVariants(cwd).map(sqlQuote).join(", ");
+    const q = await sqliteQuery(db, `SELECT rollout_path || char(9) || COALESCE(created_at_ms, created_at * 1000) || char(9) || COALESCE(updated_at_ms, updated_at * 1000) FROM threads WHERE cwd IN (${inList}) AND archived = 0 ORDER BY updated_at DESC LIMIT 20;`);
+    if (q.code === 0 && q.stdout.trim()) {
+      const items = q.stdout.trim().split("\n").map((line) => {
+        const [file, c, u] = line.split("\t");
+        return file ? { file, created: Number(c), updated: Number(u) } : null;
+      }).filter(Boolean);
+      const chosen = pickByTime(items, start);
+      if (chosen) return { agent: "codex", cwd, pid, file: chosen.pick.file, key: chosen.pick.file, how: chosen.how };
+    }
+  }
+  throw new Error(`No Codex session found${cwd ? ` for ${cwd}` : ""}.`);
+}
+
+async function resolveCursor(argv, cwd, pid) {
+  const open = await lsofPaths(pid);
+  for (const p of open) {
+    if (/\/\.cursor\/projects\/.*\/agent-transcripts\/.*\.jsonl$/.test(p)) {
+      return { agent: "cursor", cwd, pid, file: p, key: p, how: "open transcript" };
+    }
+  }
+  const flag = extractFlag(argv, ["--resume"]);
+  if (flag) {
+    for (const c of cwdVariants(cwd)) {
+      const base = `${cursorProjectDir(c, home())}/agent-transcripts`;
+      for (const name of [flag, `agent-${flag}`]) {
+        const cand = `${base}/${name}/${name}.jsonl`;
+        const chk = await sh('[ -f "$1" ]', [cand]);
+        if (chk.code === 0) return { agent: "cursor", cwd: c, pid, file: cand, key: cand, how: "argv --resume" };
+      }
+    }
+    const found = await sh('find "$1" -path "*/agent-transcripts/*" \\( -name "$2.jsonl" -o -name "agent-$2.jsonl" \\) -print -quit 2>/dev/null', [`${home()}/.cursor/projects`, flag]);
+    if (found.stdout.trim()) return { agent: "cursor", cwd, pid, file: found.stdout.trim(), key: found.stdout.trim(), how: "argv --resume" };
+  }
+  if (!cwd) throw new Error("No Cursor session found (missing cwd).");
+  const start = await procStartMs(pid);
+  for (const c of cwdVariants(cwd)) {
+    const dir = `${cursorProjectDir(c, home())}/agent-transcripts`;
+    const st = await sh('stat -f "%B %m %N" "$1"/*/*.jsonl "$1"/*.jsonl 2>/dev/null', [dir]);
+    const items = st.stdout.split("\n").filter(Boolean).map((line) => {
+      const m = /^(\d+) (\d+) (.+)$/.exec(line);
+      return m ? { created: Number(m[1]) * 1000, updated: Number(m[2]) * 1000, file: m[3] } : null;
+    }).filter(Boolean);
+    const chosen = pickByTime(items, start);
+    if (chosen) return { agent: "cursor", cwd: c, pid, file: chosen.pick.file, key: chosen.pick.file, how: chosen.how };
+  }
+  throw new Error(`No Cursor transcript found for ${cwd}.`);
+}
+
+async function resolveOpencode(argv, cwd, pid) {
+  const db = `${home()}/.local/share/opencode/opencode.db`;
+  const flag = extractFlag(argv, ["-s", "--session"]);
+  if (flag) {
+    const q = await sqliteQuery(db, `SELECT time_created FROM session_v2 WHERE id = ${sqlQuote(flag)} LIMIT 1;`);
+    const created = q.code === 0 && q.stdout.trim() ? Number(q.stdout.trim()) : NaN;
+    return { agent: "opencode", cwd, pid, db, sessionId: flag, created, key: `opencode:${flag}`, how: "argv --session" };
+  }
+  if (!cwd) throw new Error("No OpenCode session found (missing cwd).");
+  const start = await procStartMs(pid);
+  const inList = cwdVariants(cwd).map(sqlQuote).join(", ");
+  const q = await sqliteQuery(db, `SELECT id || char(9) || time_created || char(9) || time_updated FROM session_v2 WHERE directory IN (${inList}) AND (parent_id IS NULL OR parent_id = '') ORDER BY time_updated DESC LIMIT 20;`);
+  if (q.code === 0 && q.stdout.trim()) {
+    const items = q.stdout.trim().split("\n").map((line) => {
+      const [id, c, u] = line.split("\t");
+      return id ? { id, created: Number(c), updated: Number(u) } : null;
+    }).filter(Boolean);
+    const chosen = pickByTime(items, start);
+    if (chosen) return { agent: "opencode", cwd, pid, db, sessionId: chosen.pick.id, created: chosen.pick.created, key: `opencode:${chosen.pick.id}`, how: chosen.how };
+  }
+  throw new Error(`No OpenCode session found for ${cwd}.`);
+}
+
+// ---- terminal -> agent session ----
+async function resolveSession(terminal, agentEntry = null) {
+  const r = await hc(["get", terminal, "--json"]);
+  if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
+  const info = JSON.parse(r.stdout);
+  const agent = detectAgent(info, agentEntry);
+  const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
+  const pid = info.foreground?.pid, cwd = info.foreground?.cwd || info.cwd;
+  if (agent === "agy") return resolveAgy(argv, cwd, pid);
+  if (agent === "claude") return resolveClaude(argv, cwd, pid);
+  if (agent === "codex") return resolveCodex(argv, cwd, pid);
+  if (agent === "cursor") return resolveCursor(argv, cwd, pid);
+  if (agent === "opencode") return resolveOpencode(argv, cwd, pid);
+  if (agent === "pi") return resolvePi(info, argv, cwd, pid);
+  throw new Error(`Unsupported agent in ${terminal} (${info.status?.app || info.foreground?.name || "unknown"}).`);
 }
 
 // ---- session I/O ----
 async function load(s, branch) {
-  const r = await sh('head -n1 "$1"; tail -c "$2" "$1"', [s.file, String(TAIL)]);
-  if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot read Pi session.");
-  const nl = r.stdout.indexOf("\n");
-  let start;
-  try { start = Date.parse(JSON.parse(r.stdout.slice(0, nl)).timestamp); } catch { /* use the file name below */ }
-  if (!Number.isFinite(start)) {
-    const match = /^(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z_/.exec(baseName(s.file));
-    if (match) start = Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`);
+  let raw = "", start = NaN;
+  if (s.agent === "opencode") {
+    const sid = sqlQuote(s.sessionId);
+    const sql = `SELECT line FROM (
+      SELECT seq AS s, 0 AS o, json_object('oc_type', type, 'ts', time_created, 'data', json(data)) AS line
+      FROM session_message WHERE session_id = ${sid} AND type IN ('user', 'assistant')
+      UNION ALL
+      SELECT m.seq AS s, p.ordinal + 1 AS o, json_object('oc_type', 'part', 'ts', p.time_created, 'data', json(p.data)) AS line
+      FROM session_part p JOIN session_message m ON m.id = p.message_id
+      WHERE p.session_id = ${sid} AND p.type IN ('tool', 'text')
+    ) ORDER BY s ASC, o ASC;`;
+    const q = await sqliteQuery(s.db, sql);
+    if (q.code !== 0) throw new Error(q.stderr.trim() || "Cannot read OpenCode session.");
+    raw = q.stdout;
+    start = Number.isFinite(s.created) ? s.created : sessionStartOf(raw.slice(0, raw.indexOf("\n")));
+  } else {
+    const exists = await sh('[ -f "$1" ]', [s.file]);
+    if (exists.code !== 0) {
+      if (s.mayBeEmpty) return { data: { roots: {}, turns: [], entries: [], home: home(), cwd: s.cwd, now: Date.now() }, time: "—" };
+      throw new Error(`Session file not found: ${s.file}`);
+    }
+    const r = await sh('head -n1 "$1"; printf "\\n"; tail -c "$2" "$1"', [s.file, String(TAIL)]);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot read ${AGENTS[s.agent]?.label ?? "agent"} session.`);
+    const nl = r.stdout.indexOf("\n");
+    const firstLine = nl >= 0 ? r.stdout.slice(0, nl) : r.stdout;
+    start = sessionStartOf(firstLine, baseName(s.file));
+    raw = nl >= 0 ? r.stdout.slice(nl + 1) : r.stdout;
   }
-  const data = parseSession(r.stdout.slice(nl + 1), { cwd: s.cwd, home: home(), now: Date.now(), branch });
-  const paths = softPaths(data), exists = new Set();
+  const data = parseSession(raw, { cwd: s.cwd, home: home(), now: Date.now(), branch });
+  if (!Number.isFinite(start) && Number.isFinite(s.created)) start = s.created;
+  if (!Number.isFinite(start) && data.turns.length) start = data.turns[0].ts;
+  const paths = softPaths(data), existing = new Set();
   for (let i = 0; i < paths.length; i += 200) {
     const p = await sh('for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done', paths.slice(i, i + 200));
-    for (const path of p.stdout.split("\0")) if (path) exists.add(path);
+    for (const path of p.stdout.split("\0")) if (path) existing.add(path);
   }
-  return { data: keepExisting(data, exists), time: Number.isFinite(start) ? clock(start) : "—" };
+  return { data: keepExisting(data, existing), time: Number.isFinite(start) ? clock(start) : "—" };
 }
 
-const isAgent = (id) => agents().some((a) => a.address === id);
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
 const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
 const CACHE = "cache/mentions";
@@ -118,7 +363,7 @@ function listItems(rows) {
 
 export default class Mentions extends View {
   init(p, cx) {
-    this.last = this.lastPane = null;
+    this.last = this.lastPane = this.lastAgent = null;
     this.state = {};
     this.ui = freshUI();
     this.copied = false;
@@ -153,30 +398,32 @@ export default class Mentions extends View {
 
   follow() {
     const f = focused();
-    if (f?.terminal && isAgent(f.terminal)) {
+    const agent = f?.terminal ? agents().find((a) => a.address === f.terminal) : null;
+    if (agent) {
       this.last = f.terminal;
       this.lastPane = f.pane;
+      this.lastAgent = agent;
     }
   }
 
   refresh(cx) {
     this.follow();
-    const terminal = this.last;
+    const terminal = this.last, agentEntry = this.lastAgent;
     if (!terminal || this.loading || this.closed) return;
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const session = await resolveSession(terminal);
-        if (!this.branches.has(session.cwd)) {
+        const session = await resolveSession(terminal, agentEntry);
+        if (session.cwd && !this.branches.has(session.cwd)) {
           const b = await exec("git", ["-C", session.cwd, "rev-parse", "--abbrev-ref", "HEAD"]);
           this.branches.set(session.cwd, b.code === 0 ? b.stdout.trim() : null);
         }
-        const st = await load(session, this.branches.get(session.cwd));
+        const st = await load(session, session.cwd ? this.branches.get(session.cwd) : null);
         if (this.closed || this.last !== terminal) return;
-        if (this.state.file !== session.file) {
+        if (this.state.key !== session.key) {
           this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q };
         }
-        this.state = { ...st, terminal, file: session.file };
+        this.state = { ...st, terminal, key: session.key, file: session.file ?? null, agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "" };
         this.sync(cx);
       } catch (e) {
         if (this.closed || this.last !== terminal) return;
@@ -345,7 +592,7 @@ export default class Mentions extends View {
     return h_flex().flex_none().items_center().gap(8).px(10).py(7).border_b(1).border_color(t.border)
       .child(h_flex().flex_none().items_center().gap(7).px(9).py(4).rounded(6).bg(t.raised).font_semibold()
         .child(div().child("Mentions")).child(mono(div().text_size(11).text_color(t.accent).child(String(v.count)))))
-      .child(mono(label(this.last ? `${this.last} · session ${this.state.time ?? "—"}` : "No Pi session").flex_1().text_right().text_size(11).text_color(t.dim)))
+      .child(mono(label(this.last ? `${this.last}${this.state.agentLabel ? ` · ${this.state.agentLabel}` : ""} · ${this.state.time ?? "—"}` : "No agent session").flex_1().text_right().text_size(11).text_color(t.dim)))
       .when(Boolean(props()?.overlay), el => el.child(div().id("m-close").flex_none().px(5).cursor_pointer()
         .accessibility_label("Close Mentions").text_color(t.muted).on_click(() => this.back()).child("✕")));
   }
@@ -406,7 +653,7 @@ export default class Mentions extends View {
 
   list(v, t) {
     const st = this.state;
-    const empty = st.error || (this.ui.q ? "No mentioned file matches that filter." : st.data ? "No files or links mentioned yet." : this.last ? "Reading Pi session…" : "Focus a Pi agent to see its mentions.");
+    const empty = st.error || (this.ui.q ? "No mentioned file matches that filter." : st.data ? "No files or links mentioned yet." : this.last ? "Reading session…" : "Focus an agent to see its mentions.");
     return mono(v_flex().id("m-list").flex_1().min_h(0).w_full().p(6).text_size(12)
       .overflow_y_scrollbar().track_scroll(this.scroll)
       .on_mouse_down("left", () => this.listFocus.focus())

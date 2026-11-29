@@ -1,7 +1,92 @@
-// Mentions, the logic with no Herdr in it: read a Pi session into turns and mentioned files, shape them into the rows
-// Board G draws (by turn or by root), and answer the keyboard. Nothing here imports `herdr` or `gpui-kit`, so
-// check-mentions.cjs runs it in plain Node. Keep it that way, and keep `export` to `export function` / `export const`
-// (the check strips them and runs the file as it is).
+// Mentions, the logic with no Herdr in it: detect which agent owns a terminal, read a session (Pi, Antigravity CLI,
+// Claude Code, Codex, Cursor or OpenCode) into turns and mentioned files, shape them into the rows Board G draws
+// (by turn or by root), and answer the keyboard. Nothing here imports `herdr` or `gpui-kit`, so check-mentions.cjs
+// runs it in plain Node. Keep it that way, and keep `export` to `export function` / `export const` (the check strips
+// them and runs the file as it is).
+
+// Supported agents and display names.
+export const AGENTS = {
+  pi: { id: "pi", label: "Pi" },
+  agy: { id: "agy", label: "Antigravity" },
+  claude: { id: "claude", label: "Claude Code" },
+  codex: { id: "codex", label: "Codex" },
+  cursor: { id: "cursor", label: "Cursor" },
+  opencode: { id: "opencode", label: "OpenCode" },
+};
+
+const APP_MAP = {
+  pi: "pi",
+  antigravity: "agy", agy: "agy",
+  "claude-code": "claude", claude: "claude",
+  codex: "codex",
+  cursor: "cursor", "cursor-agent": "cursor",
+  opencode: "opencode",
+};
+
+const BIN_MAP = {
+  ...APP_MAP,
+  agent: "cursor",
+};
+
+// Detect which supported agent is running in a Herdr terminal from `hc get --json` (`info`) and optional `agents()` entry.
+export function detectAgent(info, agentEntry = null) {
+  if (info?.labels?.["pi.session.file"] || info?.labels?.["pi.session"]?.startsWith("/")) return "pi";
+  for (const raw of [info?.status?.app, agentEntry?.app, agentEntry?.program?.key]) {
+    const hit = typeof raw === "string" ? APP_MAP[raw.toLowerCase()] : null;
+    if (hit) return hit;
+  }
+  const cmds = [info?.foreground?.argv?.[0], info?.foreground?.name, info?.argv?.[0]];
+  for (const raw of cmds) {
+    if (typeof raw !== "string" || !raw) continue;
+    const base = baseName(raw).replace(/^-+/, "").toLowerCase();
+    if (BIN_MAP[base]) return BIN_MAP[base];
+  }
+  for (const arg of [...(info?.foreground?.argv ?? []), ...(info?.argv ?? [])]) {
+    if (typeof arg !== "string" || !arg || arg.startsWith("-")) continue;
+    const base = baseName(arg).toLowerCase();
+    if (APP_MAP[base]) return APP_MAP[base];
+  }
+  return null;
+}
+
+// Extract a CLI flag value (`--flag value` or `--flag=value`) from argv.
+export function extractFlag(argv, flags) {
+  if (!Array.isArray(argv)) return null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (typeof a !== "string") continue;
+    if (flags.includes(a) && typeof argv[i + 1] === "string" && !argv[i + 1].startsWith("-")) return argv[i + 1];
+    for (const f of flags) {
+      if (a.startsWith(f + "=")) return a.slice(f.length + 1) || null;
+    }
+  }
+  return null;
+}
+
+// Per-agent project/session directory encoders.
+export const piSessionDir = (cwd, home) => `${home}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`;
+export const claudeProjectDir = (cwd, home) => `${home}/.claude/projects/${cwd.replace(/[^A-Za-z0-9-]/g, "-")}`;
+export const cursorProjectDir = (cwd, home) => `${home}/.cursor/projects/${cwd.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`;
+
+// Antigravity CLI JSON-encodes individual values inside `tool_calls[].args` (e.g. `"\"/path\""`).
+export function unwrapAgyArg(v) {
+  if (typeof v !== "string") return v;
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("[") && v.endsWith("]")) || (v.startsWith("{") && v.endsWith("}")) || /^-?\d+(?:\.\d+)?$/.test(v)) {
+    try { return JSON.parse(v); } catch { /* fall back to raw */ }
+  }
+  return v;
+}
+
+// File headers inside a Codex `apply_patch` body (or embedded in an `exec` wrapper).
+export function parseApplyPatchPaths(text) {
+  if (typeof text !== "string") return [];
+  const out = [];
+  for (const m of text.matchAll(/^\*\*\* (?:Update File|Add File|Delete File|Move to):\s*(.+)$/gm)) {
+    const p = m[1].trim();
+    if (p) out.push(p);
+  }
+  return out;
+}
 
 // One kind per way a file came up. `rank` decides which survives when one file is mentioned several ways.
 export const KINDS = {
@@ -13,7 +98,7 @@ export const KINDS = {
 export const URLS = { id: "urls", label: "Links", tag: "urls", path: "URLs" };
 const IMAGE = /\.(png|jpe?g|webp|gif|svg)$/i;
 const URL_RE = /https?:\/\/[^\s<>"'`)\]}]+/g;
-const PATH_RE = /(?:^|[\s"'`(=:])((?:~\/|\.{1,2}\/|\/)[\w.@+\-\/]+(?::\d+)?|[\w.\-]+(?:\/[\w.\-@+]+)+\.\w+(?::\d+)?)/g;
+const PATH_RE = /(?:^|[\s"'`(=:])((?:~\/|\.{1,2}\/|\/)[\w.@+\-\/]+(?::\d+|#L\d+(?:-L?\d+)?)?|[\w.\-]+(?:\/[\w.\-@+]+)+\.\w+(?::\d+|#L\d+(?:-L?\d+)?)?)/g;
 const LABEL_MAX = 48, SNIPPET_BEFORE = 60, SNIPPET_AFTER = 100;
 
 // ---- paths ----
@@ -67,15 +152,55 @@ export function clock(ts) {
   return `${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 const stampOf = (o, m, fallback) => {
-  const iso = typeof o.timestamp === "string" ? Date.parse(o.timestamp) : NaN;
-  if (!Number.isNaN(iso)) return iso;
-  if (typeof m.timestamp === "number") return m.timestamp;
-  if (typeof o.timestamp === "number") return o.timestamp;
+  for (const raw of [o?.timestamp, o?.created_at, m?.timestamp, m?.created_at]) {
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string") {
+      const iso = Date.parse(raw);
+      if (!Number.isNaN(iso)) return iso;
+    }
+  }
   return fallback;
 };
 
+// Cursor transcripts embed the turn time as `<timestamp>Saturday, Nov 28, 2026, 2:34 PM (UTC+1)</timestamp>`.
+export function parseCursorTimestamp(text) {
+  const m = /<timestamp>([^<]+)<\/timestamp>/.exec(text);
+  if (!m) return NaN;
+  const s = m[1].trim()
+    .replace(/^[A-Za-z]+,\s*/, "")
+    .replace(/\s*\(UTC([+-])(\d{1,2})(?::(\d{2}))?\)$/, (_, sign, h, min) => ` ${sign}${h.padStart(2, "0")}:${min || "00"}`)
+    .replace(/\s*\(UTC\)$/, " Z");
+  return Date.parse(s);
+}
+
+// Start epoch (ms) from a session's first line or filename, or NaN if unavailable.
+export function sessionStartOf(firstLine, fileName = "") {
+  if (firstLine && firstLine.startsWith("{")) {
+    try {
+      const o = JSON.parse(firstLine);
+      const ts = stampOf(o, o.payload ?? o.message ?? o.data, NaN);
+      if (Number.isFinite(ts)) return ts;
+      if (typeof o.ts === "number" && Number.isFinite(o.ts)) return o.ts;
+      if (o.role === "user" && o.message) {
+        const cts = parseCursorTimestamp(textOf(o.message.content));
+        if (Number.isFinite(cts)) return cts;
+      }
+    } catch { /* fall through to filename */ }
+  }
+  const pi = /^(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z_/.exec(fileName);
+  if (pi) return Date.parse(`${pi[1]}T${pi[2]}:${pi[3]}:${pi[4]}.${pi[5]}Z`);
+  const codex = /^rollout-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-/.exec(fileName);
+  if (codex) return new Date(`${codex[1]}T${codex[2]}:${codex[3]}:${codex[4]}`).getTime();
+  return NaN;
+}
+
 // ---- text ----
 const textOf = (content) => (Array.isArray(content) ? content.map((x) => (x && typeof x.text === "string" ? x.text : "")).join("\n") : String(content ?? ""));
+const unwrapTag = (text, tag) => {
+  const m = new RegExp(`<${tag}>\\s*([\\s\\S]*?)\\s*</${tag}>`).exec(text);
+  return m ? m[1] : text;
+};
+const CODEX_BOILERPLATE = /^\s*(?:# AGENTS\.md instructions|<recommended_plugins>|<environment_context>|<INSTRUCTIONS>|<permissions instructions>|<collaboration_mode>|<turn_aborted>)/;
 // The first readable line of a prompt: tags such as <hc from="t1"> are cut out first, so the line after them shows.
 export function labelOf(text, max = LABEL_MAX) {
   const plain = text.replace(/<\/?[A-Za-z][^>\n]*>/g, " ");
@@ -100,14 +225,18 @@ export function scan(text) {
   }
   const bare = text.replace(URL_RE, (u) => " ".repeat(u.length));
   for (const m of bare.matchAll(PATH_RE)) {
-    const [p, line] = m[1].split(/:(\d+)$/), clean = p.replace(/[.,;:]+$/, "");
-    if (clean.length > 2) out.push({ path: clean, line: line ? Number(line) : null, snippet: around(text, m.index + m[0].length - m[1].length, m[1].length) });
+    const lm = /(?::(\d+)|#L(\d+)(?:-L?\d+)?)$/.exec(m[1]);
+    const p = lm ? m[1].slice(0, lm.index) : m[1];
+    const line = lm ? Number(lm[1] || lm[2]) : null;
+    const clean = p.replace(/[.,;:]+$/, "");
+    if (clean.length > 2) out.push({ path: clean, line, snippet: around(text, m.index + m[0].length - m[1].length, m[1].length) });
   }
   return out;
 }
 
 // ---- session -> data ----
-// `tail` is the end of a session file (a cut first line is skipped as unparsable). Result:
+// `tail` is the end of a session file (a cut first line is skipped as unparsable). Supports Pi, Antigravity CLI,
+// Claude Code, Codex, Cursor and OpenCode records. Result:
 //   roots: { [id]: { label, tag, path } }, turns: [{ id, time, label, full, ts }] oldest first, entries: [one per file per turn].
 export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns = 30 } = {}) {
   const roots = {}, turns = [], seenIds = new Set();
@@ -119,6 +248,12 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
     const label = text == null ? "earlier in the session" : labelOf(text);
     cur = { id, time: clock(ts), label, full: text == null ? label : labelOf(text, 240), ts, mentions: new Map() };
     turns.push(cur);
+  };
+  const openDedup = (ts, text) => {
+    const lbl = labelOf(text);
+    if (lbl === "(no text)") return;
+    if (cur && cur.label === lbl && Math.abs(ts - cur.ts) < 2000 && cur.mentions.size === 0) return;
+    open(ts, text);
   };
   const mention = (m, ts) => {
     const rank = KINDS[m.kind].rank;
@@ -143,10 +278,174 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
     if (e.isUrl && caption) { e.caption = caption; e.name = caption; }
     cur.mentions.set(fk, { ...e, turn: cur.id, kind: m.kind, ts, fk, line: m.line ?? old?.line ?? null, snippet: m.snippet ?? "", soft: Boolean(m.soft) });
   };
+  const addText = (txt, ts) => {
+    if (typeof txt !== "string" || !txt) return;
+    for (const f of scan(txt)) mention({ ...f, kind: "T", soft: !f.url }, ts);
+  };
+  const addCommand = (cmd, ts) => {
+    if (typeof cmd !== "string" || !cmd) return;
+    for (const f of scan(cmd)) mention({ ...f, kind: "S", soft: !f.url }, ts);
+  };
+  const addWrite = (path, label, ts) => {
+    if (typeof path === "string" && path) mention({ kind: "M", path, snippet: `${label} ${path}` }, ts);
+  };
+  const addRead = (path, line, label, ts) => {
+    if (typeof path !== "string" || !path) return;
+    const ln = Number.isSafeInteger(line) && line > 0 ? line : null;
+    mention({ kind: "R", path, line: ln, snippet: `${label} ${path}${ln ? ` from line ${ln}` : ""}` }, ts);
+  };
+  const addToolUse = (name, a, ts) => {
+    const n = String(name || "").toLowerCase();
+    if (["write", "edit", "multiedit", "strreplace", "notebookedit", "editnotebook", "delete", "cursor_delete", "write_file", "edit_file"].includes(n)) {
+      addWrite(a.file_path || a.path || a.filePath || a.target_file || a.notebook_path || a.target_notebook, name, ts);
+    } else if (n === "patch" || n === "apply_patch") {
+      for (const fp of parseApplyPatchPaths(a.patch || a.input || "")) addWrite(fp, name, ts);
+      addWrite(a.file_path || a.path || a.filePath, name, ts);
+    } else if (n === "read" || n === "view" || n === "read_file" || n === "view_file") {
+      addRead(a.file_path || a.path || a.filePath || a.target_file, Number(a.offset ?? a.line ?? a.StartLine) || null, name, ts);
+    } else if (n === "readlints" || n === "cursor_readlints") {
+      if (Array.isArray(a.paths)) for (const fp of a.paths) addRead(fp, null, name, ts);
+    } else if (["bash", "shell", "shell_command", "exec_command", "runterminalcmd", "run_command"].includes(n)) {
+      const cmd = Array.isArray(a.command) ? a.command.join(" ") : (a.command || a.cmd || a.CommandLine);
+      addCommand(cmd, ts);
+    } else if (n === "webfetch" && typeof a.url === "string" && /^https?:\/\//.test(a.url)) {
+      mention({ kind: "R", url: a.url, snippet: `${name} ${a.url}` }, ts);
+    }
+  };
+
   for (const raw of tail.split("\n")) {
     if (!raw.startsWith("{")) continue;
     let o;
     try { o = JSON.parse(raw); } catch { continue; }
+
+    // ---- OpenCode (exported from opencode.db as `{ oc_type, ts, data }`) ----
+    if (typeof o.oc_type === "string") {
+      const ts = (last = typeof o.ts === "number" ? o.ts : last);
+      const d = o.data ?? {};
+      if (o.oc_type === "user") { open(ts, d.text ?? textOf(d.content)); continue; }
+      if (o.oc_type === "assistant") {
+        if (!cur) open(ts, null);
+        for (const it of Array.isArray(d.content) ? d.content : []) {
+          if (it?.type === "tool" || it?.type === "tool-invocation" || it?.type === "tool_use") {
+            addToolUse(it.name || it.tool, it.state?.input ?? it.input ?? it.args ?? {}, ts);
+          } else if (it?.type === "text") addText(it.text, ts);
+        }
+      } else if (o.oc_type === "part") {
+        if (!cur) open(ts, null);
+        if (d.type === "tool" || d.type === "tool-invocation" || d.type === "tool_use") {
+          addToolUse(d.name || d.tool, d.state?.input ?? d.input ?? d.args ?? {}, ts);
+        } else if (d.type === "text") addText(d.text, ts);
+      }
+      continue;
+    }
+
+    // ---- Antigravity CLI (`transcript.jsonl`) ----
+    if (o.type === "USER_INPUT" || o.type === "PLANNER_RESPONSE") {
+      const ts = (last = stampOf(o, o, last));
+      if (o.type === "USER_INPUT") {
+        open(ts, unwrapTag(String(o.content ?? ""), "USER_REQUEST"));
+        continue;
+      }
+      if (!cur) open(ts, null);
+      if (Array.isArray(o.tool_calls)) {
+        for (const tc of o.tool_calls) {
+          const a = tc?.args ?? {}, name = tc?.name;
+          const arg = (...ks) => { for (const k of ks) if (a[k] !== undefined) return unwrapAgyArg(a[k]); return undefined; };
+          if (["write_file", "edit_file", "replace_file_content", "multi_replace_file_content"].includes(name)) {
+            addWrite(arg("Path", "TargetFile", "AbsolutePath", "path"), name, ts);
+          } else if (name === "read_file" || name === "view_file") {
+            addRead(arg("Path", "AbsolutePath", "path"), Number(arg("StartLine", "offset")) || null, name, ts);
+          } else if (name === "run_command") {
+            addCommand(arg("CommandLine", "command"), ts);
+          } else if (name === "generate_image") {
+            const imgs = arg("ImagePaths");
+            if (Array.isArray(imgs)) for (const fp of imgs) addRead(fp, null, name, ts);
+          }
+        }
+      }
+      addText(o.content, ts);
+      continue;
+    }
+
+    // ---- Codex (`rollout-*.jsonl`) ----
+    if (o.type === "event_msg" || o.type === "response_item") {
+      const p = o.payload ?? {};
+      const ts = (last = stampOf(o, p, last));
+      if (o.type === "event_msg") {
+        if (p.type === "user_message" && typeof p.message === "string") openDedup(ts, p.message);
+        else if (p.type === "agent_message" && typeof p.message === "string") { if (!cur) open(ts, null); addText(p.message, ts); }
+        continue;
+      }
+      if (p.type === "message" && p.role === "user") {
+        const txt = textOf(p.content);
+        if (!CODEX_BOILERPLATE.test(txt)) openDedup(ts, txt);
+        continue;
+      }
+      if (p.type === "message" && p.role === "assistant") {
+        if (!cur) open(ts, null);
+        addText(textOf(p.content), ts);
+        continue;
+      }
+      if (p.type === "custom_tool_call") {
+        if (!cur) open(ts, null);
+        const inp = typeof p.input === "string" ? p.input : "";
+        if (p.name === "apply_patch") {
+          for (const fp of parseApplyPatchPaths(inp)) addWrite(fp, "apply_patch", ts);
+        } else if (p.name === "exec") {
+          for (const fp of parseApplyPatchPaths(inp)) addWrite(fp, "apply_patch", ts);
+          addCommand(inp.replace(/\\n/g, "\n"), ts);
+        }
+        continue;
+      }
+      if (p.type === "function_call") {
+        if (!cur) open(ts, null);
+        let a = {};
+        try { a = typeof p.arguments === "string" ? JSON.parse(p.arguments) : (p.arguments ?? {}); } catch { /* ignore */ }
+        addToolUse(p.name, a, ts);
+      }
+      continue;
+    }
+
+    // ---- Claude Code (`~/.claude/projects/<slug>/<id>.jsonl`) ----
+    if ((o.type === "user" || o.type === "assistant") && o.message) {
+      if (o.isSidechain || o.isMeta) continue;
+      const m = o.message;
+      const ts = (last = stampOf(o, m, last));
+      if (o.type === "user") {
+        if (Array.isArray(m.content) && m.content.some((x) => x && x.type === "tool_result")) continue;
+        const txt = textOf(m.content);
+        if (labelOf(txt) !== "(no text)") open(ts, txt);
+        continue;
+      }
+      if (!Array.isArray(m.content)) continue;
+      if (!cur) open(ts, null);
+      for (const it of m.content) {
+        if (it?.type === "tool_use") addToolUse(it.name, it.input ?? {}, ts);
+        else if (it?.type === "text") addText(it.text, ts);
+      }
+      continue;
+    }
+
+    // ---- Cursor (`~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`) ----
+    if (!o.type && (o.role === "user" || o.role === "assistant") && o.message) {
+      const m = o.message;
+      if (o.role === "user") {
+        const rawTxt = textOf(m.content);
+        const parsedTs = parseCursorTimestamp(rawTxt);
+        const ts = (last = Number.isFinite(parsedTs) ? parsedTs : stampOf(o, m, last));
+        open(ts, unwrapTag(rawTxt, "user_query"));
+        continue;
+      }
+      if (!Array.isArray(m.content)) continue;
+      if (!cur) open(last, null);
+      for (const it of m.content) {
+        if (it?.type === "tool_use") addToolUse(it.name, it.input ?? {}, last);
+        else if (it?.type === "text") addText(it.text, last);
+      }
+      continue;
+    }
+
+    // ---- Pi (`~/.pi/agent/sessions/--...--/*.jsonl`) ----
     const m = o.message;
     if (o.type !== "message" || !m) continue;
     const ts = (last = stampOf(o, m, last));
@@ -156,10 +455,10 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
     for (const it of m.content) {
       if (it.type === "toolCall") {
         const a = it.arguments ?? {};
-        if ((it.name === "write" || it.name === "edit") && typeof a.path === "string") mention({ kind: "M", path: a.path, snippet: `${it.name} ${a.path}` }, ts);
-        else if (it.name === "read" && typeof a.path === "string") mention({ kind: "R", path: a.path, line: a.offset ?? null, snippet: `read ${a.path}${a.offset ? ` from line ${a.offset}` : ""}` }, ts);
-        else if (it.name === "bash" && typeof a.command === "string") for (const f of scan(a.command)) mention({ ...f, kind: "S", soft: !f.url }, ts);
-      } else if (it.type === "text" && typeof it.text === "string") for (const f of scan(it.text)) mention({ ...f, kind: "T", soft: !f.url }, ts);
+        if ((it.name === "write" || it.name === "edit") && typeof a.path === "string") addWrite(a.path, it.name, ts);
+        else if (it.name === "read" && typeof a.path === "string") addRead(a.path, a.offset ?? null, "read", ts);
+        else if (it.name === "bash" && typeof a.command === "string") addCommand(a.command, ts);
+      } else if (it.type === "text") addText(it.text, ts);
     }
   }
   const kept = turns.slice(-maxTurns), entries = [];
