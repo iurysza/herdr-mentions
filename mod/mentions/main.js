@@ -1,8 +1,8 @@
 // Mentions: files and URLs the focused agent touched or mentioned.
 // Supports Pi, Antigravity CLI (agy), Claude Code, Codex, Cursor and OpenCode.
-import { View, div, image } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
-import { focused, agents, hc, exec, home, appHome, theme, run, notify, checking, closeOverlay, props, nextCommand } from "herdr";
+import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand } from "herdr";
 
 import { askPanelFocus, watchPanelFocus } from "./panel-focus.js";
 import { AGENTS, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, extractFlag, keepExisting, parseSession, pickRow, piSessionDir, sessionStartOf, softPaths, stepKey } from "./model.js";
@@ -329,26 +329,48 @@ async function load(s, branch) {
   return { data: keepExisting(data, existing), time: Number.isFinite(start) ? clock(start) : "—" };
 }
 
+const MOD = "mods/mentions";
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
 const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
 const CACHE = "cache/mentions";
-const MONO = "Menlo";
 const freshUI = () => ({ view: "turn", q: "", opened: {}, sel: null, selFile: null });
-const mono = (el) => el.font_family(MONO);
+const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
+const mono = (el) => el.font_family(monoFont());
 const label = (s) => div().min_w(0).truncate().child(s);
-const cap = (s, t, onSolid = false) => mono(div().flex_none().px(4).rounded(3).border_1()
-  .border_color(onSolid ? t.solid_foreground : t.border)
-  .text_color(onSolid ? t.solid_foreground : t.muted).text_size(10).child(s));
-const button = (id, s, key, t, click, tone = "quiet") => {
-  const active = tone === "active", primary = tone === "primary";
-  return h_flex().id(`m-btn-${id}`).items_center().flex_none().gap(5).px(7).py(3).rounded(4).border_1()
-    .border_color(active ? t.solid : primary ? t.accent : t.border)
-    .bg(active ? t.solid : primary ? t.accent : t.surface)
-    .text_color(active ? t.solid_foreground : primary ? t.accent_foreground : t.foreground)
-    .cursor_pointer().hover(el => el.opacity(0.85)).on_click(click)
-    .child(div().when(active || primary, el => el.font_semibold()).child(s))
-    .when(Boolean(key), el => el.child(primary ? mono(div().text_size(10).child(key)) : cap(key, t, active)));
+
+// Scale a theme color's alpha (#rgb, #rrggbb, #rrggbbaa), matching herdr-t3's shared/color.js.
+function alpha(color, share) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color ?? "");
+  if (!m) return color;
+  const hex = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
+  const own = hex.length === 8 ? parseInt(hex.slice(6), 16) : 255;
+  return `#${hex.slice(0, 6)}${Math.round(own * parseInt(share, 16) / 255).toString(16).padStart(2, "0")}`;
+}
+
+// T3 Kbd pill: soft foreground wash, no heavy border.
+const keycap = (s, t) => div().min_w(18).h(18).px(4).flex().flex_none().items_center().justify_center().rounded(4)
+  .bg(alpha(t.foreground, "12")).text_size(10).font_medium().text_color(alpha(t.foreground, "bf")).child(s);
+
+// T3 status badge: 18px tinted square pill (or external-link icon for URLs).
+const kindBadge = (t, kind, letter, isUrl = false) => {
+  const color = isUrl ? t.ansi4 : t[KIND_COLOR[kind]] ?? t.dim;
+  const fill = isUrl || kind !== "T" ? alpha(color, "1a") : alpha(t.foreground, "10");
+  return h_flex().size(18).flex_none().items_center().justify_center().rounded(4).bg(fill)
+    .child(isUrl
+      ? svg(`${MOD}/icons/external-link.svg`).size(11).flex_none().text_color(color)
+      : mono(div().text_size(10).font_semibold().text_color(color).child(letter)));
 };
+
+// T3 action button: solid primary or outlined secondary, never accent fill.
+const actionButton = (t, { id, text, icon, key, primary = false, onClick }) => h_flex()
+  .id(`m-btn-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
+  .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(text)
+  .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.9)))
+  .when(!primary, (el) => el.bg(t.raised).border_1().border_color(t.input).text_color(t.foreground).hover((s) => s.opacity(0.9)))
+  .on_click(onClick)
+  .when(Boolean(icon), (el) => el.child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(primary ? t.solid_foreground : t.muted)))
+  .child(div().child(text))
+  .when(Boolean(key), (el) => el.child(mono(div().text_size(10).text_color(primary ? alpha(t.solid_foreground, "bf") : t.dim).child(key))));
 
 // ScrollHandle indexes direct children. Each 4-up strip is one such child.
 function listItems(rows) {
@@ -368,18 +390,22 @@ export default class Mentions extends View {
     this.ui = freshUI();
     this.copied = false;
     this.copiedSeq = 0;
+    this.filterFocused = false;
+    this.usingKeys = false;
     this.branches = new Map();
     this.cached = new Map();
     this.cacheId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     this.cacheSerial = 0;
     this.listFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
-    this.filterInput = InputState.new({ placeholder: "Filter" });
+    this.filterInput = InputState.new({ placeholder: "Filter files and links…" });
     if (checking()) return;
     if (p?.overlay) cx.timer.after(0, () => this.listFocus.focus());
     else watchPanelFocus(this, "mentions", cx, () => this.listFocus);
     this.filterInput.on("change", (_e, cx) => this.setFilter(this.filterInput.value(), cx));
-    this.filterInput.on("submit", () => this.listFocus.focus());
+    this.filterInput.on("submit", () => { this.usingKeys = true; this.listFocus.focus(); });
+    this.filterInput.on("focus", (_e, cx) => { this.filterFocused = true; cx.notify(); });
+    this.filterInput.on("blur", (_e, cx) => { this.filterFocused = false; cx.notify(); });
     this.refresh(cx);
     cx.spawn(async (cx) => {
       for (;;) this.command(await nextCommand(), cx);
@@ -589,102 +615,159 @@ export default class Mentions extends View {
   }
 
   header(v, t) {
-    return h_flex().flex_none().items_center().gap(8).px(10).py(7).border_b(1).border_color(t.border)
-      .child(h_flex().flex_none().items_center().gap(7).px(9).py(4).rounded(6).bg(t.raised).font_semibold()
-        .child(div().child("Mentions")).child(mono(div().text_size(11).text_color(t.accent).child(String(v.count)))))
-      .child(mono(label(this.last ? `${this.last}${this.state.agentLabel ? ` · ${this.state.agentLabel}` : ""} · ${this.state.time ?? "—"}` : "No agent session").flex_1().text_right().text_size(11).text_color(t.dim)))
-      .when(Boolean(props()?.overlay), el => el.child(div().id("m-close").flex_none().px(5).cursor_pointer()
-        .accessibility_label("Close Mentions").text_color(t.muted).on_click(() => this.back()).child("✕")));
+    const overlay = Boolean(props()?.overlay);
+    const agent = this.state.agentLabel;
+    const meta = this.last ? `${this.last} · ${this.state.time ?? "—"}` : "";
+    const countPill = v.count > 0 && mono(div().h(18).px(5).flex().flex_none().items_center().justify_center().rounded(4)
+      .bg(alpha(t.foreground, "12")).text_size(11).font_medium().text_color(t.muted).child(String(v.count)));
+    const switcher = h_flex().flex_none().items_center().gap(2).p(2).rounded(6).bg(alpha(t.foreground, "0a"))
+      .children([["turn", "By turn", "t"], ["root", "By root", "r"]].map(([view, title, k]) => {
+        const active = this.ui.view === view;
+        return h_flex().id(`m-btn-${view}`).h(22).px(7).gap(4).flex_none().items_center().rounded(4)
+          .text_size(11).font_medium().role("button").accessibility_label(`${title} (${k})`)
+          .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
+          .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
+          .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setView(view, cx); })
+          .child(div().child(title));
+      }));
+    return v_flex().flex_none().px(12).pt(overlay ? 10 : 8).pb(8).gap(8).border_b(1).border_color(alpha(t.foreground, "12"))
+      .when(overlay, (el) => el.child(h_flex().items_center().gap(8)
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Mentions"))
+        .when(Boolean(countPill), (e) => e.child(countPill))
+        .child(div().flex_1())
+        .child(h_flex().id("m-close").size(24).flex_none().items_center().justify_center().rounded(6)
+          .role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
+          .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(14).text_color(t.dim)))))
+      .child(h_flex().items_center().gap(8).min_h(26)
+        .child(h_flex().flex_1().min_w(0).items_center().gap(6)
+          .when(Boolean(this.last), (e) => e
+            .when(Boolean(agent), (a) => a.child(label(agent).text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
+            .child(mono(label(meta).text_size(11).text_color(t.dim)))
+            .when(!overlay && Boolean(countPill), (c) => c.child(countPill)))
+          .when(!this.last, (e) => e.child(label("No agent session").text_size(12).text_color(t.dim))))
+        .child(switcher))
+      .child(this.toolbar(t));
   }
 
   toolbar(t) {
-    return h_flex().flex_none().items_center().gap(8).px(10).py(8).border_b(1).border_color(t.border)
-      .child(h_flex().id("m-filter").flex_1().min_w(0).h(30).px(7).gap(6).items_center().bg(t.input).rounded(6).border_1().border_color(t.border)
-        .on_key_down((e, cx) => {
-          if (!["escape", "enter", "down", "ArrowDown"].includes(e.key)) return;
-          this.listFocus.focus(); cx.stop_propagation();
-        })
-        .child(div().id("m-filter-key").cursor_pointer().on_click(() => this.filterInput.focus()).child(cap("/", t)))
-        .child(Input.new(this.filterInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground).accessibility_label("Filter mentioned files")))
-      .child(h_flex().flex_none().items_center().gap(3).p(2).border_1().border_color(t.border).rounded(6)
-        .children([["turn", "t"], ["root", "r"]].map(([view, k]) => button(view, `By ${view}`, k, t,
-          (_e, cx) => { this.listFocus.focus(); this.setView(view, cx); }, this.ui.view === view ? "active" : "quiet"))));
+    const hasQuery = Boolean(this.ui.q);
+    return h_flex().id("m-filter").w_full().h(28).px(8).gap(6).items_center().rounded(6).border_1()
+      .border_color(this.filterFocused ? t.accent : alpha(t.foreground, "14"))
+      .bg(this.filterFocused ? t.background : alpha(t.foreground, "0a"))
+      .on_mouse_down("left", (_e, cx) => { this.filterInput.focus(); cx.stop_propagation(); })
+      .on_key_down((e, cx) => {
+        if (!["escape", "enter", "down", "ArrowDown"].includes(e.key)) return;
+        this.usingKeys = true;
+        this.listFocus.focus();
+        cx.stop_propagation();
+      })
+      .child(svg(`${MOD}/icons/search.svg`).size(13).flex_none().text_color(this.filterFocused ? t.foreground : t.dim))
+      .child(Input.new(this.filterInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground).accessibility_label("Filter mentioned files"))
+      .when(hasQuery, (el) => el.child(h_flex().id("m-filter-clear").size(18).flex_none().items_center().justify_center().rounded(4)
+        .cursor_pointer().role("button").accessibility_label("Clear filter").hover((s) => s.bg(alpha(t.foreground, "12")))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { this.filterInput.set_value(""); this.setFilter("", cx); this.listFocus.focus(); })
+        .child(svg(`${MOD}/icons/x.svg`).size(11).text_color(t.dim))))
+      .when(!hasQuery && !this.filterFocused, (el) => el.child(div().id("m-filter-key").flex_none().cursor_pointer()
+        .on_click(() => this.filterInput.focus()).child(keycap("/", t))));
   }
 
   rowFrame(el, r, v, t) {
-    return el.id(`m-row-${r.id}`).min_w(0).rounded(5).border_1().border_color(v.selId === r.id ? t.accent : "#00000000")
-      .when(v.selId === r.id, el => el.bg(t.selected)).cursor_pointer()
-      .hover(s => s.bg(v.selId === r.id ? t.selected : t.hover))
-      .on_click((_e, cx) => { this.listFocus.focus(); if (r.isHeader) this.toggle(r.gid, cx); else this.pick(r, cx); });
+    const selected = v.selId === r.id;
+    const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
+    return el.id(`m-row-${r.id}`).min_w(0).rounded(6).border_1()
+      .border_color(ringed ? t.accent : "#00000000")
+      .when(selected, (s) => s.bg(alpha(t.foreground, "16")))
+      .when(!selected, (s) => s.hover((h) => h.bg(alpha(t.foreground, "0a"))))
+      .cursor_pointer()
+      .on_click((_e, cx) => {
+        this.usingKeys = false;
+        this.listFocus.focus();
+        if (r.isHeader) this.toggle(r.gid, cx);
+        else this.pick(r, cx);
+      });
   }
 
-  row(r, v, t) {
-    const el = this.rowFrame(h_flex().flex_none().h(r.isHeader ? 30 : 25).px(7).gap(7).items_center(), r, v, t);
-    if (r.isHeader) return el
-      .child(div().w(10).flex_none().text_color(t.muted).child(r.isClosed ? "▸" : "▾"))
-      .child(label(r.title).max_w(235).font_bold())
-      .child(label(r.sub).flex_1().text_size(11).text_color(t.dim))
-      .child(div().flex_none().text_size(11).text_color(t.muted).child(String(r.count)))
-      .child(r.num ? cap(String(r.num), t) : div().w(16).flex_none());
-    return el.when(r.isUrl, el => el.tooltip(r.url))
-      .child(div().w(12).flex_none().font_bold().text_color(t[KIND_COLOR[r.kind]]).child(r.letter))
-      .child(h_flex().flex_1().min_w(0).gap(7).items_center().overflow_hidden()
-        .child(label(r.name).font_medium()).when(Boolean(r.where), el => el.child(label(r.where).flex_1().text_size(11).text_color(t.dim))))
-      .child(div().flex_none().text_size(11).text_color(t.muted).child(r.meta));
+  row(r, v, t, first = false) {
+    if (r.isHeader) {
+      const byTurn = this.ui.view === "turn";
+      return this.rowFrame(h_flex().flex_none().h(28).px(6).gap(6).items_center().when(!first, (el) => el.mt(6)), r, v, t)
+        .child(svg(`${MOD}/icons/chevron-${r.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+        .when(byTurn, (el) => el
+          .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.title)))
+          .child(label(r.sub).flex_1().text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
+        .when(!byTurn, (el) => el
+          .child(label(r.title).max_w(220).text_size(12).font_medium().text_color(alpha(t.foreground, "e6")))
+          .child(label(r.sub).flex_1().text_size(11).text_color(t.dim)))
+        .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(String(r.count))))
+        .when(Boolean(r.num), (el) => el.child(div().opacity(0.75).child(keycap(String(r.num), t))));
+    }
+    return this.rowFrame(h_flex().flex_none().h(28).pl(24).pr(6).gap(8).items_center(), r, v, t)
+      .when(r.isUrl, (el) => el.tooltip(r.url))
+      .child(kindBadge(t, r.kind, r.letter, r.isUrl))
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
+        .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
+        .when(Boolean(r.where), (el) => el.child(label(r.where).flex_1().text_size(11).text_color(t.dim))))
+      .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.meta)));
   }
 
   preview(r, height, t) {
     const cached = this.cached.get(r.path);
     return h_flex().relative().flex_none().h(height).w_full().min_w(0).items_center().justify_center().overflow_hidden()
-      .rounded(4).border_1().border_color(t.border).bg(t.background)
+      .rounded(4).border_1().border_color(alpha(t.foreground, "1a")).bg(t.background)
       .child(cached ? image(cached).size_full() : div().text_size(10).text_color(t.dim).child("Preview unavailable"));
   }
 
   thumbs(rows, v, t) {
-    return h_flex().gap(3).flex_none().children(Array.from({ length: 4 }, (_, i) => {
+    return h_flex().pl(24).pr(6).py(3).gap(6).flex_none().children(Array.from({ length: 4 }, (_, i) => {
       const r = rows[i];
       if (!r) return div().flex_1().min_w(0);
-      return this.rowFrame(v_flex().flex_1().p(3).gap(3), r, v, t)
-        .child(this.preview(r, 54, t).child(div().absolute().top(3).left(3).px(4).rounded(3).bg(t.background)
-          .text_size(10).font_bold().text_color(t[KIND_COLOR[r.kind]]).child(r.letter)))
-        .child(label(r.name).w_full().text_size(10));
+      return this.rowFrame(v_flex().flex_1().p(3).gap(4), r, v, t)
+        .child(this.preview(r, 56, t).child(div().absolute().top(4).left(4).child(kindBadge(t, r.kind, r.letter, false))))
+        .child(label(r.name).w_full().text_size(10).text_color(t.muted));
     }));
   }
 
   list(v, t) {
     const st = this.state;
     const empty = st.error || (this.ui.q ? "No mentioned file matches that filter." : st.data ? "No files or links mentioned yet." : this.last ? "Reading session…" : "Focus an agent to see its mentions.");
-    return mono(v_flex().id("m-list").flex_1().min_h(0).w_full().p(6).text_size(12)
+    const items = listItems(v.rows);
+    return v_flex().id("m-list").flex_1().min_h(0).w_full().px(6).py(6).gap(1).text_size(12)
       .overflow_y_scrollbar().track_scroll(this.scroll)
-      .on_mouse_down("left", () => this.listFocus.focus())
-      .children(v.empty ? [div().p(10).text_color(st.error ? t.blocked : t.muted).child(empty)] :
-        listItems(v.rows).map(rs => rs[0].isImg ? this.thumbs(rs, v, t) : this.row(rs[0], v, t))));
+      .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
+      .children(v.empty
+        ? [div().px(12).py(28).text_center().text_size(12).whitespace_normal().text_color(st.error ? t.ansi1 : t.dim).child(empty)]
+        : items.map((rs, i) => rs[0].isImg ? this.thumbs(rs, v, t) : this.row(rs[0], v, t, i === 0)));
   }
 
   hints(t, pairs) {
-    return h_flex().flex_wrap().items_center().gap(8).text_size(10).text_color(t.muted)
-      .children(pairs.map(([keys, s]) => h_flex().flex_none().items_center().gap(3)
-        .children(keys.map(k => cap(k, t))).child(div().child(s))));
+    return h_flex().flex_wrap().items_center().gap(10).text_size(11).text_color(t.dim)
+      .children(pairs.map(([keys, s]) => h_flex().flex_none().items_center().gap(4)
+        .children(keys.map((k) => keycap(k, t))).child(div().child(s))));
   }
 
   inspector(v, t) {
     const d = v.detail, r = v.cur;
     if (!d) return null;
-    const action = (name, key, shown = key) => button(key, name, shown, t,
-      (_e, cx) => this.act(key, r, cx), key === "enter" ? "primary" : "quiet");
-    return mono(v_flex().flex_none().gap(7).px(12).py(10).border_t(1).border_color(t.border).bg(t.chrome).text_size(11)
-      .when(d.isImg && this.cached.has(r.path), el => el.child(this.preview(r, 132, t)))
-      .child(h_flex().items_center().gap(7)
-        .when(!d.isHeader, el => el.child(div().flex_none().font_bold().text_color(t[KIND_COLOR[d.kind]]).child(d.letter)))
-        .child(label(d.name).flex_1().font_semibold().text_size(13))
-        .child(div().flex_none().text_color(t.muted).child(d.meta)))
-      .child(div().w_full().min_w(0).whitespace_normal().text_color(t.muted).child(d.path))
-      .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step into the group"]]) :
-        h_flex().flex_wrap().items_center().gap(5).child(action(d.isUrl ? "Open" : "Herdr Files", "enter", "↵"))
-          .when(!d.isUrl && !d.isImg, el => el.child(action("Neovim", "e")))
-          .when(!d.isUrl, el => el.child(action("Default app", "o")))
-          .child(action(this.copied ? "Copied" : "Copy path", "y"))
-          .when(d.isM, el => el.child(action("Diff", "d")))));
+    const actBtn = (text, key, icon, shown = key) => actionButton(t, {
+      id: key, text, icon, key: shown, primary: key === "enter",
+      onClick: (_e, cx) => this.act(key, r, cx),
+    });
+    return v_flex().flex_none().gap(8).px(12).py(10)
+      .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "05")).text_size(12)
+      .when(d.isImg && this.cached.has(r.path), (el) => el.child(this.preview(r, 128, t)))
+      .child(h_flex().items_center().gap(8)
+        .when(!d.isHeader, (el) => el.child(kindBadge(t, d.kind, d.letter, d.isUrl)))
+        .child(label(d.name).flex_1().font_semibold().text_size(13).text_color(t.foreground))
+        .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(d.meta))))
+      .child(mono(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.dim).child(d.path)))
+      .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step in"]]) :
+        h_flex().flex_wrap().items_center().gap(4)
+          .child(actBtn(d.isUrl ? "Open" : "Herdr Files", "enter", d.isUrl ? "external-link" : "folder-tree", "↵"))
+          .when(!d.isUrl && !d.isImg, (el) => el.child(actBtn("Neovim", "e", "square-pen")))
+          .when(!d.isUrl, (el) => el.child(actBtn("Default app", "o", "app-window")))
+          .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy"))
+          .when(d.isM, (el) => el.child(actBtn("Diff", "d", "git-branch"))));
   }
 
   render(cx) {
@@ -694,21 +777,21 @@ export default class Mentions extends View {
       if (this.last !== before) this.refresh(cx);
     }
     const t = theme(), v = this.view(), overlay = Boolean(props()?.overlay);
-    const el = v_flex().id("m-root").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12)
-      .when(overlay, s => s.border_1().border_color(t.border).rounded(9))
-      .when(!overlay, s => s.border_l(1).border_color(t.border))
+    const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)
+      .when(overlay, (s) => s.border_1().border_color(t.border).rounded(12))
       .overflow_hidden().track_focus(this.listFocus).tab_index(0)
       .on_key_down((e, cx) => {
         if (!this.listFocus.is_focused() || e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return;
         const printable = /^[\x21-\x7e]$/.test(e.key_char ?? "") ? e.key_char : null;
         const key = printable || (e.key === "g" && e.modifiers?.shift ? "G" : e.key);
+        this.usingKeys = true;
         if (this.key(key, cx)) cx.stop_propagation();
       })
-      .child(this.header(v, t)).child(this.toolbar(t)).child(this.list(v, t));
+      .child(this.header(v, t)).child(this.list(v, t));
     const detail = this.inspector(v, t);
     if (detail) el.child(detail);
-    return el.child(div().flex_none().px(12).py(7).border_t(1).border_color(t.border).bg(t.chrome)
-      .child(mono(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["1–9"], "jump to group"],
-        [["[", "]"], "prev, next group"], [["esc"], "back to terminal"]]))));
+    return el.child(div().flex_none().px(12).py(7)
+      .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
+      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["1–9"], "group"], [["esc"], "terminal"]])));
   }
 }
