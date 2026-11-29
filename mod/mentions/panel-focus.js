@@ -8,7 +8,10 @@ const KEY = "t3.panelFocus";
 const PANEL_FOCUS_FRESH = 1500, PANEL_FOCUS_TICK = 100;
 
 const findNode = (node, id) => node?.id === id ? node : (node?.children ?? []).reduce((hit, c) => hit ?? findNode(c, id), null);
-const slotInFront = (slot) => { const root = layout(), panel = findNode(root, "panel"); return Boolean(panel && !panel.hidden && findNode(root, "panel-body")?.active === slot); };
+export function slotInFront(slot) {
+  const root = layout(), panel = findNode(root, "panel");
+  return Boolean(panel && !panel.hidden && findNode(root, "panel-body")?.active === slot);
+}
 
 /** Asks `slot`'s page (the layout's "files", "mentions", ...) for the keyboard: for a page opened from this one. */
 export function askPanelFocus(slot) {

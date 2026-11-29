@@ -5,7 +5,7 @@ import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, T
 import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile } from "herdr";
 import net from "net";
 
-import { askPanelFocus, watchPanelFocus } from "./panel-focus.js";
+import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { AGENTS, ARTIFACT_CATEGORIES, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, editorLanguage, extractDocExcerpt, extractFlag, extractHtmlTitle, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
@@ -487,6 +487,9 @@ export default class Mentions extends View {
     this.bPendingMove = null;
     this.bPendingWheel = null;
     this.bFlushScheduled = false;
+    this.bPausedForHide = false;
+    this.sessionCache = new Map();
+    this.lastRefreshAt = 0;
     this.cacheId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     this.cacheSerial = 0;
     this.listFocus = cx.focus_handle();
@@ -507,7 +510,22 @@ export default class Mentions extends View {
     cx.spawn(async (cx) => {
       for (;;) this.command(await nextCommand(), cx);
     });
-    cx.timer.every(4000, (cx) => this.refresh(cx));
+    cx.timer.every(4000, (cx) => {
+      if (this.closed) return;
+      if (!this.isVisible()) {
+        // Auto-pause Chromium immediately if Mentions is hidden behind Files/Chats or panel is closed.
+        if (this.previewItem && !this.bPausedForHide) {
+          this.bPausedForHide = true;
+          this.browserPause();
+        }
+        return;
+      }
+      this.refresh(cx);
+    });
+  }
+
+  isVisible() {
+    return Boolean(props()?.overlay) || slotInFront("mentions");
   }
 
   releasePreviewState() {
@@ -539,22 +557,42 @@ export default class Mentions extends View {
     }
   }
 
-  refresh(cx) {
+  refresh(cx, force = false) {
     this.follow();
     const terminal = this.last, agentEntry = this.lastAgent;
     if (!terminal || this.loading || this.closed) return;
+    if (!force && !this.isVisible()) return;
     this.loading = true;
+    this.lastRefreshAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        const session = await resolveSession(terminal, agentEntry);
+        // Fast stat-only path: when re-polling the same file-backed session and size/mtime didn't change,
+        // skip hc get + lsof + 2MB tail + parseSession + 200x file existence checks.
+        const prev = this.sessionCache.get(terminal);
+        let session = null, stamp = null;
+        if (prev?.session?.file && this.state.terminal === terminal && this.state.key === prev.session.key) {
+          const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [prev.session.file]);
+          const curStamp = stRes.code === 0 ? stRes.stdout.trim() : "";
+          if (curStamp && curStamp === prev.stamp) return;
+          if (curStamp) { session = prev.session; stamp = curStamp; }
+        }
+        if (!session) {
+          session = await resolveSession(terminal, agentEntry);
+          if (session.file) {
+            const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [session.file]);
+            stamp = stRes.code === 0 ? stRes.stdout.trim() : "";
+          }
+        }
         if (session.cwd && !this.branches.has(session.cwd)) {
           const b = await exec("git", ["-C", session.cwd, "rev-parse", "--abbrev-ref", "HEAD"]);
           this.branches.set(session.cwd, b.code === 0 ? b.stdout.trim() : null);
         }
         const st = await load(session, session.cwd ? this.branches.get(session.cwd) : null);
         if (this.closed || this.last !== terminal) return;
+        if (session.file && stamp) this.sessionCache.set(terminal, { session, stamp });
         if (this.state.key !== session.key) {
           this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q, category: this.ui.category };
+          this.browserPause();
           this.releasePreviewState();
           this.previewItem = null;
           this.previewState = null;
@@ -566,6 +604,7 @@ export default class Mentions extends View {
         this.sync(cx);
       } catch (e) {
         if (this.closed || this.last !== terminal) return;
+        this.sessionCache.delete(terminal);
         this.state = { terminal, error: String(e?.message ?? e) };
         this.sync(cx);
       } finally {
@@ -813,7 +852,7 @@ export default class Mentions extends View {
           ]);
           const st = rawSt ? JSON.parse(rawSt) : null;
           const tok = (rawTok || "").trim();
-          if (st?.port && st?.version === 5 && tok && await connectWith(st.port, tok)) return true;
+          if (st?.port && st?.version === 7 && tok && await connectWith(st.port, tok)) return true;
         } catch { /* fall through to cold start */ }
         this.bStatus = "Starting browser…";
         cx.notify();
@@ -1084,6 +1123,7 @@ export default class Mentions extends View {
 
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
+    this.bPausedForHide = false;
     this.ui = pickRow(r, this.ui);
     const seq = ++this.previewSeq;
     const kind = r.previewKind ?? previewKind(r);
@@ -1140,6 +1180,7 @@ export default class Mentions extends View {
 
   closePreview(cx) {
     ++this.previewSeq;
+    this.bPausedForHide = false;
     this.browserPause();
     this.releasePreviewState();
     this.previewItem = null;
@@ -1693,7 +1734,14 @@ export default class Mentions extends View {
     const before = this.last;
     if (!checking()) {
       this.follow();
-      if (this.last !== before) this.refresh(cx);
+      if (this.bPausedForHide && this.previewItem) {
+        this.bPausedForHide = false;
+        const kind = this.previewState?.kind ?? previewKind(this.previewItem);
+        if ((kind === "html" || kind === "url") && this.previewState?.mode === "preview") {
+          this.browserOpen(this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)), cx);
+        }
+      }
+      if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);
     }
     const t = theme(), v = this.view(), overlay = Boolean(props()?.overlay);
     const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)

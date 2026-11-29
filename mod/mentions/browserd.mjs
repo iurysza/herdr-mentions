@@ -22,34 +22,17 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const ENGINE_VERSION = 5;
-const IDLE_EXIT_MS = 10 * 60 * 1000;
+const ENGINE_VERSION = 7;
+const IDLE_EXIT_MS = 2 * 60 * 1000; // shut Chromium + daemon down after 2 min with no active preview
 const SETTLE_MS = 260;
 const PASSIVE_MIN_MS = 250; // throttle idle CSS animations (e.g. spinners) to ~4 fps instead of 60 fps
 const ACTIVE_WINDOW_MS = 240; // full frame rate while user is scrolling/dragging/typing
 const FRAME_RING = 6;
-
-// Detect real display backing scale (1 on native UWQHD, 2 on Retina MacBooks) once at daemon startup.
-function detectBackingScale() {
-  if (process.platform !== "darwin") return 1;
-  try {
-    const out = execFileSync("system_profiler", ["SPDisplaysDataType"], { encoding: "utf8", timeout: 2000 });
-    const res = /Resolution:\s*(\d+)\s*x\s*(\d+)/.exec(out);
-    const ui = /UI Looks like:\s*(\d+)\s*x\s*(\d+)/.exec(out);
-    if (res && ui) {
-      const ratio = Number(res[1]) / Number(ui[1]);
-      if (Number.isFinite(ratio) && ratio >= 1.5) return 2;
-      return 1;
-    }
-    return /Retina/i.test(out) ? 2 : 1;
-  } catch {
-    return 1;
-  }
-}
-const BACKING_SCALE = detectBackingScale();
+const MAX_OUT_W = 2400;
+const MAX_OUT_H = 1900;
 
 const args = process.argv.slice(2);
 const flag = (n) => args.includes(`--${n}`);
@@ -241,7 +224,8 @@ let idleTimer = null;
 
 function resetIdleTimer() {
   clearTimeout(idleTimer);
-  if (views.size === 0 && !quitting) {
+  const anyActive = [...views].some((v) => !v.paused && !v.closed);
+  if (!anyActive && !quitting) {
     idleTimer = setTimeout(() => { log("idle timeout; shutting down"); shutdown(); }, IDLE_EXIT_MS);
     idleTimer.unref();
   }
@@ -431,10 +415,15 @@ class BrowserView {
     const z = Math.max(0.35, Math.min(2, num(this.zoom, 1)));
     const vw = Math.max(240, Math.round(this.size.w / z));
     const vh = Math.max(180, Math.round(this.size.h / z));
-    const rawW = num(this.size.physW, this.size.w);
-    const rawH = num(this.size.physH, this.size.h);
-    const outW = Math.max(240, Math.min(3840, Math.round(rawW * BACKING_SCALE)));
-    const outH = Math.max(180, Math.min(2400, Math.round(rawH * BACKING_SCALE)));
+    const rawW = Math.max(240, num(this.size.physW, this.size.w));
+    const rawH = Math.max(180, num(this.size.physH, this.size.h));
+    // Always render up to 2x Retina on macOS (capped at 2400x1900) so moving between Retina and 1x external
+    // monitors never gets stuck at a stale 1x backing scale.
+    const scale = process.platform === "darwin"
+      ? Math.min(2, Math.max(1, MAX_OUT_W / rawW), Math.max(1, MAX_OUT_H / rawH))
+      : 1;
+    const outW = Math.max(240, Math.round(rawW * scale));
+    const outH = Math.max(180, Math.round(rawH * scale));
     const dpr = Math.max(1, Math.min(3, Number((outW / vw).toFixed(3))));
     return { vw, vh, outW, outH, dpr, z };
   }
@@ -474,9 +463,24 @@ class BrowserView {
   async pauseStream() {
     this.paused = true;
     clearTimeout(this.hqTimer);
-    if (this.ws && this.ws.readyState === 1) {
-      await this.send("Page.stopScreencast").catch(() => {});
+    clearTimeout(this.resizeTimer);
+    // Close the page target immediately so its renderer (~200MB) and any JS/CSS timers drop to 0% CPU right away.
+    const tid = this.targetId;
+    this.targetId = null;
+    const oldWs = this.ws;
+    this.ws = null;
+    for (const r of this.pending.values()) r(null);
+    this.pending.clear();
+    if (oldWs) {
+      try { oldWs.send(JSON.stringify({ id: ++this.id, method: "Page.stopScreencast", params: {} })); } catch { /* ignore */ }
+      try { oldWs.close(); } catch { /* ignore */ }
     }
+    if (tid) fetch(`${CDP_URL}/json/close/${encodeURIComponent(tid)}`).catch(() => {});
+    for (const f of this.files) fsp.unlink(path.join(FRAMES_DIR, f)).catch(() => {});
+    this.files = [];
+    this.lastSig = "";
+    this.lastHqSig = "";
+    resetIdleTimer();
   }
 
   markActive(needFallback = false) {
@@ -497,6 +501,8 @@ class BrowserView {
     if (opts.zoom !== undefined) this.zoom = Math.max(0.35, Math.min(2, num(opts.zoom, 1)));
     if (opts.scheme === "light" || opts.scheme === "dark") this.scheme = opts.scheme;
     this.lastInteractionAt = Date.now();
+    this.paused = false;
+    clearTimeout(idleTimer);
     this.emit({ t: "loading", on: true });
     await this.ensureTarget();
     if (this.closed || seq !== this.navSeq) return;
@@ -814,7 +820,7 @@ const server = net.createServer((sock) => {
         if (msg.t !== "hello") return sock.destroy();
         clearTimeout(authTimer);
         view = new BrowserView(sock);
-        view.emit({ t: "hello", version: ENGINE_VERSION, dpr: BACKING_SCALE });
+        view.emit({ t: "hello", version: ENGINE_VERSION });
         continue;
       }
       view.cmd(msg).catch((e) => view.emit({ t: "error", message: String(e?.message ?? e) }));
