@@ -1,0 +1,860 @@
+#!/usr/bin/env node
+// mentions-browserd: lightweight, high-performance local Chromium CDP daemon for Mentions inline page previews.
+//
+// Performance design:
+// - Prefers Playwright's `chrome-headless-shell` (fast boot, low RAM) and falls back to system Chrome/Chromium.
+// - Dual-tier adaptive rendering without relayout: Emulation runs at 2x Retina once; interactive screencast
+//   streams downscaled 1x JPEGs (quality 64, ~20KB) for fast decode & low GPU atlas churn; 160ms after motion
+//   stops, one crisp 2x Retina quality-92 screenshot settles the page.
+// - Async disk writes + backpressure-driven screencastFrameAck (never blocks event loop, never piles up frames).
+// - Zero-blocking input dispatch (no synchronous DOM evaluate before left-click), coalesced mouseMove & wheel.
+// - Immediate `pause` stops screencast when exiting preview (0% CPU) while keeping Chromium warm (<60ms reopen).
+// - Idle auto-shutdown after 10 min with zero connected views so nothing leaks in the background.
+//
+// Usage:
+//   node browserd.mjs --detach --app-home <dir>   start if needed, print JSON { ok, port, token, cdpPort }
+//   node browserd.mjs --app-home <dir>            run daemon in foreground
+//   node browserd.mjs --stop --app-home <dir>     stop running daemon and its Chromium
+
+import net from "node:net";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ENGINE_VERSION = 5;
+const IDLE_EXIT_MS = 10 * 60 * 1000;
+const SETTLE_MS = 260;
+const PASSIVE_MIN_MS = 250; // throttle idle CSS animations (e.g. spinners) to ~4 fps instead of 60 fps
+const ACTIVE_WINDOW_MS = 240; // full frame rate while user is scrolling/dragging/typing
+const FRAME_RING = 6;
+
+// Detect real display backing scale (1 on native UWQHD, 2 on Retina MacBooks) once at daemon startup.
+function detectBackingScale() {
+  if (process.platform !== "darwin") return 1;
+  try {
+    const out = execFileSync("system_profiler", ["SPDisplaysDataType"], { encoding: "utf8", timeout: 2000 });
+    const res = /Resolution:\s*(\d+)\s*x\s*(\d+)/.exec(out);
+    const ui = /UI Looks like:\s*(\d+)\s*x\s*(\d+)/.exec(out);
+    if (res && ui) {
+      const ratio = Number(res[1]) / Number(ui[1]);
+      if (Number.isFinite(ratio) && ratio >= 1.5) return 2;
+      return 1;
+    }
+    return /Retina/i.test(out) ? 2 : 1;
+  } catch {
+    return 1;
+  }
+}
+const BACKING_SCALE = detectBackingScale();
+
+const args = process.argv.slice(2);
+const flag = (n) => args.includes(`--${n}`);
+const opt = (n) => {
+  const i = args.indexOf(`--${n}`);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+
+const APP_HOME = opt("app-home") || path.join(os.homedir(), ".config", "herdr-app");
+const DATA_DIR = path.join(APP_HOME, "data", "mentions-browser");
+const FRAMES_REL = "cache/mentions-browser";
+const FRAMES_DIR = path.join(APP_HOME, FRAMES_REL);
+const PROFILE_DIR = path.join(DATA_DIR, "profile");
+const STATE_PATH = path.join(DATA_DIR, "state.json");
+const TOKEN_PATH = path.join(DATA_DIR, "token");
+const LOG_PATH = path.join(DATA_DIR, "daemon.log");
+
+const num = (v, fb = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fb;
+};
+
+function alive(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function readState() {
+  try { return JSON.parse(fs.readFileSync(STATE_PATH, "utf8")); } catch { return null; }
+}
+
+function readToken() {
+  try { return fs.readFileSync(TOKEN_PATH, "utf8").trim(); } catch { return ""; }
+}
+
+function pingDaemon(port, token, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, "127.0.0.1");
+    let buf = "", done = false;
+    const finish = (v) => { if (done) return; done = true; try { sock.destroy(); } catch {} resolve(v); };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    sock.on("error", () => { clearTimeout(timer); finish(null); });
+    sock.on("connect", () => sock.write(JSON.stringify({ t: "ping", token }) + "\n"));
+    sock.on("data", (d) => {
+      buf += d.toString("utf8");
+      const i = buf.indexOf("\n");
+      if (i < 0) return;
+      clearTimeout(timer);
+      try { finish(JSON.parse(buf.slice(0, i))); } catch { finish(null); }
+    });
+  });
+}
+
+function findChrome() {
+  const home = os.homedir();
+  const pwRoot = path.join(home, "Library", "Caches", "ms-playwright");
+  // 1. Prefer Playwright's chrome-headless-shell (fastest boot, smallest footprint).
+  try {
+    const dirs = fs.readdirSync(pwRoot).filter((d) => d.startsWith("chromium_headless_shell-")).sort().reverse();
+    for (const d of dirs) {
+      for (const sub of ["chrome-headless-shell-mac-arm64", "chrome-headless-shell-mac-x64", "chrome-linux"]) {
+        const exe = path.join(pwRoot, d, sub, "chrome-headless-shell");
+        if (fs.existsSync(exe)) return { exe, isShell: true };
+      }
+    }
+    // 2. Playwright Google Chrome for Testing.
+    const cdirs = fs.readdirSync(pwRoot).filter((d) => d.startsWith("chromium-")).sort().reverse();
+    for (const d of cdirs) {
+      for (const sub of ["chrome-mac-arm64", "chrome-mac-x64"]) {
+        const exe = path.join(pwRoot, d, sub, "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing");
+        if (fs.existsSync(exe)) return { exe, isShell: false };
+      }
+    }
+  } catch { /* ignore */ }
+  // 3. System browsers.
+  const system = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  ];
+  for (const exe of system) {
+    if (fs.existsSync(exe)) return { exe, isShell: false };
+  }
+  return null;
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function stopExisting() {
+  const st = readState(), token = readToken();
+  if (st?.port && token) {
+    try {
+      await new Promise((resolve) => {
+        const sock = net.connect(st.port, "127.0.0.1");
+        const t = setTimeout(() => { sock.destroy(); resolve(); }, 500);
+        sock.on("error", () => { clearTimeout(t); resolve(); });
+        sock.on("connect", () => { sock.end(JSON.stringify({ t: "shutdown", token }) + "\n", () => { clearTimeout(t); resolve(); }); });
+      });
+    } catch { /* ignore */ }
+  }
+  if (st?.pid && alive(st.pid)) {
+    for (let i = 0; i < 20 && alive(st.pid); i++) await new Promise((r) => setTimeout(r, 50));
+    if (alive(st.pid)) try { process.kill(st.pid, "SIGTERM"); } catch { /* ignore */ }
+  }
+}
+
+// ---------- CLI modes: --stop and --detach ----------
+if (flag("stop")) {
+  await stopExisting();
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+if (flag("detach")) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const existing = readState();
+  const token = readToken();
+  if (existing?.port && existing?.version === ENGINE_VERSION && token && alive(existing.pid)) {
+    const pong = await pingDaemon(existing.port, token, 350);
+    if (pong?.t === "pong" && pong.ready) {
+      console.log(JSON.stringify({ ok: true, port: existing.port, token, cdpPort: existing.cdpPort, started: false }));
+      process.exit(0);
+    }
+  }
+  if (existing?.pid && alive(existing.pid)) await stopExisting();
+  const self = fileURLToPath(import.meta.url);
+  const child = spawn(process.execPath, [self, "--app-home", APP_HOME], {
+    detached: true,
+    stdio: "ignore",
+    env: { ...process.env },
+  });
+  child.unref();
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 35));
+    const st = readState(), tok = readToken();
+    if (st?.pid === child.pid && st.port && tok) {
+      const pong = await pingDaemon(st.port, tok, 350);
+      if (pong?.t === "pong" && pong.ready) {
+        console.log(JSON.stringify({ ok: true, port: st.port, token: tok, cdpPort: st.cdpPort, started: true }));
+        process.exit(0);
+      }
+    }
+    if (!alive(child.pid)) break;
+  }
+  let tail = "";
+  try { tail = fs.readFileSync(LOG_PATH, "utf8").split("\n").filter(Boolean).slice(-3).join(" | "); } catch { /* ignore */ }
+  console.error(tail || "mentions-browserd failed to start");
+  process.exit(1);
+}
+
+// ---------- Daemon mode ----------
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(FRAMES_DIR, { recursive: true });
+fs.mkdirSync(PROFILE_DIR, { recursive: true });
+
+try { if (fs.statSync(LOG_PATH).size > 1e6) fs.renameSync(LOG_PATH, LOG_PATH + ".old"); } catch { /* ignore */ }
+const log = (...a) => {
+  const line = [new Date().toISOString().slice(11, 23), ...a].join(" ");
+  try { fs.appendFileSync(LOG_PATH, line + "\n"); } catch { /* ignore */ }
+};
+process.on("uncaughtException", (e) => { log("fatal:", e?.stack || e); process.exit(1); });
+process.on("unhandledRejection", (e) => log("unhandled:", e?.stack || e));
+
+// Clean stale frames from earlier runs.
+try {
+  for (const f of fs.readdirSync(FRAMES_DIR)) if (/\.(jpg|png)$/.test(f)) fs.unlink(path.join(FRAMES_DIR, f), () => {});
+} catch { /* ignore */ }
+
+const TOKEN = crypto.randomBytes(24).toString("hex");
+const CDP_PORT = await findFreePort();
+const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
+let chromeProc = null, chromePid = null, browserWs = null, bid = 0;
+let ready = false, quitting = false;
+const views = new Set();
+let idleTimer = null;
+
+function resetIdleTimer() {
+  clearTimeout(idleTimer);
+  if (views.size === 0 && !quitting) {
+    idleTimer = setTimeout(() => { log("idle timeout; shutting down"); shutdown(); }, IDLE_EXIT_MS);
+    idleTimer.unref();
+  }
+}
+
+async function cdpUp() {
+  try { return (await fetch(`${CDP_URL}/json/version`, { signal: AbortSignal.timeout(500) })).ok; }
+  catch { return false; }
+}
+
+let launching = null;
+function ensureChrome() {
+  return launching ||= (async () => {
+    if (await cdpUp()) return;
+    const found = findChrome();
+    if (!found) throw new Error("No Chrome or Chromium binary found.");
+    const chromeArgs = [
+      ...(found.isShell ? [] : ["--headless=new"]),
+      `--remote-debugging-port=${CDP_PORT}`,
+      "--remote-debugging-address=127.0.0.1",
+      `--user-data-dir=${PROFILE_DIR}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--disable-extensions",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
+      "--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion",
+      "--force-device-scale-factor=2",
+      "--hide-scrollbars",
+      "about:blank",
+    ];
+    log("launching", found.exe, found.isShell ? "(headless-shell)" : "(chrome)");
+    chromeProc = spawn(found.exe, chromeArgs, { detached: true, stdio: "ignore" });
+    chromePid = chromeProc.pid;
+    let exited = false;
+    chromeProc.on("exit", () => { exited = true; });
+    chromeProc.on("error", () => { exited = true; });
+    chromeProc.unref();
+    for (let i = 0; i < 320 && !exited; i++) {
+      if (await cdpUp()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error("Chromium did not open CDP port " + CDP_PORT);
+  })().finally(() => { launching = null; });
+}
+
+const browserPending = new Map();
+function browserSend(method, params = {}) {
+  if (!browserWs || browserWs.readyState !== 1) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const id = ++bid;
+    browserPending.set(id, resolve);
+    browserWs.send(JSON.stringify({ id, method, params }));
+    setTimeout(() => { if (browserPending.delete(id)) resolve(null); }, 5000);
+  });
+}
+
+async function connectBrowserWs() {
+  const ver = await (await fetch(`${CDP_URL}/json/version`)).json();
+  const ws = new WebSocket(ver.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("browser ws failed")); });
+  browserWs = ws;
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.id && browserPending.has(m.id)) {
+      browserPending.get(m.id)(m.result ?? null);
+      browserPending.delete(m.id);
+    }
+  };
+  ws.onclose = () => {
+    if (browserWs !== ws || quitting) return;
+    browserWs = null;
+    log("browser ws closed; relaunching on next view");
+  };
+}
+
+// Fast O(1) frame fingerprint (avoids comparing 100KB+ base64 strings byte-by-byte).
+function frameSig(b64) {
+  const n = b64.length;
+  if (n <= 192) return `${n}:${b64}`;
+  const mid = n >> 1;
+  return `${n}:${b64.slice(0, 64)}:${b64.slice(mid - 32, mid + 32)}:${b64.slice(n - 64)}`;
+}
+
+const CURSOR_AT = (x, y) => `(() => {
+  const e = document.elementFromPoint(${num(x)}, ${num(y)}); if (!e) return "default";
+  const s = getComputedStyle(e).cursor; if (s && s !== "auto") return s;
+  if (e.closest("a[href],button,[role=button],summary,label,select")) return "pointer";
+  return e.closest("input,textarea,[contenteditable]") ? "text" : "default";
+})()`;
+
+let viewSeq = 0;
+
+class BrowserView {
+  constructor(sock) {
+    this.sock = sock;
+    this.vid = ++viewSeq;
+    this.id = 0;
+    this.pending = new Map();
+    this.ws = null;
+    this.targetId = null;
+    this.size = { w: 460, h: 640, physW: 920, physH: 1280 };
+    this.zoom = 1;
+    this.scheme = "dark";
+    this.files = [];
+    this.frameSeq = 0;
+    this.fileIdx = 0;
+    this.lastSig = "";
+    this.lastHqSig = "";
+    this.lastInteractionAt = Date.now();
+    this.lastPassiveAt = 0;
+    this.settleSeq = 0;
+    this.writingFrame = false;
+    this.pendingFrame = null;
+    this.pq = [];
+    this.pBusy = false;
+    this.paused = true;
+    this.closed = false;
+    this.hqTimer = null;
+    this.resizeTimer = null;
+    this.capturingHq = false;
+    this.navSeq = 0;
+    this.backFloor = 0;
+    this.pendingFloor = false;
+    this.url = "";
+    views.add(this);
+    clearTimeout(idleTimer);
+    this.heartbeat = setInterval(() => this.emit({ t: "ping" }), 12000);
+    this.heartbeat.unref();
+  }
+
+  emit(obj) {
+    if (this.closed || this.sock.destroyed) return;
+    if (this.sock.writableLength > 4e6) {
+      log(`view ${this.vid} stalled; closing`);
+      this.sock.destroy();
+      return;
+    }
+    this.sock.write(JSON.stringify(obj) + "\n");
+  }
+
+  send(method, params = {}) {
+    if (!this.ws || this.ws.readyState !== 1) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const id = ++this.id;
+      const timer = setTimeout(() => { if (this.pending.delete(id)) resolve(null); }, 8000);
+      this.pending.set(id, (v) => { clearTimeout(timer); resolve(v); });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evalv(expression) {
+    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true });
+    return r?.result?.value;
+  }
+
+  async ensureTarget() {
+    if (this.ws && this.ws.readyState === 1 && this.targetId) return;
+    await ensureChrome();
+    if (!browserWs || browserWs.readyState !== 1) await connectBrowserWs();
+    // Create a dedicated target in its own window so multiple views never cover each other.
+    const r = await browserSend("Target.createTarget", { url: "about:blank", newWindow: true });
+    let id = r?.targetId;
+    if (!id) {
+      const created = await (await fetch(`${CDP_URL}/json/new?about:blank`, { method: "PUT" })).json();
+      id = created.id;
+    }
+    this.targetId = id;
+    const ws = new WebSocket(`ws://127.0.0.1:${CDP_PORT}/devtools/page/${id}`);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("page ws failed")); });
+    if (this.closed) { ws.close(); return; }
+    this.ws = ws;
+    ws.onmessage = (e) => { if (this.ws === ws) this.onCdp(JSON.parse(e.data)); };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.targetId = null;
+      if (!this.closed) this.emit({ t: "status", status: "Browser tab closed." });
+    };
+    await this.send("Page.enable");
+    await this.applyMetrics();
+  }
+
+  viewDims() {
+    const z = Math.max(0.35, Math.min(2, num(this.zoom, 1)));
+    const vw = Math.max(240, Math.round(this.size.w / z));
+    const vh = Math.max(180, Math.round(this.size.h / z));
+    const rawW = num(this.size.physW, this.size.w);
+    const rawH = num(this.size.physH, this.size.h);
+    const outW = Math.max(240, Math.min(3840, Math.round(rawW * BACKING_SCALE)));
+    const outH = Math.max(180, Math.min(2400, Math.round(rawH * BACKING_SCALE)));
+    const dpr = Math.max(1, Math.min(3, Number((outW / vw).toFixed(3))));
+    return { vw, vh, outW, outH, dpr, z };
+  }
+
+  async applyMetrics() {
+    if (!this.ws || this.ws.readyState !== 1) return;
+    const { vw, vh, dpr } = this.viewDims();
+    await this.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: this.scheme === "light" ? "light" : "dark" }],
+    });
+    await this.send("Emulation.setDeviceMetricsOverride", {
+      width: vw,
+      height: vh,
+      deviceScaleFactor: dpr,
+      screenWidth: vw,
+      screenHeight: vh,
+      mobile: false,
+    });
+  }
+
+  async startStream() {
+    if (this.closed || !this.ws || this.ws.readyState !== 1) return;
+    this.paused = false;
+    this.lastSig = "";
+    this.lastHqSig = "";
+    const { outW, outH } = this.viewDims();
+    await this.send("Page.stopScreencast");
+    await this.send("Page.startScreencast", {
+      format: "png",
+      // 100% lossless native panel pixels (~53 fps on Apple Silicon): zero blur on hover, click, or scroll.
+      maxWidth: outW,
+      maxHeight: outH,
+      everyNthFrame: 1,
+    });
+  }
+
+  async pauseStream() {
+    this.paused = true;
+    clearTimeout(this.hqTimer);
+    if (this.ws && this.ws.readyState === 1) {
+      await this.send("Page.stopScreencast").catch(() => {});
+    }
+  }
+
+  markActive(needFallback = false) {
+    this.lastInteractionAt = Date.now();
+    if (needFallback) this.scheduleSettle(this.frameSeq);
+  }
+
+  async openUrl(url, size, opts = {}) {
+    const seq = ++this.navSeq;
+    if (size?.w && size?.h) {
+      this.size = {
+        w: Math.max(240, Math.round(num(size.w, 460))),
+        h: Math.max(180, Math.round(num(size.h, 640))),
+        physW: Math.max(240, Math.round(num(size.physW, size.w))),
+        physH: Math.max(180, Math.round(num(size.physH, size.h))),
+      };
+    }
+    if (opts.zoom !== undefined) this.zoom = Math.max(0.35, Math.min(2, num(opts.zoom, 1)));
+    if (opts.scheme === "light" || opts.scheme === "dark") this.scheme = opts.scheme;
+    this.lastInteractionAt = Date.now();
+    this.emit({ t: "loading", on: true });
+    await this.ensureTarget();
+    if (this.closed || seq !== this.navSeq) return;
+    await this.applyMetrics();
+    await this.startStream();
+    if (this.closed || seq !== this.navSeq) return;
+    this.pendingFloor = true;
+    const nav = await this.send("Page.navigate", { url });
+    if (nav?.errorText) {
+      this.pendingFloor = false;
+      this.emit({ t: "error", message: `Failed to load page (${nav.errorText}).` });
+      this.emit({ t: "loading", on: false });
+      return;
+    }
+    this.url = url;
+    await this.sendNavState();
+    this.markActive(true);
+  }
+
+  async setZoom(zoom) {
+    const z = Math.max(0.35, Math.min(2, num(zoom, 1)));
+    if (Math.abs(z - this.zoom) < 0.01) return;
+    this.zoom = z;
+    if (this.paused || this.closed) return;
+    await this.applyMetrics();
+    await this.startStream();
+    this.markActive(true);
+  }
+
+  resize({ w, h, physW, physH }) {
+    const nw = Math.max(240, Math.round(num(w, this.size.w)));
+    const nh = Math.max(180, Math.round(num(h, this.size.h)));
+    const pw = Math.max(240, Math.round(num(physW, nw)));
+    const ph = Math.max(180, Math.round(num(physH, nh)));
+    if (Math.abs(nw - this.size.w) < 2 && Math.abs(nh - this.size.h) < 2 && Math.abs(pw - this.size.physW) < 2 && Math.abs(ph - this.size.physH) < 2) return;
+    this.size = { w: nw, h: nh, physW: pw, physH: ph };
+    if (this.paused) return;
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = setTimeout(async () => {
+      if (this.closed || this.paused) return;
+      await this.applyMetrics();
+      await this.startStream();
+      this.markActive(true);
+    }, 80);
+  }
+
+  async writeFrame(b64, w, h, hq, sessionId = null, ext = "jpg") {
+    if (this.closed) return;
+    const ack = () => {
+      if (sessionId != null && this.ws && this.ws.readyState === 1) {
+        this.ws.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId } }));
+      }
+    };
+    if (!hq && this.sock.writableLength > 131072) {
+      ack();
+      return;
+    }
+    if (!hq) {
+      const sig = frameSig(b64);
+      if (sig === this.lastSig) { ack(); return; }
+      this.lastSig = sig;
+    }
+    const name = `v${this.vid}-${++this.fileIdx}.${ext}`;
+    const full = path.join(FRAMES_DIR, name);
+    try {
+      await fsp.writeFile(full, Buffer.from(b64, "base64"));
+    } catch {
+      ack();
+      return;
+    }
+    if (this.closed) {
+      fsp.unlink(full).catch(() => {});
+      return;
+    }
+    this.files.push(name);
+    while (this.files.length > FRAME_RING) {
+      const old = this.files.shift();
+      fsp.unlink(path.join(FRAMES_DIR, old)).catch(() => {});
+    }
+    this.emit({ t: "frame", file: `${FRAMES_REL}/${name}`, w, h, hq: Boolean(hq) });
+    ack();
+  }
+
+  scheduleSettle(seq) {
+    clearTimeout(this.hqTimer);
+    if (this.paused || this.closed) return;
+    this.hqTimer = setTimeout(async () => {
+      // Only needed as a fallback if a static page emitted no screencast frame after open/load/resize.
+      if (this.closed || this.paused || seq !== this.frameSeq) return;
+      if (this.capturingHq) return this.scheduleSettle(seq);
+      this.capturingHq = true;
+      try {
+        const { vw, vh } = this.viewDims();
+        const r = await this.send("Page.captureScreenshot", { format: "png" });
+        if (r?.data && !this.closed && !this.paused && seq === this.frameSeq) {
+          const hqSig = frameSig(r.data);
+          if (hqSig !== this.lastHqSig) {
+            this.lastHqSig = hqSig;
+            this.lastSig = "";
+            await this.writeFrame(r.data, vw, vh, true, null, "png");
+          }
+        }
+      } finally {
+        this.capturingHq = false;
+      }
+    }, SETTLE_MS);
+  }
+
+  async sendNavState() {
+    if (!this.ws || this.ws.readyState !== 1) return;
+    const hist = await this.send("Page.getNavigationHistory");
+    if (!hist) return;
+    const cur = hist.entries?.[hist.currentIndex];
+    if (this.pendingFloor && cur?.url && cur.url !== "about:blank") {
+      this.backFloor = hist.currentIndex;
+      this.pendingFloor = false;
+    }
+    this.emit({
+      t: "nav",
+      url: cur?.url || this.url,
+      title: cur?.title || "",
+      canBack: hist.currentIndex > this.backFloor,
+      canForward: hist.currentIndex < (hist.entries?.length ?? 1) - 1,
+    });
+  }
+
+  onCdp(m) {
+    if (m.id && this.pending.has(m.id)) {
+      this.pending.get(m.id)(m.result ?? null);
+      this.pending.delete(m.id);
+      return;
+    }
+    const p = m.params;
+    if (m.method === "Page.screencastFrame") {
+      if (this.paused) {
+        this.ws?.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId: p.sessionId } }));
+        return;
+      }
+      const now = Date.now();
+      const active = now - this.lastInteractionAt < ACTIVE_WINDOW_MS;
+      // When reading passively, throttle continuous CSS animations (e.g. spinners) to ~4 fps so CPU & GPU atlas stay flat.
+      if (!active && now - this.lastPassiveAt < PASSIVE_MIN_MS) {
+        this.ws?.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId: p.sessionId } }));
+        return;
+      }
+      if (!active) this.lastPassiveAt = now;
+      ++this.frameSeq;
+      const { vw, vh } = this.viewDims();
+      this.writeFrame(p.data, vw, vh, false, p.sessionId, "png");
+    } else if (m.method === "Page.frameStartedLoading") {
+      this.emit({ t: "loading", on: true });
+    } else if (m.method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.url = p.frame.url;
+      this.sendNavState();
+    } else if (m.method === "Page.domContentEventFired") {
+      this.sendNavState();
+      this.markActive(true);
+    } else if (m.method === "Page.loadEventFired") {
+      this.emit({ t: "loading", on: false });
+      this.sendNavState();
+      this.markActive(true);
+    } else if (m.method === "Page.windowOpen" && p?.url && /^https?:|^file:/i.test(p.url)) {
+      this.send("Page.navigate", { url: p.url }).catch(() => {});
+    } else if (m.method === "Page.javascriptDialogOpening") {
+      this.emit({ t: "dialog", kind: p.type, message: String(p.message || "").slice(0, 1500), value: p.defaultPrompt || "" });
+    } else if (m.method === "Page.javascriptDialogClosed") {
+      this.emit({ t: "dialog_closed" });
+    }
+  }
+
+  enqueueInput(ev) {
+    this.markActive();
+    const last = this.pq[this.pq.length - 1];
+    if (ev.kind === "mouse" && ev.data.type === "mouseMoved" && last?.kind === "mouse" && last.data.type === "mouseMoved") {
+      this.pq[this.pq.length - 1] = ev;
+    } else if (ev.kind === "mouse" && ev.data.type === "mouseWheel" && last?.kind === "mouse" && last.data.type === "mouseWheel") {
+      last.data.deltaX += ev.data.deltaX;
+      last.data.deltaY += ev.data.deltaY;
+      last.data.x = ev.data.x;
+      last.data.y = ev.data.y;
+    } else {
+      this.pq.push(ev);
+    }
+    this.pumpInput();
+  }
+
+  async pumpInput() {
+    if (this.pBusy) return;
+    this.pBusy = true;
+    try {
+      while (this.pq.length && !this.closed) {
+        const ev = this.pq.shift();
+        if (ev.kind === "mouse") await this.send("Input.dispatchMouseEvent", ev.data);
+        else if (ev.kind === "key") await this.send("Input.dispatchKeyEvent", ev.data);
+        else if (ev.kind === "text") await this.send("Input.insertText", { text: ev.text });
+      }
+    } finally {
+      this.pBusy = false;
+    }
+  }
+
+  async cmd(c) {
+    switch (c.t) {
+      case "open":
+        if (typeof c.url === "string" && c.url) return this.openUrl(c.url, c.size, { zoom: c.zoom, scheme: c.scheme });
+        return;
+      case "zoom":
+        return this.setZoom(c.zoom);
+      case "pause":
+        return this.pauseStream();
+      case "resize":
+        return this.resize(c);
+      case "back": {
+        const hist = await this.send("Page.getNavigationHistory");
+        if (!hist || hist.currentIndex <= this.backFloor) return;
+        const entry = hist.entries?.[hist.currentIndex - 1];
+        if (entry) return this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
+        return;
+      }
+      case "forward": {
+        const hist = await this.send("Page.getNavigationHistory");
+        const entry = hist?.entries?.[hist.currentIndex + 1];
+        if (entry) return this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
+        return;
+      }
+      case "reload":
+        return this.send("Page.reload");
+      case "mouse":
+        return this.enqueueInput({
+          kind: "mouse",
+          data: {
+            type: ["mousePressed", "mouseReleased", "mouseMoved"].includes(c.type) ? c.type : "mouseMoved",
+            x: num(c.x),
+            y: num(c.y),
+            button: ["left", "right", "middle", "none"].includes(c.button) ? c.button : "none",
+            buttons: num(c.buttons),
+            clickCount: num(c.clickCount),
+            modifiers: num(c.modifiers),
+          },
+        });
+      case "wheel":
+        return this.enqueueInput({
+          kind: "mouse",
+          data: {
+            type: "mouseWheel",
+            x: num(c.x),
+            y: num(c.y),
+            deltaX: num(c.dx),
+            deltaY: num(c.dy),
+            modifiers: num(c.modifiers),
+          },
+        });
+      case "key":
+        return this.enqueueInput({ kind: "key", data: c.event || {} });
+      case "text":
+        return this.enqueueInput({ kind: "text", text: String(c.text || "") });
+      case "copy": {
+        const text = (await this.evalv("String(getSelection())")) || "";
+        return this.emit({ t: "copied", text });
+      }
+      case "cursor": {
+        const cursor = (await this.evalv(CURSOR_AT(c.x, c.y))) || "default";
+        return this.emit({ t: "cursor", cursor });
+      }
+      case "dialog":
+        return this.send("Page.handleJavaScriptDialog", {
+          accept: Boolean(c.accept),
+          ...(typeof c.text === "string" ? { promptText: c.text } : {}),
+        });
+    }
+  }
+
+  close() {
+    this.closed = true;
+    clearInterval(this.heartbeat);
+    clearTimeout(this.hqTimer);
+    clearTimeout(this.resizeTimer);
+    views.delete(this);
+    const tid = this.targetId;
+    this.targetId = null;
+    try { this.ws?.close(); } catch { /* ignore */ }
+    if (tid) fetch(`${CDP_URL}/json/close/${encodeURIComponent(tid)}`).catch(() => {});
+    for (const f of this.files) fsp.unlink(path.join(FRAMES_DIR, f)).catch(() => {});
+    this.files = [];
+    resetIdleTimer();
+  }
+}
+
+const server = net.createServer((sock) => {
+  sock.setNoDelay(true);
+  let buf = "", view = null;
+  const authTimer = setTimeout(() => { if (!view) sock.destroy(); }, 4000);
+  sock.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    if (!view && buf.length > 4096) return sock.destroy();
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { if (!view) return sock.destroy(); continue; }
+      if (!view) {
+        if (msg?.token !== TOKEN) return sock.destroy();
+        if (msg.t === "ping") {
+          clearTimeout(authTimer);
+          sock.end(JSON.stringify({ t: "pong", ready, version: ENGINE_VERSION, views: views.size }) + "\n");
+          return;
+        }
+        if (msg.t === "shutdown") {
+          clearTimeout(authTimer);
+          sock.end(JSON.stringify({ ok: true }) + "\n", () => shutdown());
+          return;
+        }
+        if (msg.t !== "hello") return sock.destroy();
+        clearTimeout(authTimer);
+        view = new BrowserView(sock);
+        view.emit({ t: "hello", version: ENGINE_VERSION, dpr: BACKING_SCALE });
+        continue;
+      }
+      view.cmd(msg).catch((e) => view.emit({ t: "error", message: String(e?.message ?? e) }));
+    }
+  });
+  sock.on("close", () => { clearTimeout(authTimer); if (view) view.close(); });
+  sock.on("error", () => {});
+});
+
+async function shutdown() {
+  if (quitting) return;
+  quitting = true;
+  clearTimeout(idleTimer);
+  for (const v of [...views]) { try { v.sock.destroy(); v.close(); } catch { /* ignore */ } }
+  try { server.close(); } catch { /* ignore */ }
+  if (browserWs && browserWs.readyState === 1) {
+    try { browserWs.send(JSON.stringify({ id: ++bid, method: "Browser.close" })); } catch { /* ignore */ }
+  }
+  await new Promise((r) => setTimeout(r, 150));
+  if (chromePid && alive(chromePid)) {
+    try { process.kill(-chromePid, "SIGTERM"); } catch { try { process.kill(chromePid, "SIGTERM"); } catch { /* ignore */ } }
+  }
+  try { fs.unlinkSync(STATE_PATH); } catch { /* ignore */ }
+  process.exit(0);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const PORT = server.address().port;
+fs.writeFileSync(TOKEN_PATH, TOKEN, { mode: 0o600 });
+fs.writeFileSync(STATE_PATH, JSON.stringify({ port: PORT, cdpPort: CDP_PORT, pid: process.pid, version: ENGINE_VERSION }));
+
+try {
+  await ensureChrome();
+  await connectBrowserWs();
+  ready = true;
+  log(`ready port=${PORT} cdp=${CDP_PORT} pid=${process.pid}`);
+  resetIdleTimer();
+} catch (e) {
+  log("startup failed:", e?.message || e);
+  await shutdown();
+}

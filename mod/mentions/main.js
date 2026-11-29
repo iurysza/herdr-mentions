@@ -3,6 +3,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, TextView } from "gpui-base";
 import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile } from "herdr";
+import net from "net";
 
 import { askPanelFocus, watchPanelFocus } from "./panel-focus.js";
 import { AGENTS, ARTIFACT_CATEGORIES, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, editorLanguage, extractDocExcerpt, extractFlag, extractHtmlTitle, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
@@ -364,6 +365,45 @@ function readProblemMessage(error) {
   return "Couldn't read this file for preview.";
 }
 
+// ---- embedded browser helpers ----
+const BROWSER_ZOOM_STEPS = [1, 0.75, 0.6, 0.5];
+const themeScheme = (t) => {
+  const m = /^#([0-9a-f]{6})/i.exec(t?.background ?? "");
+  if (!m) return "dark";
+  const r = parseInt(m[1].slice(0, 2), 16), g = parseInt(m[1].slice(2, 4), 16), b = parseInt(m[1].slice(4, 6), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) < 140 ? "dark" : "light";
+};
+const BROWSER_STACK = 2; // double-buffered frame stack: half the GPU overdraw, zero blank-frame flashes
+const BROWSER_PROMOTE_MS = 18;
+const BROWSER_KEYS = {
+  enter: ["Enter", "Enter", 13], backspace: ["Backspace", "Backspace", 8], tab: ["Tab", "Tab", 9],
+  delete: ["Delete", "Delete", 46], left: ["ArrowLeft", "ArrowLeft", 37], up: ["ArrowUp", "ArrowUp", 38],
+  right: ["ArrowRight", "ArrowRight", 39], down: ["ArrowDown", "ArrowDown", 40], home: ["Home", "Home", 36],
+  end: ["End", "End", 35], pageup: ["PageUp", "PageUp", 33], pagedown: ["PageDown", "PageDown", 34],
+  space: [" ", "Space", 32], f5: ["F5", "F5", 116],
+};
+const BROWSER_CLAIMED = ["tab", "shift-tab", "up", "down", "left", "right", "shift-up", "shift-down", "shift-left", "shift-right", "home", "end", "pageup", "pagedown", "enter", "alt-left", "alt-right"];
+const BROWSER_EDIT = { a: "selectAll", c: "copy", x: "cut", z: "undo", y: "redo" };
+const BROWSER_CTX = "MentionsBrowser";
+const utf8 = (bytes) => {
+  try { return new TextDecoder().decode(bytes); } catch {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    try { return decodeURIComponent(escape(s)); } catch { return s; }
+  }
+};
+const fileUrl = (p) => "file://" + encodeURI(String(p || "")).replace(/#/g, "%23").replace(/\?/g, "%3F");
+const browserMods = (m) => (m?.alt ? 1 : 0) | (m?.control ? 2 : 0) | (m?.platform ? 4 : 0) | (m?.shift ? 8 : 0);
+
+let cachedNodeBin = null;
+async function resolveNodeBin() {
+  if (cachedNodeBin) return cachedNodeBin;
+  const r = await sh('for c in "$(command -v node 2>/dev/null)" "$HOME/.local/share/mise/shims/node" "$HOME/.volta/bin/node" /opt/homebrew/bin/node /usr/local/bin/node; do [ -x "$c" ] && printf "%s" "$c" && exit 0; done; /bin/zsh -lc "command -v node" 2>/dev/null');
+  const bin = r.stdout.trim();
+  if (bin) cachedNodeBin = bin;
+  return bin || "node";
+}
+
 // Scale a theme color's alpha (#rgb, #rrggbb, #rrggbbaa), matching herdr-t3's shared/color.js.
 function alpha(color, share) {
   const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color ?? "");
@@ -427,12 +467,36 @@ export default class Mentions extends View {
     this.previewItem = null;
     this.previewState = null;
     this.previewSeq = 0;
+    this.bSock = null;
+    this.bOut = null;
+    this.bConnecting = null;
+    this.bFrames = [];
+    this.bIncoming = null;
+    this.bLoading = false;
+    this.bStatus = "";
+    this.bError = "";
+    this.bNav = { url: "", title: "", canBack: false, canForward: false };
+    this.bCursor = "default";
+    this.bButtons = 0;
+    this.bLastPos = null;
+    this.bLastCursorAt = 0;
+    this.bDialog = null;
+    this.bCssSize = { w: 460, h: 600 };
+    this.bRawSize = { width: 460, height: 600 };
+    this.bZoom = 1;
+    this.bPendingMove = null;
+    this.bPendingWheel = null;
+    this.bFlushScheduled = false;
     this.cacheId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     this.cacheSerial = 0;
     this.listFocus = cx.focus_handle();
+    this.browserFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.filterInput = InputState.new({ placeholder: "Filter files and links…" });
+    this.dialogInput = InputState.new({ placeholder: "" });
+    this.dialogInput.on("submit", () => this.answerBrowserDialog(true));
     if (checking()) return;
+    try { cx.bind_keys(BROWSER_CLAIMED.map((k) => ({ keystroke: k, action: `mentions-browser::${k}`, context: BROWSER_CTX }))); } catch { /* ignore */ }
     if (p?.overlay) cx.timer.after(0, () => this.listFocus.focus());
     else watchPanelFocus(this, "mentions", cx, () => this.listFocus);
     this.filterInput.on("change", (_e, cx) => this.setFilter(this.filterInput.value(), cx));
@@ -453,9 +517,14 @@ export default class Mentions extends View {
   async close() {
     this.closed = true;
     this.releasePreviewState();
+    try { this.bSock?.close(); } catch { /* ignore */ }
+    this.bSock = null;
+    this.bOut = null;
     try { this.listFocus?.release(); } catch { /* ignore */ }
+    try { this.browserFocus?.release(); } catch { /* ignore */ }
     try { this.scroll?.release(); } catch { /* ignore */ }
     try { this.filterInput?.release(); } catch { /* ignore */ }
+    try { this.dialogInput?.release(); } catch { /* ignore */ }
     // Drop only this view's files. An embedded and an overlay copy may coexist.
     await sh('rm -rf "$1"/"$2"-ql; for f in "$1"/"$2"-*; do [ ! -e "$f" ] || rm -f "$f"; done', [`${appHome()}/${CACHE}`, this.cacheId]);
   }
@@ -681,6 +750,338 @@ export default class Mentions extends View {
       .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
   }
 
+  // ---- embedded live browser client (browserd.mjs) ----
+  browserSend(msg) {
+    const out = this.bOut;
+    if (!out) return;
+    const last = out.queue[out.queue.length - 1];
+    if ((msg.t === "resize" && last?.t === "resize") || (msg.t === "mouse" && msg.type === "mouseMoved" && last?.t === "mouse" && last.type === "mouseMoved")) {
+      out.queue[out.queue.length - 1] = msg;
+    } else if (msg.t === "wheel" && last?.t === "wheel") {
+      last.dx += msg.dx; last.dy += msg.dy; last.x = msg.x; last.y = msg.y;
+    } else {
+      out.queue.push(msg);
+    }
+    if (!out.writing) void this.browserFlush(out);
+  }
+
+  async browserFlush(out) {
+    out.writing = true;
+    try {
+      while (this.bOut === out && out.queue.length) {
+        await out.sock.write(JSON.stringify(out.queue.shift()) + "\n");
+      }
+    } catch {
+      try { out.sock.close(); } catch { /* ignore */ }
+    } finally {
+      out.writing = false;
+    }
+  }
+
+  scheduleBrowserInputFlush(cx) {
+    if (this.bFlushScheduled) return;
+    this.bFlushScheduled = true;
+    cx.timer.after(16, () => {
+      this.bFlushScheduled = false;
+      if (this.closed) return;
+      if (this.bPendingMove) { const m = this.bPendingMove; this.bPendingMove = null; this.browserSend(m); }
+      if (this.bPendingWheel) { const w = this.bPendingWheel; this.bPendingWheel = null; this.browserSend(w); }
+    });
+  }
+
+  async ensureBrowser(cx) {
+    if (this.bSock && this.bOut) return true;
+    if (this.bConnecting) return this.bConnecting;
+    this.bConnecting = (async () => {
+      this.bError = "";
+      const connectWith = async (port, token) => {
+        const sock = await net.connect("127.0.0.1", port);
+        if (this.closed) { try { sock.close(); } catch { /* ignore */ } return false; }
+        await sock.write(JSON.stringify({ t: "hello", token }) + "\n");
+        this.bSock = sock;
+        this.bOut = { sock, queue: [], writing: false };
+        this.bStatus = "Loading page…";
+        cx.spawn(async (cx) => this.browserReadLoop(sock, cx));
+        return true;
+      };
+      try {
+        // Fast path (~2ms, zero subprocess): connect directly if daemon is already warm.
+        try {
+          const [rawSt, rawTok] = await Promise.all([
+            readTextFile(`${appHome()}/data/mentions-browser/state.json`).catch(() => null),
+            readTextFile(`${appHome()}/data/mentions-browser/token`).catch(() => null),
+          ]);
+          const st = rawSt ? JSON.parse(rawSt) : null;
+          const tok = (rawTok || "").trim();
+          if (st?.port && st?.version === 5 && tok && await connectWith(st.port, tok)) return true;
+        } catch { /* fall through to cold start */ }
+        this.bStatus = "Starting browser…";
+        cx.notify();
+        const node = await resolveNodeBin();
+        const script = `${appHome()}/${MOD}/browserd.mjs`;
+        const res = await exec(node, [script, "--detach", "--app-home", appHome()], { timeout: 25000 });
+        if (this.closed) return false;
+        if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());
+        const info = JSON.parse(res.stdout.trim());
+        return await connectWith(info.port, info.token);
+      } catch (e) {
+        if (!this.closed) {
+          this.bError = String(e?.message ?? e);
+          this.bStatus = "";
+          this.bLoading = false;
+          cx.notify();
+        }
+        return false;
+      } finally {
+        this.bConnecting = null;
+      }
+    })();
+    return this.bConnecting;
+  }
+
+  async browserReadLoop(sock, cx) {
+    let buf = "";
+    try {
+      for (;;) {
+        const chunk = await sock.read(1 << 18).catch(() => null);
+        if (!chunk || this.closed || this.bSock !== sock) return;
+        buf += utf8(chunk);
+        let i, any = false, newestFrame = null;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (!line) continue;
+          let m;
+          try { m = JSON.parse(line); } catch { continue; }
+          if (m.t === "ping" || m.t === "hello") continue;
+          any = true;
+          if (m.t === "frame") newestFrame = m;
+          else this.onBrowserMsg(m, cx);
+        }
+        if (newestFrame) this.onBrowserMsg(newestFrame, cx);
+        if (any && !this.closed) cx.notify();
+      }
+    } finally {
+      if (this.bSock === sock) {
+        this.bSock = null;
+        this.bOut = null;
+        this.bLoading = false;
+        try { sock.close(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  promoteBrowserFrame() {
+    if (!this.bIncoming) return;
+    this.bFrames.push(this.bIncoming);
+    this.bIncoming = null;
+    while (this.bFrames.length > BROWSER_STACK) this.bFrames.shift();
+  }
+
+  onBrowserMsg(m, cx) {
+    switch (m.t) {
+      case "frame": {
+        const f = { file: m.file, w: m.w, h: m.h, hq: Boolean(m.hq) };
+        if (this.bIncoming) this.promoteBrowserFrame();
+        this.bIncoming = f;
+        this.bStatus = "";
+        cx.timer.after(BROWSER_PROMOTE_MS, (cx) => {
+          if (!this.closed && this.bIncoming === f) { this.promoteBrowserFrame(); cx.notify(); }
+        });
+        break;
+      }
+      case "nav":
+        this.bNav = { url: m.url || this.bNav.url, title: m.title || this.bNav.title, canBack: Boolean(m.canBack), canForward: Boolean(m.canForward) };
+        break;
+      case "loading":
+        this.bLoading = Boolean(m.on);
+        break;
+      case "cursor":
+        this.bCursor = m.cursor || "default";
+        break;
+      case "copied":
+        if (m.text) cx.write_to_clipboard(m.text);
+        break;
+      case "dialog":
+        this.bDialog = m;
+        if (m.kind === "prompt") { this.dialogInput.set_value(m.value || ""); this.dialogInput.focus(); }
+        break;
+      case "dialog_closed":
+        this.bDialog = null;
+        break;
+      case "error":
+        this.bError = m.message || "Browser error";
+        this.bLoading = false;
+        break;
+      case "status":
+        this.bStatus = m.status || "";
+        break;
+    }
+  }
+
+  browserOpen(url, cx) {
+    this.bFrames = [];
+    this.bIncoming = null;
+    this.bDialog = null;
+    this.bError = "";
+    this.bLoading = true;
+    this.bNav = { url, title: "", canBack: false, canForward: false };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const ok = await this.ensureBrowser(cx);
+      if (!ok || this.closed || !this.previewItem) return;
+      const size = {
+        w: this.bCssSize.w,
+        h: this.bCssSize.h,
+        physW: Math.round(this.bRawSize.width || this.bCssSize.w),
+        physH: Math.round(this.bRawSize.height || this.bCssSize.h),
+      };
+      this.browserSend({ t: "open", url, size, zoom: this.bZoom, scheme: themeScheme(theme()) });
+    });
+  }
+
+  setBrowserZoom(next, cx) {
+    const z = Math.max(0.4, Math.min(1.5, Number(next.toFixed(2))));
+    if (Math.abs(z - this.bZoom) < 0.01) return;
+    this.bZoom = z;
+    this.browserSend({ t: "zoom", zoom: z });
+    cx.notify();
+  }
+
+  cycleBrowserZoom(cx) {
+    const idx = BROWSER_ZOOM_STEPS.findIndex((s) => Math.abs(s - this.bZoom) < 0.03);
+    const next = BROWSER_ZOOM_STEPS[(idx + 1) % BROWSER_ZOOM_STEPS.length];
+    this.setBrowserZoom(next, cx);
+  }
+
+  browserPause() {
+    this.bPendingMove = null;
+    this.bPendingWheel = null;
+    this.bButtons = 0;
+    this.bDialog = null;
+    this.bLoading = false;
+    this.browserSend({ t: "pause" });
+  }
+
+  browserPoint(e) {
+    const p = e.local_position;
+    if (!p) return null;
+    const bw = e.bounds?.width || this.bRawSize.width || 1;
+    const bh = e.bounds?.height || this.bRawSize.height || 1;
+    const frame = this.bFrames[this.bFrames.length - 1] || this.bIncoming;
+    const cw = frame?.w || Math.round((this.bCssSize.w || 460) / (this.bZoom || 1));
+    const ch = frame?.h || Math.round((this.bCssSize.h || 600) / (this.bZoom || 1));
+    const x = Math.max(0, Math.min(cw - 1, Math.round((p.x * cw) / bw)));
+    const y = Math.max(0, Math.min(ch - 1, Math.round((p.y * ch) / bh)));
+    return { x, y };
+  }
+
+  browserMouse(type, e, cx, button = "none") {
+    if (this.bDialog) return;
+    const pt = this.browserPoint(e) || (type === "mouseReleased" ? this.bLastPos : null);
+    if (!pt) return;
+    this.bLastPos = pt;
+    if (type === "mousePressed") this.bButtons |= button === "right" ? 2 : 1;
+    if (type === "mouseReleased") this.bButtons &= ~(button === "right" ? 2 : 1);
+    const ev = {
+      t: "mouse", type, x: pt.x, y: pt.y,
+      button: button !== "none" ? button : (this.bButtons & 1 ? "left" : "none"),
+      buttons: this.bButtons,
+      clickCount: type === "mouseMoved" ? 0 : (e.click_count || 1),
+      modifiers: browserMods(e.modifiers),
+    };
+    if (type === "mouseMoved") {
+      this.bPendingMove = ev;
+      this.scheduleBrowserInputFlush(cx);
+      if (!this.bButtons) {
+        const now = Date.now();
+        if (now - this.bLastCursorAt > 200) {
+          this.bLastCursorAt = now;
+          this.browserSend({ t: "cursor", x: pt.x, y: pt.y });
+        }
+      }
+    } else {
+      if (this.bPendingMove) { this.browserSend(this.bPendingMove); this.bPendingMove = null; }
+      this.browserSend(ev);
+    }
+  }
+
+  browserWheel(e, cx) {
+    if (this.bDialog) return;
+    const pt = this.browserPoint(e);
+    if (!pt) return;
+    const z = (Number(settings()?.zoom) || 1) * (this.bZoom || 1);
+    const dx = -(e.delta?.x ?? 0) / z;
+    const dy = -(e.delta?.y ?? 0) / z;
+    if (this.bPendingWheel) {
+      this.bPendingWheel.dx += dx;
+      this.bPendingWheel.dy += dy;
+      this.bPendingWheel.x = pt.x;
+      this.bPendingWheel.y = pt.y;
+    } else {
+      this.bPendingWheel = { t: "wheel", x: pt.x, y: pt.y, dx, dy, modifiers: browserMods(e.modifiers) };
+    }
+    this.scheduleBrowserInputFlush(cx);
+  }
+
+  sendBrowserNamedKey(name, mods) {
+    const spec = BROWSER_KEYS[name];
+    if (!spec) return;
+    const [key, code, vk] = spec;
+    this.browserSend({ t: "key", event: { type: "rawKeyDown", key, code, windowsVirtualKeyCode: vk, modifiers: mods } });
+    if (key === "Enter") this.browserSend({ t: "key", event: { type: "char", text: "\r", key, code, windowsVirtualKeyCode: vk, modifiers: mods } });
+    else if (key === " " && !(mods & 6)) this.browserSend({ t: "key", event: { type: "char", text: " ", key, code, windowsVirtualKeyCode: vk, modifiers: mods } });
+    this.browserSend({ t: "key", event: { type: "keyUp", key, code, windowsVirtualKeyCode: vk, modifiers: mods } });
+  }
+
+  browserClaimed(chord, cx) {
+    const parts = chord.split("-"), name = parts.pop();
+    if (this.bDialog && name === "enter") { this.answerBrowserDialog(true); cx.notify(); return; }
+    if (parts.includes("alt") && (name === "left" || name === "right")) {
+      this.browserSend({ t: name === "left" ? "back" : "forward" });
+      return;
+    }
+    const mods = (parts.includes("alt") ? 1 : 0) | (parts.includes("ctrl") ? 2 : 0) | (parts.includes("shift") ? 8 : 0);
+    this.sendBrowserNamedKey(name, mods);
+  }
+
+  browserKey(e, cx) {
+    if (e.key === "escape") {
+      if (this.bDialog) { this.answerBrowserDialog(false); cx.notify(); return true; }
+      this.closePreview(cx);
+      return true;
+    }
+    if (this.bDialog) return true;
+    const m = e.modifiers ?? {}, mods = browserMods(m), ctl = Boolean(m.control || m.platform), k = e.key;
+    if ((ctl && k === "r") || k === "f5") { this.browserSend({ t: "reload" }); return true; }
+    if (ctl && (k === "-" || k === "_")) { this.setBrowserZoom(this.bZoom - 0.15, cx); return true; }
+    if (ctl && (k === "=" || k === "+")) { this.setBrowserZoom(this.bZoom + 0.15, cx); return true; }
+    if (ctl && k === "0") { this.setBrowserZoom(1, cx); return true; }
+    if (m.alt && !ctl && k === "left") { this.browserSend({ t: "back" }); return true; }
+    if (m.alt && !ctl && k === "right") { this.browserSend({ t: "forward" }); return true; }
+    if (ctl && k === "v") { const text = cx.read_from_clipboard(); if (text) this.browserSend({ t: "text", text }); return true; }
+    if (ctl && BROWSER_EDIT[k]) {
+      const vk = k.toUpperCase().charCodeAt(0);
+      const base = { key: k, code: "Key" + k.toUpperCase(), windowsVirtualKeyCode: vk, modifiers: mods };
+      this.browserSend({ t: "key", event: { ...base, type: "rawKeyDown", commands: [BROWSER_EDIT[k]] } });
+      this.browserSend({ t: "key", event: { ...base, type: "keyUp" } });
+      if (k === "c" || k === "x") this.browserSend({ t: "copy" });
+      return true;
+    }
+    // Let all other Cmd/Ctrl chords (Cmd+1/2/3, Cmd+B, Cmd+K, Cmd+W, Cmd+T, Ctrl+Tab, etc.) bubble to Herdr.
+    if (ctl) return false;
+    if (BROWSER_KEYS[k]) { this.sendBrowserNamedKey(k, mods); return true; }
+    if (e.key_char) { this.browserSend({ t: "text", text: e.key_char }); return true; }
+    return false;
+  }
+
+  answerBrowserDialog(accept) {
+    if (!this.bDialog) return;
+    this.browserSend({ t: "dialog", accept, ...(this.bDialog.kind === "prompt" && accept ? { text: this.dialogInput.value() } : {}) });
+    this.bDialog = null;
+    this.browserFocus?.focus();
+  }
+
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
     this.ui = pickRow(r, this.ui);
@@ -688,10 +1089,23 @@ export default class Mentions extends View {
     const kind = r.previewKind ?? previewKind(r);
     this.releasePreviewState();
     this.previewItem = r;
-    this.previewState = { loading: kind !== "url", kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null };
-    this.listFocus?.focus();
+    const liveWeb = kind === "html" || kind === "url";
+    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null };
+    if (liveWeb) this.browserFocus?.focus();
+    else { this.browserPause(); this.listFocus?.focus(); }
     cx.notify();
-    if (kind === "url") return;
+    if (liveWeb) {
+      this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
+      if (kind === "html" && r.path) {
+        cx.spawn(async (cx) => {
+          const text = await readTextFile(r.path).catch(() => null);
+          if (this.closed || this.previewSeq !== seq) return;
+          this.previewState = { ...this.previewState, text };
+          cx.notify();
+        });
+      }
+      return;
+    }
     cx.spawn(async (cx) => {
       if (kind === "image") {
         if (!this.cached.has(r.path) && r.path) {
@@ -716,16 +1130,6 @@ export default class Mentions extends View {
         cx.notify();
         return;
       }
-      if (kind === "html") {
-        const [ql, text] = await Promise.all([
-          this.generateQuickLook(r.path, 1024),
-          readTextFile(r.path).catch(() => null),
-        ]);
-        if (this.closed || this.previewSeq !== seq) return;
-        this.previewState = { ...this.previewState, loading: false, qlLarge: ql || this.previewState.qlLarge, text };
-        cx.notify();
-        return;
-      }
       // video or pdf
       const ql = await this.generateQuickLook(r.path, 1024);
       if (this.closed || this.previewSeq !== seq) return;
@@ -736,6 +1140,7 @@ export default class Mentions extends View {
 
   closePreview(cx) {
     ++this.previewSeq;
+    this.browserPause();
     this.releasePreviewState();
     this.previewItem = null;
     this.previewState = null;
@@ -749,6 +1154,10 @@ export default class Mentions extends View {
     const next = st.mode === "source" ? "preview" : "source";
     if (next === "source" && !st.editor) st.editor = makeReadonlyEditor(r.name, st.text, theme());
     this.previewState = { ...st, mode: next };
+    if (st.kind === "html") {
+      if (next === "source") { this.browserPause(); this.listFocus?.focus(); }
+      else { this.browserFocus?.focus(); this.browserOpen(fileUrl(r.path), cx); }
+    }
     cx.notify();
   }
 
@@ -828,36 +1237,35 @@ export default class Mentions extends View {
     const overlay = Boolean(props()?.overlay);
     const title = this.last ? sessionTitle(this.lastAgent, null, this.state.sessionTitle || this.state.agentLabel) : "No agent session";
     const agent = this.state.agentLabel || this.lastAgent?.program?.name || "";
-    const tipText = this.last ? [agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : ""].filter(Boolean).join(" · ") : "";
+    const countText = v.count > 0 ? `${v.count} ${v.count === 1 ? "item" : "items"}` : "";
+    const tipText = this.last ? [title, agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : "", countText].filter(Boolean).join(" · ") : "";
     const iconEl = this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
-    const countLabel = v.count > 0 ? `${v.count} ${v.count === 1 ? "item" : "items"}` : "";
     const switcher = h_flex().flex_none().items_center().gap(2).p(2).rounded(6).bg(alpha(t.foreground, "0a"))
       .children([["turn", "Turns", "t"], ["files", "Files", "f"], ["artifacts", "Artifacts", "a"]].map(([view, name, k]) => {
         const active = v.view === view;
-        return h_flex().id(`m-btn-${view}`).h(22).px(8).gap(4).flex_none().items_center().rounded(4)
+        return h_flex().id(`m-btn-${view}`).h(20).px(7).flex_none().items_center().rounded(4)
           .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(`${name} (${k})`)
           .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
           .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
           .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setView(view, cx); })
           .child(div().child(name));
       }));
-    return v_flex().flex_none().px(12).pt(overlay ? 10 : 8).pb(8).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
-      .child(h_flex().items_center().gap(8).min_h(22)
+    return v_flex().flex_none().px(12).pt(overlay ? 8 : 6).pb(6).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
+      .child(h_flex().items_center().gap(8).min_h(24)
         .child(h_flex().flex_1().min_w(0).items_center().gap(6)
           .when(Boolean(tipText), (e) => e.tooltip(tipText))
           .when(Boolean(iconEl), (e) => e.child(iconEl))
-          .child(label(title).flex_1().text_size(12).font_semibold().text_color(this.last ? t.foreground : t.dim)))
-        .when(Boolean(countLabel), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(countLabel)))
+          .child(label(title).flex_1().text_size(12).font_medium().text_color(this.last ? t.foreground : t.dim)))
+        .child(switcher)
         .when(overlay, (e) => e.child(h_flex().id("m-close").size(22).flex_none().items_center().justify_center().rounded(6)
           .cursor_pointer().role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
           .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim)))))
-      .child(h_flex().items_center().gap(8).child(switcher))
       .child(this.toolbar(t));
   }
 
   toolbar(t) {
     const hasQuery = Boolean(this.ui.q);
-    return h_flex().id("m-filter").w_full().h(28).px(8).gap(6).items_center().rounded(6).border_1()
+    return h_flex().id("m-filter").w_full().h(26).px(8).gap(6).items_center().rounded(6).border_1()
       .border_color(this.filterFocused ? t.accent : alpha(t.foreground, "14"))
       .bg(this.filterFocused ? t.background : alpha(t.foreground, "0a"))
       .on_mouse_down("left", (_e, cx) => { this.filterInput.focus(); cx.stop_propagation(); })
@@ -867,7 +1275,7 @@ export default class Mentions extends View {
         this.listFocus.focus();
         cx.stop_propagation();
       })
-      .child(svg(`${MOD}/icons/search.svg`).size(13).flex_none().text_color(this.filterFocused ? t.foreground : t.dim))
+      .child(svg(`${MOD}/icons/search.svg`).size(12).flex_none().text_color(this.filterFocused ? t.foreground : t.dim))
       .child(Input.new(this.filterInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground).accessibility_label("Filter mentioned files"))
       .when(hasQuery, (el) => el.child(h_flex().id("m-filter-clear").size(18).flex_none().items_center().justify_center().rounded(4)
         .cursor_pointer().role("button").accessibility_label("Clear filter").hover((s) => s.bg(alpha(t.foreground, "12")))
@@ -967,17 +1375,28 @@ export default class Mentions extends View {
 
   categoryBar(v, t) {
     const counts = v.counts ?? {};
-    return h_flex().id("m-art-cats").flex_none().flex_wrap().items_center().gap(4).px(12).pt(8).pb(4)
+    return h_flex().id("m-art-cats").flex_none().flex_wrap().items_center().gap(4).px(12).pt(6).pb(4)
       .children(ARTIFACT_CATEGORIES.map(({ id, label: name }) => {
         const active = v.category === id;
         const n = counts[id] ?? 0;
-        return h_flex().id(`m-cat-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(6)
-          .text_size(11).cursor_pointer().role("button").accessibility_label(`${name} (${n})`)
-          .when(active, (el) => el.bg(alpha(t.foreground, "16")).text_color(t.foreground).font_medium())
-          .when(!active, (el) => el.text_color(n > 0 ? t.dim : alpha(t.foreground, "45")).hover((s) => s.bg(alpha(t.foreground, "0a")).text_color(t.foreground)))
-          .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setCategory(id, cx); })
-          .child(div().child(name))
-          .when(n > 0 && (id === "all" || active), (el) => mono(div().text_size(10).text_color(active ? t.muted : t.dim).child(String(n))));
+        const isAll = id === "all";
+        const pill = h_flex().id(`m-cat-${id}`).h(24).px(isAll ? 9 : 8).gap(5).flex_none().items_center().rounded(6)
+          .border_1().text_size(11).cursor_pointer().role("button").accessibility_label(`${name} (${n})`)
+          .when(active, (el) => el.bg(alpha(t.foreground, "18")).border_color(alpha(t.foreground, "22")).text_color(t.foreground).font_medium())
+          .when(!active && isAll, (el) => el.bg(alpha(t.foreground, "06")).border_color(alpha(t.foreground, "14")).text_color(t.muted)
+            .hover((s) => s.bg(alpha(t.foreground, "10")).text_color(t.foreground)))
+          .when(!active && !isAll, (el) => el.border_color("#00000000").text_color(n > 0 ? t.muted : alpha(t.foreground, "38"))
+            .hover((s) => s.bg(alpha(t.foreground, "0a")).text_color(t.foreground)))
+          .on_click((_e, cx) => {
+            this.usingKeys = false;
+            this.listFocus.focus();
+            this.setCategory(active && !isAll ? "all" : id, cx);
+          })
+          .child(div().flex_none().child(name));
+        if (n > 0 && (isAll || active)) {
+          pill.child(mono(div().flex_none().text_size(10).text_color(active ? alpha(t.foreground, "bf") : t.dim).child(String(n))));
+        }
+        return pill;
       }));
   }
 
@@ -1088,41 +1507,121 @@ export default class Mentions extends View {
         .children(children));
   }
 
+  browserDialogBox(t) {
+    const d = this.bDialog;
+    if (!d) return null;
+    const btn = (id, text, primary, fn) => h_flex().id(id).h(26).px(10).items_center().rounded(6).text_size(11).font_medium().cursor_pointer()
+      .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
+      .when(!primary, (el) => el.border_1().border_color(t.input))
+      .hover((s) => s.opacity(0.9)).on_click((_e, cx) => { fn(); cx.notify(); }).child(text);
+    const leave = d.kind === "beforeunload";
+    return div().absolute().top(0).left(0).size_full().flex().items_start().justify_center().pt(32).bg("#00000066")
+      .child(v_flex().w(340).max_w("90%").p(14).gap(10).rounded(8).bg(t.popover).border_1().border_color(t.border)
+        .child(div().text_size(12).text_color(t.foreground).whitespace_normal().child(leave ? "Leave this page?" : d.message || " "))
+        .when(d.kind === "prompt", (el) => el.child(Input.new(this.dialogInput).h(26).text_size(12)))
+        .child(h_flex().gap(6).justify_end()
+          .when(d.kind !== "alert", (el) => el.child(btn("m-dlg-cancel", leave ? "Stay" : "Cancel", false, () => this.answerBrowserDialog(false))))
+          .child(btn("m-dlg-ok", leave ? "Leave" : "OK", true, () => this.answerBrowserDialog(true)))));
+  }
+
+  browserViewport(t, r, st, openExternal) {
+    if (this.bError) {
+      const ql = st.qlLarge || this.qlThumbs.get(r.path);
+      return v_flex().size_full().p(16).gap(10).items_center().justify_center().bg(t.background)
+        .when(Boolean(ql), (el) => el.child(h_flex().flex_1().min_h(140).w_full().items_center().justify_center().overflow_hidden()
+          .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
+        .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
+        .child(h_flex().gap(6)
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) }))
+          .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
+    }
+    const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
+    const layers = [...(this.bIncoming ? [layer(this.bIncoming)] : []), ...this.bFrames.map(layer)];
+    const dialog = this.browserDialogBox(t);
+    const area = div().id("m-browser-view").relative().size_full().min_h(0).overflow_hidden()
+      .bg(t.background)
+      .when(this.bCursor === "pointer", (el) => el.cursor_pointer())
+      .when(this.bCursor === "text", (el) => el.cursor_text())
+      .track_focus(this.browserFocus).tab_index(0).key_context(BROWSER_CTX)
+      .on_size_change((size) => {
+        if (!size?.width || !size?.height) return;
+        const z = Number(settings()?.zoom) || 1;
+        const w = Math.max(240, Math.round(size.width / z));
+        const h = Math.max(180, Math.round(size.height / z));
+        const physW = Math.round(size.width);
+        const physH = Math.round(size.height);
+        const rawChanged = Math.abs(physW - (this.bRawSize.width || 0)) >= 2 || Math.abs(physH - (this.bRawSize.height || 0)) >= 2;
+        this.bRawSize = size;
+        if (Math.abs(w - this.bCssSize.w) >= 2 || Math.abs(h - this.bCssSize.h) >= 2 || rawChanged) {
+          this.bCssSize = { w, h };
+          this.browserSend({ t: "resize", w, h, physW, physH });
+        }
+      })
+      .on_mouse_down("left", (e, cx) => { if (this.bDialog) return; this.browserFocus.focus(); this.browserMouse("mousePressed", e, cx, "left"); cx.stop_propagation(); })
+      .on_mouse_down("right", (e, cx) => { this.browserFocus.focus(); this.browserMouse("mousePressed", e, cx, "right"); cx.stop_propagation(); })
+      .on_window_mouse_up("left", (e, cx) => { if (this.bButtons & 1) this.browserMouse("mouseReleased", e, cx, "left"); })
+      .on_window_mouse_up("right", (e, cx) => { if (this.bButtons & 2) this.browserMouse("mouseReleased", e, cx, "right"); })
+      .on_window_mouse_move((e, cx) => { if (this.bButtons) this.browserMouse("mouseMoved", e, cx); })
+      .on_mouse_move((e, cx) => { if (!this.bButtons) this.browserMouse("mouseMoved", e, cx); })
+      .on_scroll_wheel((e, cx) => this.browserWheel(e, cx))
+      .on_key_down((e, cx) => { if (this.browserKey(e, cx)) cx.stop_propagation(); })
+      .children(layers.length ? layers : [
+        v_flex().size_full().items_center().justify_center().gap(6)
+          .child(div().text_size(12).text_color(t.dim).child(this.bStatus || "Loading page…")),
+      ])
+      .when(Boolean(dialog), (el) => el.child(dialog));
+    for (const k of BROWSER_CLAIMED) area.on_action(`mentions-browser::${k}`, (_e, cx) => this.browserClaimed(k, cx));
+    return area;
+  }
+
   previewView(t) {
     const r = this.previewItem, st = this.previewState ?? { loading: true, kind: previewKind(r), mode: "preview" };
     const kind = st.kind;
-    const typeLbl = r.typeLabel || fileTypeLabel(r);
+    const isLiveWeb = (kind === "html" || kind === "url") && st.mode === "preview";
     const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
-    const shownPath = r.isUrl ? r.url : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
-    const openExternal = () => { if (r.isUrl) exec("open", [r.url]); else this.openDefault(r.path); };
-    const topBar = v_flex().flex_none().px(12).pt(8).pb(8).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
-      .child(h_flex().items_center().gap(8).min_h(26)
-        .child(h_flex().id("m-preview-back").h(26).px(7).gap(4).flex_none().items_center().rounded(6)
+    const shownPath = r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
+    const titleText = isLiveWeb && this.bNav.title ? this.bNav.title : r.name;
+    const openExternal = () => {
+      if (r.isUrl) exec("open", [this.bNav.url || r.url]);
+      else this.openDefault(r.path);
+    };
+    const iconBtn = (id, icon, tipText, disabled, onClick) => h_flex().id(`m-p-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
+      .tooltip(tipText).role("button").accessibility_label(tipText)
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10"))).on_click(onClick))
+      .child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? alpha(t.foreground, "30") : t.muted));
+
+    const topBar = v_flex().relative().flex_none().border_b(1).border_color(alpha(t.foreground, "12"))
+      .child(h_flex().h(36).px(8).gap(4).items_center()
+        .child(h_flex().id("m-preview-back").h(24).px(6).gap(4).flex_none().items_center().rounded(5)
           .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
           .role("button").accessibility_label("Back to Mentions").hover((s) => s.bg(alpha(t.foreground, "14")))
           .on_click((_e, cx) => this.closePreview(cx))
           .child(svg(`${MOD}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
           .child(div().child("Back")))
-        .child(label(r.name).flex_1().text_size(13).font_semibold().text_color(t.foreground))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(typeLbl))
-        .when(canToggleSource, (el) => el.child(actionButton(t, {
-          id: "preview-mode", text: st.mode === "source" ? "Preview" : "Source",
-          icon: st.mode === "source" ? "eye" : "code-xml", key: "s",
-          onClick: (_e, cx) => this.togglePreviewSource(cx),
-        }))))
-      .child(mono(label(shownPath).w_full().text_size(11).text_color(t.dim)))
-      .child(h_flex().flex_wrap().items_center().gap(4)
-        .when(kind === "url" || kind === "html", (el) => el.child(actionButton(t, { id: "p-browser", text: "Open in Browser", icon: "external-link", key: "o", primary: true, onClick: openExternal })))
-        .when(kind === "video" || kind === "pdf", (el) => el.child(actionButton(t, { id: "p-open", text: "Open in Default app", icon: "app-window", key: "o", primary: true, onClick: openExternal })))
-        .when(kind === "markdown" || kind === "text" || kind === "image", (el) => el
-          .child(actionButton(t, { id: "p-files", text: "Herdr Files", icon: "folder-tree", primary: true, onClick: () => this.openInFiles(r.path) }))
-          .child(actionButton(t, { id: "p-default", text: "Default app", icon: "app-window", key: "o", onClick: openExternal })))
-        .when(kind === "html" || kind === "video" || kind === "pdf", (el) => el.child(actionButton(t, { id: "p-files2", text: "Herdr Files", icon: "folder-tree", onClick: () => this.openInFiles(r.path) })))
-        .when(kind === "markdown" || kind === "text" || kind === "html", (el) => el.child(actionButton(t, { id: "p-nvim", text: "Neovim", icon: "square-pen", key: "e", onClick: () => this.nvim(r) })))
-        .child(actionButton(t, { id: "p-copy", text: this.copied ? "Copied" : (r.isUrl ? "Copy URL" : "Copy path"), icon: this.copied ? "check" : "copy", key: "y", onClick: (_e, cx) => this.act("y", r, cx) })));
+        .when(isLiveWeb, (el) => el
+          .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
+          .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
+            .child(iconBtn("back", "arrow-left", "Back in page (⌥←)", !this.bNav.canBack, () => this.browserSend({ t: "back" })))
+            .child(iconBtn("fwd", "arrow-right", "Forward in page (⌥→)", !this.bNav.canForward, () => this.browserSend({ t: "forward" }))))
+          .child(iconBtn("reload", "refresh-cw", "Reload (⌘R)", false, () => this.browserSend({ t: "reload" }))))
+        .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
+        .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
+          .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
+          .role("button").accessibility_label("Page zoom").tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")
+          .hover((s) => s.bg(alpha(t.foreground, "12")))
+          .on_click((_e, cx) => this.cycleBrowserZoom(cx))
+          .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
+        .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
+        .when(!r.isUrl, (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
+        .when(kind === "markdown" || kind === "text" || kind === "html", (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
+        .child(iconBtn("ext", kind === "html" || kind === "url" ? "external-link" : "app-window", kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal))
+        .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx))))
+      .when(isLiveWeb && this.bLoading, (el) => el.child(div().absolute().bottom(0).left(0).right(0).h(2).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 700 })));
 
     let body;
-    if (st.loading) {
+    if (isLiveWeb) {
+      body = this.browserViewport(t, r, st, openExternal);
+    } else if (st.loading) {
       body = h_flex().size_full().items_center().justify_center().bg(t.background)
         .child(div().text_size(12).text_color(t.dim).child("Loading preview…"));
     } else if (st.error) {
@@ -1139,13 +1638,12 @@ export default class Mentions extends View {
     } else if ((kind === "text" || st.mode === "source") && st.editor) {
       body = div().id("m-preview-code").size_full().min_w(0).overflow_hidden().bg(t.background)
         .child(Editor.new(st.editor).size_full());
-    } else if (kind === "html" || kind === "video" || kind === "pdf") {
+    } else {
+      // video or pdf
       const ql = st.qlLarge;
-      const note = kind === "html"
-        ? "Static QuickLook snapshot · Open in Browser for live interactive page"
-        : kind === "video"
-          ? "Video poster · Open in Default app to play with audio"
-          : "First page preview · Open in Default app to read all pages";
+      const note = kind === "video"
+        ? "Video poster · Open in Default app to play with audio"
+        : "First page preview · Open in Default app to read all pages";
       body = v_flex().size_full().p(14).gap(12).items_center().justify_center().overflow_y_scrollbar().bg(t.background)
         .when(Boolean(ql), (el) => el.child(h_flex().relative().flex_1().min_h(160).w_full().items_center().justify_center().overflow_hidden()
           .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome)
@@ -1155,24 +1653,15 @@ export default class Mentions extends View {
             .on_click(openExternal)
             .child(svg(`${MOD}/icons/play.svg`).size(20).text_color("#ffffff"))))))
         .when(!ql, (el) => el.child(v_flex().items_center().gap(8).py(24)
-          .child(svg(`${MOD}/icons/${kind === "html" ? "globe" : kind === "video" ? "film" : "file-text"}.svg`).size(28).text_color(t.dim))
+          .child(svg(`${MOD}/icons/${kind === "video" ? "film" : "file-text"}.svg`).size(28).text_color(t.dim))
           .child(div().text_size(12).text_color(t.muted).child(r.name))))
-        .child(div().text_size(11).text_color(t.dim).text_center().whitespace_normal().child(note));
-    } else {
-      // URL
-      body = v_flex().size_full().p(18).gap(12).items_center().justify_center().bg(t.background)
-        .child(h_flex().size(40).items_center().justify_center().rounded(10).bg(alpha(t.ansi4, "1a"))
-          .child(svg(`${MOD}/icons/globe.svg`).size(20).text_color(t.ansi4)))
-        .child(div().text_size(14).font_semibold().text_color(t.foreground).text_center().whitespace_normal().child(r.name))
-        .child(mono(div().max_w_full().px(10).py(6).rounded(6).bg(alpha(t.foreground, "08")).text_size(11).text_color(t.muted).whitespace_normal().child(r.url ?? "")))
-        .when(Boolean(r.snippet), (el) => el.child(div().max_w_full().text_size(11).text_color(t.dim).text_center().whitespace_normal().child(r.snippet)));
+        .child(div().text_size(11).text_color(t.dim).text_center().whitespace_normal().child(note))
+        .child(actionButton(t, { id: "p-media-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }));
     }
 
     return v_flex().size_full().min_h(0)
       .child(topBar)
-      .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(body))
-      .child(div().flex_none().px(12).py(7).border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-        .child(this.hints(t, [[["esc"], "back"], [["[", "]"], "prev/next"], [["o"], "open"], [["y"], "copy"]])));
+      .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(body));
   }
 
   inspector(v, t) {

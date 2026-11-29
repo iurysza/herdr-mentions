@@ -11,11 +11,11 @@ const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R" };
 
 function element() {
-  const target = { children: [], child(x) { this.children.push(x); return el; }, when(on, fn) { return on ? fn(el) : el; } };
+  const target = { kids: [], child(x) { this.kids.push(x); return el; }, children(xs) { this.kids.push(...xs); return el; }, when(on, fn) { return on ? fn(el) : el; } };
   const el = new Proxy(target, { get(t, key) { return key in t ? t[key] : () => el; } });
   return el;
 }
-const texts = (node) => typeof node === "string" ? [node] : (node?.children ?? []).flatMap(texts);
+const texts = (node) => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(texts);
 
 function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false } = {}) {
   const calls = [], launched = [], notices = [], kept = {};
@@ -25,6 +25,10 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   const ctx = vm.createContext({
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), Date,
     Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "",
+    ARTIFACT_CATEGORIES: [
+      { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
+      { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
+    ],
     spaces: forbidden, shared: only((k) => kept[k]), setShared: only((k, v) => { kept[k] = plain(v); }),
     run: (...args) => calls.push(plain(args)),
     exec: (command, args) => {
@@ -132,6 +136,19 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.act("d", { ...row, kind: "M" }, {}), false);
     const urlLabels = texts(mod.inspector({ detail: { ...detail, isUrl: true, isM: false }, cur: row }, {}));
     assert.deepEqual(urlLabels.filter((s) => ["Herdr Files", "Neovim", "Default app", "Open", "Reveal"].includes(s)), ["Open"]);
+  });
+
+  await check("categoryBar keeps every category label visible regardless of active selection", () => {
+    const { mod } = make();
+    const counts = { all: 75, images: 4, videos: 0, pages: 2, documents: 12, other: 57 };
+    for (const active of ["all", "images", "videos", "pages", "documents", "other"]) {
+      const tree = mod.categoryBar({ category: active, counts }, {});
+      const rendered = texts(tree);
+      for (const lbl of ["All", "Images", "Videos", "Pages", "Documents", "Other"]) {
+        assert.ok(rendered.includes(lbl), `missing label ${lbl} when active=${active}: ${JSON.stringify(rendered)}`);
+      }
+      assert.ok(rendered.includes("75"), `All count missing when active=${active}`);
+    }
   });
 
   console.log(`\n${passed} action checks passed`);

@@ -601,11 +601,12 @@ check("artifactCategory, fileTypeLabel, previewKind and editorLanguage classify 
   assert.equal(editorLanguage("Makefile"), "makefile");
 });
 
-check("timeBucket groups Today, Yesterday, and Earlier cleanly", () => {
+check("timeBucket groups Today, Yesterday, and short date labels cleanly", () => {
   const now = new Date(2026, 10, 29, 15, 30, 0).getTime();
   assert.equal(timeBucket(new Date(2026, 10, 29, 9, 0, 0).getTime(), now), "Today");
   assert.equal(timeBucket(new Date(2026, 10, 28, 22, 0, 0).getTime(), now), "Yesterday");
-  assert.equal(timeBucket(new Date(2026, 10, 26, 12, 0, 0).getTime(), now), "Earlier");
+  assert.equal(timeBucket(new Date(2026, 10, 26, 12, 0, 0).getTime(), now), "Nov 26");
+  assert.equal(timeBucket(new Date(2025, 4, 3, 12, 0, 0).getTime(), now), "May 3, 2025");
 });
 
 check("extractDocExcerpt strips frontmatter/markdown and extractHtmlTitle grabs <title> or <h1>", () => {
@@ -642,7 +643,7 @@ check("buildArtifacts counts categories, filters by category and search, groups 
   const all = buildArtifacts(ad);
   assert.equal(all.view, "artifacts");
   assert.deepEqual(plain(all.counts), { all: 6, images: 1, videos: 1, pages: 2, documents: 1, other: 1 });
-  assert.deepEqual(plain(all.sections.map((s) => s.label)), ["Today", "Yesterday", "Earlier"]);
+  assert.deepEqual(plain(all.sections.map((s) => s.label)), ["Today", "Yesterday", "Nov 27"]);
   const pages = buildArtifacts(ad, { category: "pages" });
   assert.equal(pages.rows.length, 2);
   assert.equal(pages.counts.all, 6, "category counts stay visible across category clicks");

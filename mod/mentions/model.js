@@ -192,6 +192,8 @@ export function previewKind(entry) {
 
 export const editorLanguage = (name) => (/^(gnu)?makefile$/i.test(baseName(String(name ?? ""))) ? "makefile" : EDITOR_LANGUAGES[extOf(name)]);
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 export function timeBucket(ts, now) {
   if (!Number.isFinite(ts) || !Number.isFinite(now) || ts <= 0 || now <= 0) return "Earlier";
   const dNow = new Date(now);
@@ -199,7 +201,10 @@ export function timeBucket(ts, now) {
   if (ts >= startToday) return "Today";
   const startYesterday = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate() - 1).getTime();
   if (ts >= startYesterday) return "Yesterday";
-  return "Earlier";
+  const d = new Date(ts);
+  return d.getFullYear() === dNow.getFullYear()
+    ? `${MONTHS[d.getMonth()]} ${d.getDate()}`
+    : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
 
 // Extract a short heading + body lines from text/markdown for the miniature document card thumbnail.
@@ -789,14 +794,16 @@ export function buildView(data, { view = "turn", q = "", category = "all", opene
     for (const it of allItems) counts[it.category] = (counts[it.category] ?? 0) + 1;
     const activeCat = ARTIFACT_CATEGORIES.some((c) => c.id === category) ? category : "all";
     const filtered = activeCat === "all" ? allItems : allItems.filter((it) => it.category === activeCat);
-    const byBucket = { Today: [], Yesterday: [], Earlier: [] };
-    for (const it of filtered) byBucket[it.bucket].push(it);
+    const byBucket = new Map();
+    for (const it of filtered) {
+      let arr = byBucket.get(it.bucket);
+      if (!arr) { arr = []; byBucket.set(it.bucket, arr); }
+      arr.push(it);
+    }
     sections = [];
-    for (const label of ["Today", "Yesterday", "Earlier"]) {
-      if (byBucket[label].length) {
-        sections.push({ id: label.toLowerCase(), label, items: byBucket[label] });
-        for (const it of byBucket[label]) rows.push(it);
-      }
+    for (const [label, items] of byBucket) {
+      sections.push({ id: label.toLowerCase().replace(/[^a-z0-9]+/g, "-"), label, items });
+      for (const it of items) rows.push(it);
     }
   } else if (mode === "turn") {
     const groups = [...data.turns].sort((a, b) => a.ts - b.ts).map((t) => ({
