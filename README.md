@@ -1,30 +1,120 @@
-# herdr-mentions
+<p align="center">
+  <img src="./assets/banner.png" alt="Herdr Mentions dark header banner with document and link icon" width="100%">
+</p>
 
-Side pane for Herdr that lists files and URLs mentioned in the focused agent conversation.
+<h1 align="center">Herdr Mentions</h1>
+
+<p align="center">Live file, image and URL rail for your focused coding agent in Herdr App.</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981" alt="MIT licence"></a>
+  <a href="https://herdr.dev"><img src="https://img.shields.io/badge/Herdr%20App-GPUI%20mod-34d399" alt="Herdr App GPUI mod"></a>
+  <img src="https://img.shields.io/badge/agents-6%20harnesses-059669" alt="Supports 6 coding agents">
+  <img src="https://img.shields.io/badge/platform-macOS-2563eb" alt="macOS">
+</p>
+
+Herdr Mentions is a mod for [Herdr App](https://herdr.dev) that watches the focused agent terminal and lists every file, image and URL touched or referenced in the active session. It runs as a standalone `480x740` overlay window or docks into the right panel of [Herdr Inbox](https://github.com/iurysza/herdr-inbox).
+
+## Why this exists
+
+Long agent sessions bury modified files, screenshots and documentation links hundreds of lines up in scrollback. Mentions reads the active session transcript directly, verifies text-scanned paths on disk and groups them by turn or by folder so you can jump straight to any artifact with one key.
+
+## How it works
+
+```mermaid
+flowchart LR
+  Term["Focused terminal"] -->|"metadata + argv"| Detect["Agent detector<br/>Pi, AGY, Claude, Codex, Cursor, OpenCode"]
+  Detect -->|"lsof / labels / SQLite"| Session["Session transcript<br/>last 2 MB, up to 30 turns"]
+  Session -->|"extract + stat on disk"| Model["Turns & Files views<br/>priority M > R > $ > text"]
+  Model -->|"Enter / e / o / y"| Actions["Herdr Files, Neovim, macOS app, clipboard"]
+```
+
+Mentions refreshes every 4 seconds and reads up to 30 recent turns from the last 2 MB of the active session transcript:
+
+- Switch between **Turns** (`t`) and **Files** (`f` or `r`) while keeping selection on the active item.
+- **Turns** groups items chronologically, placing written files first and 4-up image thumbnail strips after regular files.
+- **Files** builds compacted folder trees split by root (active worktree with git branch, `~/.config/herdr-app` live setup, scratch folders and links), collapsing single-child folders and shortening UUIDs.
+- Priority ranks written (`M`), read (`R`), command (`$`) and text (`"`) mentions, deduplicating per turn and showing occurrence counts (`×N`) in **Files**.
+- Text-scanned paths are checked on disk so nonexistent paths drop out, while explicit tool-call paths always stay.
+- Inline Markdown link captions and `:line` / `#L` anchors stay attached to their target so Neovim (`e`) opens at the captured line.
 
 ## Supported agents
 
-- **Pi** — `pi.session.file` label, `--session`, or start-time match under `~/.pi/agent/sessions`.
-- **Antigravity CLI (`agy`)** — open presence lock / conversation DB via `lsof`, `--conversation`/`--resume`, or `conversation_summaries.db`, reading `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`.
-- **Claude Code (`claude`)** — `~/.claude/sessions/<pid>.json`, `--resume`/`--session-id`, or `~/.claude/projects/<slug>/*.jsonl`.
-- **Codex (`codex`)** — open rollout or `thread-writer-locks` via `lsof`, `resume <id>`, or `~/.codex/state_5.sqlite`.
-- **Cursor (`cursor` / `cursor-agent` / `agent`)** — open transcript via `lsof`, `--resume`, or `~/.cursor/projects/<slug>/agent-transcripts/*/*.jsonl`.
-- **OpenCode (`opencode`)** — `-s`/`--session` or `~/.local/share/opencode/opencode.db` (`session_v2`, `session_message`, `session_part`).
+Mentions detects the active agent from Herdr terminal metadata and foreground process arguments, then resolves its session in order.
 
-## Keyboard access (Herdr T3 layout with the Mentions page)
+| Agent | Detection | Session resolution |
+| --- | --- | --- |
+| Pi | `pi.session.file` label, `pi` app or binary | `pi.session.file` (or absolute `pi.session`) label, `--session` flag or root session under `~/.pi/agent/sessions/--<cwd>--/` matched by start time |
+| Antigravity CLI | `antigravity` or `agy` | Open `presence/<uuid>.lock` or `conversations/<uuid>.db` via `lsof`, `--conversation`/`--resume`/`-r` flag or `conversation_summaries.db` matched by workspace URI |
+| Claude Code | `claude-code` or `claude` | `~/.claude/sessions/<pid>.json`, `--resume`/`--session-id` flag or `~/.claude/projects/<slug>/*.jsonl` matched by start time |
+| Codex | `codex` | Open rollout or `thread-writer-locks/<uuid>.lock` via `lsof`, `resume <id>`/`--session`/`--thread` flag or `~/.codex/state_5.sqlite` matched by `cwd` and time |
+| Cursor | `cursor`, `cursor-agent` or `agent` | Open transcript via `lsof`, `--resume` flag or `~/.cursor/projects/<slug>/agent-transcripts/*/*.jsonl` matched by start time |
+| OpenCode | `opencode` | `-s`/`--session` flag or `~/.local/share/opencode/opencode.db` (`session_v2`), querying `session_message` and `session_part` read-only via `sqlite3` |
 
-Needs the layout's `t3-tabs.mentions` and `t3-tabs.panel-next` / `-prev` commands. Add to `keys.json`:
+## Install
 
-```json
-"global":          { "cmd-2": "t3-tabs.mentions" },
-"layout:herdr-t3": { "cmd-2": "t3-tabs.mentions" },
-"mod:mentions":    { "ctrl-tab": "t3-tabs.panel-next", "ctrl-shift-tab": "t3-tabs.panel-prev" },
-"mod:t3-files":    { "ctrl-tab": "t3-tabs.panel-next", "ctrl-shift-tab": "t3-tabs.panel-prev" },
-"mod:review":      { "ctrl-tab": "t3-tabs.panel-next", "ctrl-shift-tab": "t3-tabs.panel-prev" }
+### Standalone overlay
+
+Clone this repository and symlink `mod/mentions` into `~/.config/herdr-app/mods/mentions`:
+
+```sh
+git clone https://github.com/iurysza/herdr-mentions
+mkdir -p ~/.config/herdr-app/mods
+ln -s "$(pwd)/herdr-mentions/mod/mentions" ~/.config/herdr-app/mods/mentions
 ```
 
-(Merge into the existing `mod:` sections.) Then:
+Open **Mentions** from the Herdr command palette or bind `mod.open:mentions` in `~/.config/herdr-app/keys.json`.
 
-- `cmd-2` toggles by what the panel shows, not by who holds the keyboard (a `mod:` section's `cmd-2` was not seen by the host in live testing): closed or on another tab, it opens the right panel on Mentions with the keyboard in its list (arrows, `j`/`k`, `/` work at once); already on Mentions, it puts the panel away and gives the keyboard back to the terminal it came from. `esc` in Mentions goes back to the terminal and leaves the panel open.
-- `ctrl-tab` / `ctrl-shift-tab` step the panel's tabs (Mentions, file previews) while the panel has the keyboard. `enter` on a file opens it in Files and hands Files the keyboard, so `ctrl-tab` goes on from there. Outside the panel `ctrl-tab` still steps terminal tabs and `cmd-1` still toggles the sidebar.
-- Mentions asks for and answers the keyboard through the shared key `t3.panelFocus` (`panel-focus.js`, a copy of the layout's `shared/panel-focus.js`).
+### Herdr Inbox right panel
+
+After creating the symlink above, [Herdr Inbox](https://github.com/iurysza/herdr-inbox)'s `scripts/update.sh` detects `~/.config/herdr-app/mods/mentions/main.js` and keeps the `mentions` slot in `panel-body`. Add these bindings to `~/.config/herdr-app/keys.json` to toggle Mentions with `cmd-2` and step right-panel tabs with `ctrl-tab`:
+
+```json
+{
+  "global": {
+    "cmd-2": "t3-tabs.mentions"
+  },
+  "layout:herdr-t3": {
+    "cmd-2": "t3-tabs.mentions"
+  },
+  "mod:mentions": {
+    "cmd-t": "t3-chrome.surface-menu",
+    "cmd-w": "t3-tabs.panel-close-surface",
+    "ctrl-tab": "t3-tabs.panel-next",
+    "ctrl-shift-tab": "t3-tabs.panel-prev"
+  }
+}
+```
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `j`, `Down` / `k`, `Up` | Move to next or previous row |
+| `Home` / `G`, `End` | Jump to first or last row |
+| `]` / `[` | Jump to next or previous top-level group |
+| `h`, `Left` / `l`, `Right` | Fold or unfold a group or step through nested folders |
+| `t` / `f`, `r` | Switch between **Turns** and **Files** views |
+| `/` | Focus the live filter (`Enter`, `Down` or `Esc` returns to the list) |
+| `Enter` | Fold a header, open a file in Herdr **Files** or open a URL in your browser |
+| `e` | Open a non-image file in Neovim in a right split at the captured line |
+| `o` | Open a file or image in its default macOS app |
+| `y` | Copy the absolute file path or URL to the clipboard |
+| `Esc` | Return focus to the agent terminal (or close overlay window) |
+
+## Architecture
+
+Start with the [Herdr Mentions knowledge base](./ai-artifacts/_index.md). It maps the [domain language](./ai-artifacts/CONTEXT.md) and [runtime architecture](./ai-artifacts/architecture.md), covering the 6-agent session resolver, mention priority rules and Herdr Inbox focus handoff.
+
+## Checks
+
+Run the pure Node test suite and validate the mod with Herdr App:
+
+```sh
+node mod/mentions/check-mentions.cjs
+herdr-app check ~/.config/herdr-app/mods/mentions
+```
+
+## Licence
+
+[MIT](./LICENSE)
