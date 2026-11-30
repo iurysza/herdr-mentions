@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally };", c);
+    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, describeProblem, describePreviewProblem, shortPath };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -30,7 +30,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
-    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), Date,
+    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", Date,
     Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", ...model,
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
@@ -266,6 +266,41 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
       assert.ok("flex_none" in ln.ops, "line must not shrink");
       assert.match(String(ln.ops.line_height), /^\d+px$/, "explicit line height");
     }
+  });
+
+  await check("problems draw a calm empty state on every screen: title, help, one-line ~ detail, never red", async () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: (_o, k) => k === "ansi1" ? "#ff0000" : "#808080" });
+    const reds = (node) => (Object.values(node?.ops ?? {}).includes("#ff0000") ? 1 : 0) + (node?.kids ?? []).reduce((n, k) => n + reds(k), 0);
+    const file = "/Users/u/.pi/agent/sessions/--x--/2026-11-30T11-06-10-536Z_01a22c22-3ae8-7052-91c2-ebb9ca40f873.jsonl";
+    mod.ui = { view: "turn", q: "", category: "all" };
+    mod.last = "t1";
+    mod.state = { terminal: "t1", error: "Unsupported agent in t1 (zsh).", problem: model.describeProblem("Unsupported agent in t1 (zsh).", "/Users/u") };
+    for (const tree of [mod.list({ empty: true, rows: [] }, t), mod.artifactsGrid({ empty: true, rows: [], sections: [], category: "all", counts: {} }, t)]) {
+      const words = texts(tree);
+      assert.ok(words.includes("Agent not supported"), JSON.stringify(words));
+      assert.ok(words.includes("t1 runs zsh"));
+      assert.equal(reds(tree), 0, "no red text");
+    }
+    // A session file not written yet keeps the last good list and never becomes an error; with no list yet it waits calmly.
+    let synced = 0;
+    mod.sync = () => { synced++; };
+    mod.sessionCache = new Map([["t1", {}]]);
+    const good = { terminal: "t1", data: { roots: {}, turns: [], entries: [] } };
+    mod.state = good;
+    mod.refreshFailed("t1", new Error(`Session file not found: ${file}`), {});
+    assert.equal(mod.state, good);
+    assert.equal(synced, 0);
+    assert.equal(mod.sessionCache.has("t1"), false, "the next sync resolves the session again");
+    mod.state = {};
+    mod.refreshFailed("t1", new Error(`Session file not found: ${file}`), {});
+    assert.equal(mod.state.problem.tone, "wait");
+    const waiting = mod.list({ empty: true, rows: [] }, t);
+    assert.ok(texts(waiting).includes("Waiting for this session\u2026"));
+    assert.equal(reds(waiting), 0);
+    // Preview errors use the same calm face, with the shortened path.
+    const r = { path: "/Users/u/gone.md", name: "gone.md", previewKind: "markdown" };
+    assert.equal(model.describePreviewProblem("This file is no longer on disk.", r.path, "/Users/u").detail, "~/gone.md");
   });
 
   console.log(`\n${passed} action checks passed`);

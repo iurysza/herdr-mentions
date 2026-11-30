@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -778,6 +778,46 @@ check("linkCard titles a sign-in link from its URL: GitHub PR/issue/actions/repo
   assert.equal(linkCard("https://www.notion.so/acme/Launch-plan-0123456789abcdef0123456789abcdef").title, "Launch plan");
   assert.equal(linkCard("https://docs.google.com/spreadsheets/d/1/edit").site, "Google Sheets");
   assert.match(linkCard("https://github.com/o/r").brand, /^#[0-9a-f]{6}$/);
+});
+
+check("describeProblem maps raw errors to calm titles; a missing session file is a wait, not an error", () => {
+  const H = "/Users/iurysouza";
+  const file = `${H}/.pi/agent/sessions/--Users-iurysouza-.local-share-grokbot-bridge-ai-artifacts-ihp1--/2026-11-30T11-06-10-536Z_01a22c22-3ae8-7052-91c2-ebb9ca40f873.jsonl`;
+  const wait = describeProblem(new Error(`Session file not found: ${file}`), H);
+  assert.equal(wait.tone, "wait");
+  assert.equal(wait.title, "Waiting for this session\u2026");
+  assert.ok(wait.detail.startsWith("~/.pi/agent/sessions/") && wait.detail.includes("\u2026") && wait.detail.endsWith("f873.jsonl") && wait.detail.length <= 56, wait.detail);
+  assert.equal(describeProblem("no Pi session within 4s of process start (cands )", H).tone, "wait");
+  const pick = (e) => { const p = describeProblem(e, H); return [p.tone, p.title]; };
+  assert.deepEqual(pick("Unsupported agent in t99 (zsh)."), ["error", "Agent not supported"]);
+  assert.equal(describeProblem("Unsupported agent in t99 (zsh).", H).detail, "t99 runs zsh");
+  assert.deepEqual(pick("Cannot read OpenCode session."), ["error", "Can't read OpenCode's database"]);
+  assert.deepEqual(pick("Error: database is locked (OpenCode)"), ["error", "Can't read OpenCode's database"]);
+  assert.deepEqual(pick("Cannot read Claude Code session."), ["error", "Can't read this session"]);
+  assert.deepEqual(pick("tail: /Users/iurysouza/x.jsonl: Permission denied"), ["error", "Can't read this session"]);
+  assert.equal(describeProblem("tail: /Users/iurysouza/x.jsonl: Permission denied", H).detail, "~/x.jsonl:");
+  assert.deepEqual(pick(`No Claude Code session found for ${H}/dev/app.`), ["error", "No Claude Code session found"]);
+  assert.equal(describeProblem(`No Claude Code session found for ${H}/dev/app.`, H).detail, "~/dev/app");
+  assert.deepEqual(pick("No Cursor transcript found for /x."), ["error", "No Cursor session found"]);
+  assert.deepEqual(pick("no foreground pid/cwd (not an agent?)"), ["error", "No agent in this terminal"]);
+  assert.deepEqual(pick("hc get failed: no such terminal"), ["error", "Can't reach this terminal"]);
+  assert.deepEqual(pick("boom\nstack"), ["error", "Something went wrong"]);
+  for (const e of ["x", "Unsupported agent in t1 (y).", `Session file not found: ${file}`]) assert.equal(describeProblem(e, H).detail.includes("\n"), false);
+});
+
+check("shortPath keeps ~ and both ends; preview problems read plainly", () => {
+  assert.equal(shortPath("/Users/u/a/b.md", "/Users/u"), "~/a/b.md");
+  assert.equal(shortPath("/Users/uu/a", "/Users/u"), "/Users/uu/a", "only a whole home segment becomes ~");
+  const long = shortPath("/" + "a".repeat(100) + "/end.md", "", 30);
+  assert.equal(long.length, 30);
+  assert.ok(long.endsWith("end.md") && long.includes("\u2026"));
+  const pp = (e) => describePreviewProblem(e, "/Users/u/x.md", "/Users/u");
+  assert.equal(pp("This file is no longer on disk.").title, "File no longer on disk");
+  assert.equal(pp("This file is no longer on disk.").detail, "~/x.md");
+  assert.equal(pp("This file is larger than 1 MB, too large to preview inline.").title, "Too large to preview");
+  assert.equal(pp("This is a binary file, so there's no text to preview inline.").title, "No text to preview");
+  assert.equal(pp("Image preview unavailable.").title, "Can't show this image");
+  assert.equal(pp("Couldn't read this file for preview.").title, "Can't preview this file");
 });
 
 console.log(`\n${passed} checks passed`);

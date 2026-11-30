@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, DEFAULT_EXTERNAL_DOMAINS, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 const sh = (script, args = []) => exec("sh", ["-c", script, "sh", ...args]);
@@ -339,6 +339,21 @@ const freshUI = () => ({ view: "turn", q: "", category: "all", opened: {}, sel: 
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
 const label = (s) => div().min_w(0).truncate().child(s);
+
+// A calm empty or problem state: an icon in a soft tile, a short title, one dim help line, and the technical
+// detail (a shortened path) in small dim mono on one line. Never red, never a full-width paragraph.
+function emptyState(t, info, action = null) {
+  const wait = info?.tone === "wait";
+  return v_flex().w_full().min_w(0).px(24).pt(56).pb(24).gap(6).items_center()
+    .child(h_flex().flex_none().size(36).mb(4).items_center().justify_center().rounded(10)
+      .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "12"))
+      .child(svg(`${MOD}/icons/${info?.icon || "file"}.svg`).size(16).text_color(wait ? t.dim : t.muted)))
+    .child(div().max_w(320).text_center().text_size(13).font_medium().line_height("18px").text_color(t.foreground).child(info?.title ?? ""))
+    .when(Boolean(info?.help), (el) => el.child(div().max_w(300).text_center().text_size(11).line_height("16px").whitespace_normal().text_color(t.dim).child(info.help)))
+    .when(Boolean(info?.detail), (el) => el.child(mono(div().max_w(320).min_w(0).mt(2).px(6).py(2).rounded(4).bg(alpha(t.foreground, "06"))
+      .text_size(10).line_height("14px").whitespace_nowrap().truncate().text_color(alpha(t.foreground, "73")).child(info.detail))))
+    .when(Boolean(action), (el) => el.child(div().mt(8).child(action)));
+}
 const programIcon = (p, size, color) => {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
@@ -632,14 +647,22 @@ export default class Mentions extends View {
         this.sync(cx);
       } catch (e) {
         if (this.closed || this.last !== terminal) return;
-        this.sessionCache.delete(terminal);
-        this.state = { terminal, error: String(e?.message ?? e) };
-        this.sync(cx);
+        this.refreshFailed(terminal, e, cx);
       } finally {
         this.loading = false;
         if (!this.closed && this.last !== terminal) this.refresh(cx);
       }
     });
+  }
+
+  // A session that could not be read. A file not written yet (Pi writes lazily, and rotates on compaction) fixes
+  // itself: keep the last good list and try again on the next sync. Anything else shows as a calm problem state.
+  refreshFailed(terminal, e, cx) {
+    this.sessionCache.delete(terminal);
+    const problem = describeProblem(e, home());
+    if (problem.tone === "wait" && this.state.terminal === terminal && this.state.data) return;
+    this.state = { terminal, error: String(e?.message ?? e), problem };
+    this.sync(cx);
   }
 
   view() { return buildView(this.state.data ?? EMPTY, this.ui); }
@@ -1502,15 +1525,23 @@ export default class Mentions extends View {
       }));
   }
 
-  list(v, t) {
+  // What a screen shows when it has nothing to list: the session's problem, or a plain empty note.
+  emptyInfo(what, filtered) {
     const st = this.state;
-    const empty = st.error || (this.ui.q ? "No mentioned file matches that filter." : st.data ? "No files or links mentioned yet." : this.last ? "Reading session…" : "Focus an agent to see its mentions.");
+    if (st.error) return st.problem ?? describeProblem(st.error, home());
+    if (filtered) return { icon: "search", title: filtered, help: "Clear the filter to see everything." };
+    if (st.data) return { icon: what === "files" ? "folder-open" : "image", title: what === "files" ? "Nothing mentioned yet" : "No artifacts yet", help: what === "files" ? "Files and links the agent mentions show up here." : "Images, pages and documents the agent mentions show up here." };
+    if (this.last) return { tone: "wait", icon: "refresh-cw", title: "Reading session\u2026", help: "" };
+    return { icon: "app-window", title: "No agent in focus", help: what === "files" ? "Focus an agent to see its mentions." : "Focus an agent to see its artifacts." };
+  }
+
+  list(v, t) {
     const items = listItems(v.rows);
     return v_flex().id("m-list").flex_1().min_h(0).w_full().px(6).py(6).gap(1).text_size(12)
       .overflow_y_scrollbar().track_scroll(this.scroll)
       .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
       .children(v.empty
-        ? [div().px(12).py(28).text_center().text_size(12).whitespace_normal().text_color(st.error ? t.ansi1 : t.dim).child(empty)]
+        ? [emptyState(t, this.emptyInfo("files", this.ui.q ? "No file matches that filter" : null))]
         : items.map((rs, i) => rs[0].isImg ? this.thumbs(rs, v, t) : this.row(rs[0], v, t, i === 0)));
   }
 
@@ -1742,10 +1773,13 @@ export default class Mentions extends View {
   artifactsGrid(v, t) {
     const st = this.state;
     const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
-    const empty = st.error || (this.ui.q ? "No artifact matches that filter." : v.category !== "all" ? `No ${v.category} in this session.` : st.data ? "No artifacts in this session yet." : this.last ? "Reading session…" : "Focus an agent to see its artifacts.");
     const children = [];
     if (v.empty) {
-      children.push(div().px(12).py(28).text_center().text_size(12).whitespace_normal().text_color(st.error ? t.ansi1 : t.dim).child(empty));
+      const filtered = this.ui.q ? "No artifact matches that filter" : null;
+      const info = !st.error && !filtered && st.data && v.category !== "all"
+        ? { icon: "search", title: `No ${v.category} in this session`, help: "Pick another category above." }
+        : this.emptyInfo("artifacts", filtered);
+      children.push(emptyState(t, info));
     } else {
       (v.sections ?? []).forEach((sec, si) => {
         children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
@@ -1882,9 +1916,9 @@ export default class Mentions extends View {
       body = h_flex().size_full().items_center().justify_center().bg(t.background)
         .child(div().text_size(12).text_color(t.dim).child("Loading preview…"));
     } else if (st.error) {
-      body = v_flex().size_full().p(20).gap(10).items_center().justify_center().bg(t.background)
-        .child(div().text_size(12).text_color(t.dim).text_center().whitespace_normal().child(st.error))
-        .when(!r.isUrl, (el) => el.child(actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal })));
+      body = v_flex().size_full().items_center().justify_center().bg(t.background)
+        .child(emptyState(t, describePreviewProblem(st.error, r.path ?? "", home()), !r.isUrl && !/no longer on disk/i.test(st.error)
+          ? actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }) : null));
     } else if (kind === "image") {
       const cached = this.cached.get(r.path);
       body = h_flex().size_full().p(12).items_center().justify_center().bg(t.background)

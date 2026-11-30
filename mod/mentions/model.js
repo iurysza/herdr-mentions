@@ -207,6 +207,63 @@ export function timeBucket(ts, now) {
     : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
 
+// ---- problems shown as calm empty states ----
+
+// A path for one dim line: home as ~, then cut in the middle so both ends stay readable.
+export function shortPath(p, homeDir = "", max = 56) {
+  let s = String(p ?? "");
+  const h = String(homeDir ?? "").replace(/\/+$/, "");
+  if (h && (s === h || s.startsWith(h + "/"))) s = "~" + s.slice(h.length);
+  if (s.length <= max || max < 8) return s;
+  const tail = Math.ceil((max - 1) * 0.6), head = max - 1 - tail;
+  return s.slice(0, head) + "\u2026" + s.slice(s.length - tail);
+}
+
+// What a raw error means to a person: { tone: "wait" | "error", icon, title, help, detail }.
+// tone "wait" is a state that fixes itself (a session file not written yet): no error look, retried on the next sync.
+export function describeProblem(error, homeDir = "") {
+  const msg = String(error?.message ?? error ?? "").trim();
+  const pathIn = (s) => /(?:^|\s|:\s*)((?:\/|~\/)[^\s()]+)/.exec(s)?.[1] ?? "";
+  const detail = (s) => shortPath(s, homeDir);
+  let m;
+  if ((m = /^Session file not found:\s*(.+)$/i.exec(msg))) {
+    return { tone: "wait", icon: "refresh-cw", title: "Waiting for this session…", help: "The agent hasn't written its session file yet. Mentions checks again in a few seconds.", detail: detail(m[1].trim()) };
+  }
+  if (/^no Pi session within/i.test(msg) || /^no Pi session dir/i.test(msg)) {
+    return { tone: "wait", icon: "refresh-cw", title: "Waiting for this session…", help: "Pi starts its session file with the first message. Mentions checks again in a few seconds.", detail: detail(pathIn(msg)) };
+  }
+  if ((m = /^Unsupported agent in (\S+) \((.*)\)\.?$/.exec(msg))) {
+    return { tone: "error", icon: "app-window", title: "Agent not supported", help: "Mentions reads Pi, Claude Code, Codex, Cursor, OpenCode and Antigravity sessions.", detail: `${m[1]} runs ${m[2]}` };
+  }
+  if (/not an agent/i.test(msg)) {
+    return { tone: "error", icon: "app-window", title: "No agent in this terminal", help: "Focus a terminal that runs an agent to see what it mentions.", detail: "" };
+  }
+  if (/OpenCode/i.test(msg) && /cannot read|sqlite|database|locked|no such table/i.test(msg)) {
+    return { tone: "error", icon: "file", title: "Can't read OpenCode's database", help: "OpenCode may be busy writing. Mentions tries again on the next sync.", detail: detail(pathIn(msg) || "~/.local/share/opencode/opencode.db") };
+  }
+  if ((m = /^No (.+?) (?:session|transcript) found(?: for (.+?))?\.?$/i.exec(msg))) {
+    return { tone: "error", icon: "search", title: `No ${m[1]} session found`, help: "Send the agent a message, then Mentions picks up its session.", detail: m[2] ? detail(m[2]) : "" };
+  }
+  if (/^hc get failed/i.test(msg)) {
+    return { tone: "error", icon: "app-window", title: "Can't reach this terminal", help: "It may have closed. Focus another agent.", detail: msg.replace(/^hc get failed:\s*/i, "").split("\n")[0].slice(0, 120) };
+  }
+  if (/^Cannot read/i.test(msg) || /permission denied|operation not permitted/i.test(msg)) {
+    return { tone: "error", icon: "file", title: "Can't read this session", help: "Mentions couldn't open the agent's session file.", detail: detail(pathIn(msg) || msg.split("\n")[0].slice(0, 120)) };
+  }
+  return { tone: "error", icon: "file", title: "Something went wrong", help: "Mentions tries again on the next sync.", detail: detail(msg.split("\n")[0].slice(0, 160)) };
+}
+
+// A preview's problem: { icon, title, help, detail } for a file that is gone, too large, binary or unreadable.
+export function describePreviewProblem(error, path = "", homeDir = "") {
+  const e = String(error?.message ?? error ?? "");
+  const detail = shortPath(path, homeDir);
+  if (/no longer on disk|not found|ENOENT|No such file/i.test(e)) return { icon: "file", title: "File no longer on disk", help: "It was moved or deleted after the agent mentioned it.", detail };
+  if (/exceeds 1 MiB|too large/i.test(e)) return { icon: "file-text", title: "Too large to preview", help: "Files over 1 MB open in their own app.", detail };
+  if (/UTF-8|binary/i.test(e)) return { icon: "file", title: "No text to preview", help: "This is a binary file. Open it in its own app.", detail };
+  if (/image preview unavailable/i.test(e)) return { icon: "image", title: "Can't show this image", help: "Open it in its own app instead.", detail };
+  return { icon: "file", title: "Can't preview this file", help: "Open it in its own app instead.", detail };
+}
+
 // ---- links that open in the system browser (settings.json "mentions": { "open_externally": [...] }) ----
 
 // Sites that sit behind a sign-in: their cards draw an unfurl-style face and Enter/click opens the system browser.
