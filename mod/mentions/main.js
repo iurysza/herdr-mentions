@@ -674,10 +674,24 @@ export default class Mentions extends View {
     return out.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
   }
 
+  // A web link's card picture, from a one-off headless Chrome (browserd.mjs --shot); null when the link doesn't answer.
+  async generateLinkShot(url, size = 480) {
+    const destName = `${this.cacheId}-web-${++this.cacheSerial}.png`;
+    const dir = `${appHome()}/${CACHE}`;
+    await sh('mkdir -p "$1"', [dir]);
+    const node = await resolveNodeBin();
+    const res = await exec(node, [`${appHome()}/${MOD}/browserd.mjs`, "--shot", "--url", url, "--out", `${dir}/${destName}`, "--size", String(size)], { timeout: 30000 });
+    return res.code === 0 && res.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
+  }
+
   cacheArtifacts(v, cx) {
     if (this.closed) return;
     const textTodo = [], qlTodo = [];
     for (const r of v.rows) {
+      if (r.previewKind === "url" && /^https?:\/\//i.test(r.url ?? "") && !this.qlThumbs.has(r.url)) {
+        if (qlTodo.length < 12) qlTodo.push(r);
+        continue;
+      }
       if (!r.path) continue;
       if ((r.previewKind === "markdown" || r.previewKind === "text") && TEXT_CARD_RE.test(r.path) && !this.excerpts.has(r.path)) {
         if (textTodo.length < 24) textTodo.push(r);
@@ -696,16 +710,21 @@ export default class Mentions extends View {
             if (this.closed) break;
             if (r.previewKind === "html") {
               if (this.htmlTitles.has(r.path)) continue;
-              const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path]);
-              this.htmlTitles.set(r.path, res.code === 0 ? extractHtmlTitle(res.stdout) : "");
+              this.htmlTitles.set(r.path, ""); // tried once, even if the read fails
+              const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path]).catch(() => null);
+              try { if (res?.code === 0) this.htmlTitles.set(r.path, extractHtmlTitle(res.stdout)); } catch { /* keep "" */ }
             } else {
               if (this.excerpts.has(r.path)) continue;
-              const res = await sh('head -c 4096 "$1" 2>/dev/null', [r.path]);
-              this.excerpts.set(r.path, res.code === 0 ? extractDocExcerpt(res.stdout) : null);
+              this.excerpts.set(r.path, null); // tried once, even if the read fails
+              const res = await sh('head -c 4096 "$1" 2>/dev/null', [r.path]).catch(() => null);
+              try { if (res?.code === 0) this.excerpts.set(r.path, extractDocExcerpt(res.stdout)); } catch { /* keep null */ }
             }
           }
           if (!this.closed) cx.notify();
-        } finally { this.readingExcerpts = false; }
+        } finally {
+          this.readingExcerpts = false;
+          this.moreArtifacts(cx);
+        }
       });
     }
     if (qlTodo.length && !this.makingQl) {
@@ -714,14 +733,27 @@ export default class Mentions extends View {
         try {
           for (const r of qlTodo) {
             if (this.closed) break;
-            if (this.qlThumbs.has(r.path)) continue;
-            const rel = await this.generateQuickLook(r.path, 480);
-            this.qlThumbs.set(r.path, rel);
+            const key = r.previewKind === "url" ? r.url : r.path;
+            if (this.qlThumbs.has(key)) continue;
+            this.qlThumbs.set(key, null); // tried once, even if making it fails
+            const rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url, 480) : this.generateQuickLook(r.path, 480)).catch(() => null);
+            this.qlThumbs.set(key, rel);
             if (!this.closed) cx.notify();
           }
-        } finally { this.makingQl = false; }
+        } finally {
+          this.makingQl = false;
+          this.moreArtifacts(cx);
+        }
       });
     }
+  }
+
+  // A batch is capped, so the next one starts when it ends: each card is tried once (a failure is kept as null/""),
+  // so this stops once every card in view has its thumbnail and title.
+  moreArtifacts(cx) {
+    if (this.closed) return;
+    const v = this.view();
+    if (v.view === "artifacts") this.cacheArtifacts(v, cx);
   }
 
   pick(r, cx, reveal = false) {
@@ -1482,6 +1514,8 @@ export default class Mentions extends View {
         .child(mono(div().text_size(10).font_semibold().text_color(t.dim).child("PDF"))));
     }
     if (kind === "url") {
+      const shot = this.qlThumbs.get(r.url);
+      if (shot) return box.child(image(shot).size_full());
       const host = (/^https?:\/\/([^/?#]+)/.exec(r.url ?? "")?.[1]) || r.name;
       return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
         .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))

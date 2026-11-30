@@ -24,7 +24,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), Date,
-    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "",
+    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", extractDocExcerpt: () => null,
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
       { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
@@ -149,6 +149,25 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
       }
       assert.ok(rendered.includes("75"), `All count missing when active=${active}`);
     }
+  });
+
+  await check("every page card gets its picture, past the 12-a-batch cap, and web links get one too", async () => {
+    const { mod } = make();
+    Object.assign(mod, { qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), closed: false, cacheId: "c", cacheSerial: 0 });
+    const pages = Array.from({ length: 30 }, (_, i) => ({ path: `/r/p${i}.html`, previewKind: "html" }));
+    const links = [{ url: "https://example.com/a", previewKind: "url" }, { url: "mailto:x@y.z", previewKind: "url" }];
+    mod.view = () => ({ view: "artifacts", rows: [...pages, ...links] });
+    const made = [];
+    mod.generateQuickLook = async (p) => { made.push(p); return `cache/${p}.png`; };
+    mod.generateLinkShot = async (u) => { made.push(u); return "cache/web.png"; };
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    mod.cacheArtifacts(mod.view(), cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    for (const p of pages) assert.equal(mod.qlThumbs.get(p.path), `cache/${p.path}.png`, p.path);
+    assert.equal(mod.qlThumbs.get("https://example.com/a"), "cache/web.png");
+    assert.equal(made.length, 31, "each made once; a mailto link gets none");
+    assert.equal(mod.htmlTitles.size, 30, "every page title read, past the 24 cap");
   });
 
   console.log(`\n${passed} action checks passed`);

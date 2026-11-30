@@ -151,7 +151,41 @@ async function stopExisting() {
   }
 }
 
-// ---------- CLI modes: --stop and --detach ----------
+// ---------- CLI modes: --shot, --stop and --detach ----------
+// One web link's card picture: a throwaway headless Chrome (fresh profile, so no cookies or logins) shoots the top of
+// the page, then sips shrinks it. Prints "ok" on success. Separate from the daemon, so it never touches its tabs.
+if (flag("shot")) {
+  const url = opt("url") || "", out = opt("out") || "", size = String(num(opt("size"), 480));
+  const found = /^https?:\/\//i.test(url) && out ? findChrome() : null;
+  if (!found) process.exit(1);
+  // A link that doesn't answer would shoot Chrome's error page: it keeps its plain card instead. Any HTTP answer counts.
+  try {
+    const res = await fetch(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(6000) });
+    res.body?.cancel().catch(() => {});
+  } catch {
+    process.exit(1);
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mentions-shot-"));
+  const run = (cmd, argv, ms) => new Promise((resolve) => {
+    const p = spawn(cmd, argv, { stdio: "ignore" });
+    const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch {} }, ms);
+    p.on("exit", (code) => { clearTimeout(timer); resolve(code); });
+    p.on("error", () => { clearTimeout(timer); resolve(-1); });
+  });
+  let ok = false;
+  try {
+    const png = path.join(tmp, "shot.png");
+    await run(found.exe, [found.isShell ? "--headless" : "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio",
+      "--no-first-run", "--no-default-browser-check", `--user-data-dir=${path.join(tmp, "profile")}`,
+      "--window-size=1200,1200", "--timeout=8000", `--screenshot=${png}`, url], 20000);
+    if (fs.existsSync(png) && await run("sips", ["-Z", size, png, "--out", out], 10000) === 0) ok = fs.existsSync(out);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  if (ok) console.log("ok");
+  process.exit(ok ? 0 : 1);
+}
+
 if (flag("stop")) {
   await stopExisting();
   console.log(JSON.stringify({ ok: true }));
