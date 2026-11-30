@@ -305,6 +305,50 @@ export function externalDomains(settingsJson) {
     .filter(Boolean);
 }
 
+// One typed or pasted entry as a host pattern: { value } or { error } (a short hint for the settings dialog).
+// Takes a URL (scheme, user, port, path dropped), lowercases it, drops "www.", keeps a leading "*.".
+export function normalizeDomain(input) {
+  let s = String(input ?? "").trim().toLowerCase();
+  if (!s) return { error: "Type a domain first" };
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/^[^@/?#]*@/, "").replace(/[/?#].*$/, "").replace(/:\d*$/, "").replace(/\.$/, "");
+  const wild = s.startsWith("*.");
+  const base = (wild ? s.slice(2) : s).replace(/^www\./, "");
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(base) || base.split(".").some((p) => !p || p.startsWith("-") || p.endsWith("-"))) {
+    return { error: "Use a domain like github.com or *.slack.com" };
+  }
+  return { value: (wild ? "*." : "") + base };
+}
+
+// The list with one more entry: { list } or { list (unchanged), error }.
+export function addDomain(list, input) {
+  const cur = Array.isArray(list) ? list.slice() : [];
+  const n = normalizeDomain(input);
+  if (n.error) return { list: cur, error: n.error };
+  if (cur.includes(n.value)) return { list: cur, error: `${n.value} is already on the list` };
+  return { list: [...cur, n.value] };
+}
+
+export function removeDomain(list, domain) {
+  return (Array.isArray(list) ? list : []).filter((d) => d !== domain);
+}
+
+export function resetDomains() {
+  return DEFAULT_EXTERNAL_DOMAINS.slice();
+}
+
+// settings.json's text with mentions.open_externally set to list and every other key kept: { text } or { error }.
+// raw null or blank means no file yet. A file that isn't a JSON object is never overwritten.
+export function withExternalDomains(raw, list) {
+  let obj = {};
+  if (raw != null && String(raw).trim()) {
+    try { obj = JSON.parse(raw); } catch (e) { return { error: `settings.json isn't valid JSON (${String(e?.message ?? e).split("\n")[0]}). Fix it before saving.` }; }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { error: "settings.json isn't a JSON object. Fix it before saving." };
+  }
+  const mentions = obj.mentions && typeof obj.mentions === "object" && !Array.isArray(obj.mentions) ? obj.mentions : {};
+  const next = { ...obj, mentions: { ...mentions, open_externally: (Array.isArray(list) ? list : []).slice() } };
+  return { text: JSON.stringify(next, null, 2) + "\n" };
+}
+
 // Whether a URL's host matches a pattern by suffix: "github.com" and "*.github.com" both take github.com and
 // gist.github.com; "*.atlassian.net" takes acme.atlassian.net. "notgithub.com" never matches "github.com".
 export function opensExternally(url, patterns) {

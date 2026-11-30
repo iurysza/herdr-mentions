@@ -2,11 +2,11 @@
 // Supports Pi, Antigravity CLI (agy), Claude Code, Codex, Cursor and OpenCode.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, TextView } from "gpui-base";
-import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile } from "herdr";
+import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile, writeTextFile } from "herdr";
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -550,6 +550,10 @@ export default class Mentions extends View {
     this.filterInput = InputState.new({ placeholder: "Filter files and links…" });
     this.dialogInput = InputState.new({ placeholder: "" });
     this.dialogInput.on("submit", () => this.answerBrowserDialog(true));
+    // The "Open in browser" settings dialog: null, or { list, hint, error, saving } while it is open.
+    this.settingsDlg = null;
+    this.domainInput = InputState.new({ placeholder: "github.com or a pasted link" });
+    this.domainInput.on("submit", (_e, cx) => this.addSettingsDomain(cx));
     if (checking()) return;
     try { cx.bind_keys(BROWSER_CLAIMED.map((k) => ({ keystroke: k, action: `mentions-browser::${k}`, context: BROWSER_CTX }))); } catch { /* ignore */ }
     if (p?.overlay) cx.timer.after(0, () => this.listFocus.focus());
@@ -585,6 +589,109 @@ export default class Mentions extends View {
     } catch { this.externalDomains = DEFAULT_EXTERNAL_DOMAINS.slice(); }
   }
 
+  // ---- the "Open in browser" settings dialog ----
+
+  openSettings(cx) {
+    this.settingsDlg = { list: this.externalDomains.slice(), hint: "", error: "", saving: false };
+    this.domainInput.set_value("");
+    this.domainInput.focus();
+    cx.notify();
+  }
+
+  closeSettings(cx) {
+    this.settingsDlg = null;
+    this.listFocus.focus();
+    cx.notify();
+  }
+
+  addSettingsDomain(cx) {
+    const d = this.settingsDlg;
+    if (!d) return;
+    const r = addDomain(d.list, this.domainInput.value());
+    this.settingsDlg = { ...d, list: r.list, hint: r.error ?? "", error: "" };
+    if (!r.error) this.domainInput.set_value("");
+    cx.notify();
+  }
+
+  // Read-modify-write settings.json: every other key stays, a file that doesn't parse is left alone,
+  // and writeTextFile replaces it atomically only if nobody changed it since it was read.
+  saveSettings(cx) {
+    const d = this.settingsDlg;
+    if (!d || d.saving) return;
+    const list = d.list.slice();
+    this.settingsDlg = { ...d, saving: true, error: "" };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const file = `${appHome()}/settings.json`;
+      let error = "";
+      try {
+        const raw = await readTextFile(file);
+        const out = withExternalDomains(raw, list);
+        if (out.error) error = out.error;
+        else await writeTextFile(file, out.text, raw);
+      } catch (e) {
+        error = `Couldn't save settings.json: ${String(e?.message ?? e).split("\n")[0]}`;
+      }
+      if (this.closed || !this.settingsDlg) return;
+      if (error) { this.settingsDlg = { ...this.settingsDlg, saving: false, error }; cx.notify(); return; }
+      this.externalDomains = list;
+      this.closeSettings(cx);
+    });
+  }
+
+  settingsBox(t) {
+    const d = this.settingsDlg;
+    if (!d) return null;
+    const btn = (id, text, primary, fn, disabled = false) => h_flex().id(id).h(26).px(10).items_center().rounded(6).text_size(11).font_medium()
+      .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
+      .when(!primary, (el) => el.border_1().border_color(t.input))
+      .when(disabled, (el) => el.opacity(0.5))
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.9)).on_click((_e, cx) => fn(cx)))
+      .role("button").accessibility_label(text).child(text);
+    const rows = d.list.map((dom, i) => h_flex().id(`m-set-row-${i}`).h(26).pl(8).pr(2).gap(6).items_center().rounded(6)
+      .hover((s) => s.bg(alpha(t.foreground, "0a")))
+      .child(svg(`${MOD}/icons/globe.svg`).size(11).flex_none().text_color(t.dim))
+      .child(mono(label(dom).flex_1().text_size(12).text_color(t.foreground)))
+      .child(h_flex().id(`m-set-rm-${i}`).size(20).flex_none().items_center().justify_center().rounded(4)
+        .cursor_pointer().role("button").accessibility_label(`Remove ${dom}`).tooltip(`Remove ${dom}`)
+        .hover((s) => s.bg(alpha(t.foreground, "12")))
+        .on_click((_e, cx) => { this.settingsDlg = { ...this.settingsDlg, list: removeDomain(this.settingsDlg.list, dom), hint: "" }; cx.notify(); })
+        .child(svg(`${MOD}/icons/x.svg`).size(11).text_color(t.dim))));
+    return div().id("m-settings-backdrop").absolute().top(0).left(0).size_full().flex().items_start().justify_center().pt(40).bg("#00000066")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().id("m-settings").w(360).max_w("92%").p(14).gap(10).rounded(8).bg(t.popover).border_1().border_color(t.border)
+        .role("dialog").accessibility_label("Open in browser")
+        .on_key_down((e, cx) => {
+          if (e.key !== "escape") return;
+          this.closeSettings(cx);
+          cx.stop_propagation();
+        })
+        .child(h_flex().items_center().gap(8)
+          .child(div().flex_1().text_size(13).font_semibold().text_color(t.foreground).child("Open in browser"))
+          .child(h_flex().id("m-settings-close").size(22).flex_none().items_center().justify_center().rounded(6)
+            .cursor_pointer().role("button").accessibility_label("Close").tooltip("Close (esc)")
+            .hover((s) => s.bg(alpha(t.foreground, "0a")))
+            .on_click((_e, cx) => this.closeSettings(cx)).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim))))
+        .child(div().text_size(11).text_color(t.muted).whitespace_normal().child("Links on these sites skip the preview and open in your browser."))
+        .child(v_flex().id("m-settings-list").max_h(240).overflow_y_scrollbar().gap(1)
+          .when(!rows.length, (el) => el.child(div().py(6).px(8).text_size(11).text_color(t.dim).child("No sites. Every link gets a preview.")))
+          .children(rows))
+        .child(h_flex().gap(6).items_center()
+          .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(6).border_1().border_color(d.hint ? t.blocked : t.input).bg(t.background)
+            .child(Input.new(this.domainInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground).accessibility_label("Domain to add")))
+          .child(btn("m-settings-add", "Add", false, (cx) => this.addSettingsDomain(cx))))
+        .when(Boolean(d.hint), (el) => el.child(div().text_size(11).text_color(t.blocked).child(d.hint)))
+        .when(Boolean(d.error), (el) => el.child(div().text_size(11).text_color(t.blocked).whitespace_normal().child(d.error)))
+        .child(h_flex().gap(6).items_center()
+          .child(div().id("m-settings-reset").text_size(11).text_color(t.accent).cursor_pointer().role("button").accessibility_label("Reset to defaults")
+            .hover((s) => s.underline())
+            .on_click((_e, cx) => { this.settingsDlg = { ...this.settingsDlg, list: resetDomains(), hint: "" }; cx.notify(); })
+            .child("Reset to defaults"))
+          .child(div().flex_1())
+          .child(btn("m-settings-cancel", "Cancel", false, (cx) => this.closeSettings(cx)))
+          .child(btn("m-settings-save", d.saving ? "Saving…" : "Save", true, (cx) => this.saveSettings(cx), d.saving))));
+  }
+
   // A link on a listed (sign-in) site: never shot headless, never previewed inline; it opens in the system browser.
   isExternal(r) {
     return Boolean(r?.isUrl) && opensExternally(r.url, this.externalDomains);
@@ -616,6 +723,7 @@ export default class Mentions extends View {
     try { this.scroll?.release(); } catch { /* ignore */ }
     try { this.filterInput?.release(); } catch { /* ignore */ }
     try { this.dialogInput?.release(); } catch { /* ignore */ }
+    try { this.domainInput?.release(); } catch { /* ignore */ }
     // Drop only this view's files. An embedded and an overlay copy may coexist.
     await sh('rm -rf "$1"/"$2"-ql "$1"/"$2"-remote; for f in "$1"/"$2"-*; do [ ! -e "$f" ] || rm -f "$f"; done', [`${appHome()}/${CACHE}`, this.cacheId]);
   }
@@ -1464,6 +1572,10 @@ export default class Mentions extends View {
       if (key === "y") return this.act("y", this.previewItem, cx);
       return false;
     }
+    if (this.settingsDlg) {
+      if (key === "escape") this.closeSettings(cx);
+      return true;
+    }
     if (key === "/") { this.filterInput.focus(); return true; }
     if (key === "escape") { this.back(); return true; }
     if (key === "t" || key === "f" || key === "r" || key === "a") {
@@ -1523,6 +1635,11 @@ export default class Mentions extends View {
           .child(label(title).flex_1().text_size(12).font_medium().text_color(this.last ? t.foreground : t.dim))
           .when(Boolean(this.machine()), (e) => e.child(this.remoteBadge(t))))
         .child(switcher)
+        .child(h_flex().id("m-settings-btn").size(22).flex_none().items_center().justify_center().rounded(6)
+          .cursor_pointer().role("button").accessibility_label("Mentions settings").tooltip("Mentions settings")
+          .when(Boolean(this.settingsDlg), (s) => s.bg(alpha(t.foreground, "0a")))
+          .hover((s) => s.bg(alpha(t.foreground, "0a")))
+          .on_click((_e, cx) => this.openSettings(cx)).child(svg(`${MOD}/icons/settings.svg`).size(13).text_color(t.dim)))
         .when(overlay, (e) => e.child(h_flex().id("m-close").size(22).flex_none().items_center().justify_center().rounded(6)
           .cursor_pointer().role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
           .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim)))))
@@ -2106,18 +2223,21 @@ export default class Mentions extends View {
         if (this.key(key, cx)) cx.stop_propagation();
       });
     if (this.previewItem) return el.child(this.previewView(t));
+    if (this.settingsDlg) el.relative();
     el.child(this.header(v, t));
     if (v.view === "artifacts") {
       return el.child(this.artifactsGrid(v, t))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.hints(t, [[["↵"], "preview"], [["j", "k"], "move"], [["t", "f", "a"], "view"], [["esc"], "terminal"]])));
+          .child(this.hints(t, [[["↵"], "preview"], [["j", "k"], "move"], [["t", "f", "a"], "view"], [["esc"], "terminal"]])))
+        .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     el.child(this.list(v, t));
     const detail = this.inspector(v, t);
     if (detail) el.child(detail);
     return el.child(div().flex_none().px(12).py(7)
       .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["p"], "preview"], [["esc"], "terminal"]])));
+      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["p"], "preview"], [["esc"], "terminal"]])))
+      .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
   }
 }

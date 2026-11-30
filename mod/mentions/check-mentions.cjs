@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -832,6 +832,43 @@ check("splitAddress reads the machine off a terminal address; remoteCachePath is
   assert.notEqual(remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/y/My Shot.png"), a, "same name elsewhere gets its own copy");
   assert.notEqual(remoteCachePath("cache/mentions", "v1", "other", "/Users/x/My Shot.png"), a);
   assert.ok(!remoteCachePath("c", "v", "../m", "/../../etc/passwd").includes(".."+"/"), "no path escapes the cache");
+});
+
+check("the Open in browser settings: domains normalise, add/remove/reset, and save into settings.json keeping every other key", () => {
+  assert.deepEqual(plain(normalizeDomain("  HTTPS://user@WWW.GitHub.com:443/o/r?x#y ")), { value: "github.com" });
+  assert.deepEqual(plain(normalizeDomain("*.Slack.com")), { value: "*.slack.com" });
+  assert.deepEqual(plain(normalizeDomain("https://acme.atlassian.net/browse/X-1")), { value: "acme.atlassian.net" });
+  assert.deepEqual(plain(normalizeDomain("linear.app.")), { value: "linear.app" });
+  for (const bad of ["", "   ", "localhost", "*.", "*.com", "not a domain", "-x.com", "a..b"]) assert.ok(normalizeDomain(bad).error, JSON.stringify(bad));
+  assert.deepEqual(plain(addDomain(["github.com"], "https://figma.com/file/1")), { list: ["github.com", "figma.com"] });
+  const dupe = addDomain(["github.com"], "WWW.GITHUB.COM");
+  assert.deepEqual(plain(dupe.list), ["github.com"]);
+  assert.match(dupe.error, /already/);
+  assert.ok(addDomain(["github.com"], "").error);
+  assert.deepEqual(plain(removeDomain(["a.com", "b.com"], "a.com")), ["b.com"]);
+  const r = resetDomains(); r.push("x.com");
+  assert.deepEqual(plain(resetDomains()), plain(DEFAULT_EXTERNAL_DOMAINS), "reset hands out a copy");
+  const raw = JSON.stringify({ theme: "dark", zoom: 1.1, mentions: { open_externally: ["github.com"], other: 1 }, z: [1] });
+  const out = withExternalDomains(raw, ["linear.app"]);
+  const parsed = JSON.parse(out.text);
+  assert.deepEqual(parsed, { theme: "dark", zoom: 1.1, mentions: { open_externally: ["linear.app"], other: 1 }, z: [1] });
+  assert.deepEqual(Object.keys(parsed), ["theme", "zoom", "mentions", "z"], "key order kept");
+  assert.deepEqual(plain(externalDomains(parsed)), ["linear.app"], "what is saved is what is read");
+  assert.deepEqual(JSON.parse(withExternalDomains(null, []).text), { mentions: { open_externally: [] } }, "no file yet");
+  assert.deepEqual(JSON.parse(withExternalDomains(JSON.stringify({ mentions: "x" }), ["a.com"]).text), { mentions: { open_externally: ["a.com"] } });
+  assert.ok(withExternalDomains("{ broken", ["a.com"]).error, "a broken file is never overwritten");
+  assert.ok(withExternalDomains("[1,2]", ["a.com"]).error);
+  // Against a temp file, never the real settings.json: read-modify-write, then read back.
+  const os = require("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mentions-settings-"));
+  const file = path.join(dir, "settings.json");
+  fs.writeFileSync(file, raw);
+  const res = withExternalDomains(fs.readFileSync(file, "utf8"), addDomain(externalDomains(JSON.parse(raw)), "*.corp.io").list);
+  fs.writeFileSync(file + ".tmp", res.text); fs.renameSync(file + ".tmp", file);
+  const back = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(plain(externalDomains(back)), ["github.com", "*.corp.io"]);
+  assert.equal(back.theme, "dark");
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 console.log(`\n${passed} checks passed`);
