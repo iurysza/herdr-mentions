@@ -153,9 +153,12 @@ async function stopExisting() {
 
 // ---------- CLI modes: --shot, --stop and --detach ----------
 // One web link's card picture: a throwaway headless Chrome (fresh profile, so no cookies or logins) shoots the top of
-// the page, then sips shrinks it. Prints "ok" on success. Separate from the daemon, so it never touches its tabs.
+// the page in a window of the card's shape (--width x --height, doubled), then sips shrinks it to exactly that size,
+// cropping from the top if Chrome's shot comes out taller. Prints "ok" on success. Separate from the daemon, so it
+// never touches its tabs. Without --width/--height, a --size square as before.
 if (flag("shot")) {
-  const url = opt("url") || "", out = opt("out") || "", size = String(num(opt("size"), 480));
+  const url = opt("url") || "", out = opt("out") || "", size = num(opt("size"), 480);
+  const W = Math.round(num(opt("width"), size)), H = Math.round(num(opt("height"), size));
   const found = /^https?:\/\//i.test(url) && out ? findChrome() : null;
   if (!found) process.exit(1);
   // A link that doesn't answer would shoot Chrome's error page: it keeps its plain card instead. Any HTTP answer counts.
@@ -177,8 +180,9 @@ if (flag("shot")) {
     const png = path.join(tmp, "shot.png");
     await run(found.exe, [found.isShell ? "--headless" : "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio",
       "--no-first-run", "--no-default-browser-check", `--user-data-dir=${path.join(tmp, "profile")}`,
-      "--window-size=1200,1200", "--timeout=8000", `--screenshot=${png}`, url], 20000);
-    if (fs.existsSync(png) && await run("sips", ["-Z", size, png, "--out", out], 10000) === 0) ok = fs.existsSync(out);
+      `--window-size=${W * 2},${H * 2}`, "--timeout=8000", `--screenshot=${png}`, url], 20000);
+    // --cropOffset 1 0: sips reads 0 0 as "centre"; row 1 keeps the page's top.
+    if (fs.existsSync(png) && await run("sips", ["--resampleWidth", String(W), "-c", String(H), String(W), "--cropOffset", "1", "0", png, "--out", out], 10000) === 0) ok = fs.existsSync(out);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
