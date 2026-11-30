@@ -207,6 +207,122 @@ export function timeBucket(ts, now) {
     : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
 
+// ---- links that open in the system browser (settings.json "mentions": { "open_externally": [...] }) ----
+
+// Sites that sit behind a sign-in: their cards draw an unfurl-style face and Enter/click opens the system browser.
+export const DEFAULT_EXTERNAL_DOMAINS = ["github.com", "*.atlassian.net", "*.slack.com", "linear.app", "notion.so", "docs.google.com"];
+
+// The lowercase host of an http(s) URL, without port or a leading "www.", or "".
+export function hostOf(url) {
+  const m = /^https?:\/\/(?:[^@/?#]*@)?([^/?#:]+)/i.exec(String(url ?? ""));
+  return m ? m[1].toLowerCase().replace(/\.$/, "").replace(/^www\./, "") : "";
+}
+
+// The setting's list, cleaned: lowercase host patterns; a missing or invalid value gives the defaults.
+export function externalDomains(settingsJson) {
+  const list = settingsJson?.mentions?.open_externally;
+  if (!Array.isArray(list)) return DEFAULT_EXTERNAL_DOMAINS.slice();
+  return list.filter((d) => typeof d === "string")
+    .map((d) => d.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/[/?#].*$/, "").replace(/^www\./, ""))
+    .filter(Boolean);
+}
+
+// Whether a URL's host matches a pattern by suffix: "github.com" and "*.github.com" both take github.com and
+// gist.github.com; "*.atlassian.net" takes acme.atlassian.net. "notgithub.com" never matches "github.com".
+export function opensExternally(url, patterns) {
+  const host = hostOf(url);
+  if (!host || !Array.isArray(patterns)) return false;
+  return patterns.some((p) => {
+    const base = String(p).replace(/^\*\./, "");
+    return Boolean(base) && (host === base || host.endsWith("." + base));
+  });
+}
+
+// What a sign-in site's card draws, from the URL alone: { site, brand, kicker, title, sub }.
+// brand is a theme-free hex colour for the site's mark.
+export function linkCard(url) {
+  const host = hostOf(url);
+  // Parsed by hand: the mod's runtime has no URL global.
+  const m = /^https?:\/\/[^/?#]*([^?#]*)(\?[^#]*)?/i.exec(String(url ?? "")) ?? [];
+  const dec = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+  const query = new Map((m[2] ?? "").slice(1).split("&").filter(Boolean).map((kv) => { const i = kv.indexOf("="); return i < 0 ? [dec(kv), ""] : [dec(kv.slice(0, i)), dec(kv.slice(i + 1))]; }));
+  const u = { searchParams: { get: (k) => query.get(k) ?? null, has: (k) => query.has(k) } };
+  const segs = (m[1] ?? "").split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  const base = { site: host || String(url ?? ""), brand: "#6b7280", kicker: "", title: host || String(url ?? ""), sub: "" };
+  if (!host) return base;
+  if (host === "github.com" || host.endsWith(".github.com")) {
+    const card = { ...base, site: "GitHub", brand: "#8b949e" };
+    const [owner, repo, kind, id, ...rest] = segs;
+    if (!owner) return { ...card, title: "GitHub" };
+    if (!repo) return { ...card, kicker: "Profile", title: owner };
+    const slug = `${owner}/${repo}`;
+    const KINDS = { pull: "Pull request", issues: "Issue", discussions: "Discussion" };
+    if (KINDS[kind] && /^\d+$/.test(id ?? "")) {
+      const tab = { files: "Files changed", commits: "Commits", checks: "Checks" }[rest[0]];
+      return { ...card, kicker: KINDS[kind], title: `${slug} #${id}`, sub: tab ?? "" };
+    }
+    if (kind === "pulls") return { ...card, kicker: "Pull requests", title: slug };
+    if (kind === "issues") return { ...card, kicker: "Issues", title: slug };
+    if (kind === "actions") {
+      const run = segs[3] === "runs" && /^\d+$/.test(segs[4] ?? "") ? segs[4] : null;
+      if (run) return { ...card, kicker: segs[5] === "job" ? "Actions job" : "Actions run", title: slug, sub: `Run ${run}` };
+      if (segs[3] === "workflows" && segs[4]) return { ...card, kicker: "Workflow", title: slug, sub: segs[4] };
+      return { ...card, kicker: "Actions", title: slug };
+    }
+    if (kind === "commit" && id) return { ...card, kicker: "Commit", title: slug, sub: id.slice(0, 7) };
+    if (kind === "releases") return { ...card, kicker: "Release", title: slug, sub: segs[3] === "tag" ? segs[4] ?? "" : "" };
+    if ((kind === "blob" || kind === "tree") && id) return { ...card, kicker: kind === "blob" ? "File" : "Folder", title: segs.slice(4).join("/") || slug, sub: `${slug} @ ${id}` };
+    if (kind === "compare") return { ...card, kicker: "Compare", title: slug, sub: segs.slice(3).join("/") };
+    return { ...card, kicker: "Repository", title: slug };
+  }
+  if (host.endsWith(".atlassian.net") || host.startsWith("jira.") || host.includes(".jira.")) {
+    const card = { ...base, site: "Jira", brand: "#2684ff", sub: host.replace(/\.atlassian\.net$/, "") };
+    const keyRe = /^[A-Z][A-Z0-9_]+-\d+$/;
+    const key = segs.find((s) => keyRe.test(s)) || (u?.searchParams.get("selectedIssue") ?? "").match(/^[A-Z][A-Z0-9_]+-\d+$/)?.[0];
+    if (key) return { ...card, kicker: "Issue", title: key };
+    if (segs[0] === "wiki") {
+      const spaceIdx = segs.indexOf("spaces");
+      const page = segs[segs.length - 1] && !/^\d+$/.test(segs[segs.length - 1]) ? segs[segs.length - 1].replace(/\+/g, " ") : "";
+      return { ...card, site: "Confluence", brand: "#1868db", kicker: page ? "Page" : "Space", title: page || (spaceIdx >= 0 ? segs[spaceIdx + 1] ?? "Confluence" : "Confluence") };
+    }
+    const board = segs.indexOf("boards");
+    const project = segs.indexOf("projects");
+    if (board >= 0) return { ...card, kicker: "Board", title: project >= 0 ? `${segs[project + 1]} board` : `Board ${segs[board + 1] ?? ""}`.trim() };
+    if (project >= 0) return { ...card, kicker: "Project", title: segs[project + 1] ?? "Jira" };
+    return { ...card, title: card.sub || "Jira", sub: "" };
+  }
+  if (host === "slack.com" || host.endsWith(".slack.com")) {
+    const team = host.endsWith(".slack.com") ? host.slice(0, -".slack.com".length).replace(/\.enterprise$/, "") : "";
+    const card = { ...base, site: "Slack", brand: "#e01e5a", sub: team && team !== "app" ? team : "" };
+    const arch = segs.indexOf("archives");
+    if (arch >= 0 && segs[arch + 1]) {
+      const thread = /^p\d+$/.test(segs[arch + 2] ?? "") || u?.searchParams.has("thread_ts");
+      const ch = segs[arch + 1];
+      return { ...card, kicker: thread ? "Message" : ch.startsWith("D") ? "Direct message" : "Channel", title: ch.startsWith("C") || ch.startsWith("G") ? `#${ch}` : ch };
+    }
+    const client = segs[0] === "client" ? segs[2] : null;
+    if (client) return { ...card, kicker: "Channel", title: `#${client}` };
+    return { ...card, title: card.sub || "Slack", sub: "" };
+  }
+  if (host === "linear.app" || host.endsWith(".linear.app")) {
+    const card = { ...base, site: "Linear", brand: "#5e6ad2", sub: segs[0] ?? "" };
+    if (segs[1] === "issue" && segs[2]) return { ...card, kicker: "Issue", title: segs[2].toUpperCase() };
+    if (segs[1] === "project" && segs[2]) return { ...card, kicker: "Project", title: segs[2].replace(/-[0-9a-f]{8,}$/i, "").replace(/-/g, " ") };
+    return { ...card, title: segs[0] ?? "Linear", sub: "" };
+  }
+  if (host === "notion.so" || host.endsWith(".notion.so") || host.endsWith(".notion.site")) {
+    const last = segs[segs.length - 1] ?? "";
+    const name = last.replace(/-?[0-9a-f]{32}$/i, "").replace(/-/g, " ").trim();
+    return { ...base, site: "Notion", brand: "#9b9a97", kicker: "Page", title: name || "Notion page", sub: segs.length > 1 ? segs[0] : "" };
+  }
+  if (host === "docs.google.com") {
+    const KINDS = { document: ["Google Docs", "#4285f4", "Document"], spreadsheets: ["Google Sheets", "#0f9d58", "Spreadsheet"], presentation: ["Google Slides", "#f4b400", "Presentation"], forms: ["Google Forms", "#7248b9", "Form"] };
+    const k = KINDS[segs[0]] ?? ["Google Docs", "#4285f4", "Document"];
+    return { ...base, site: k[0], brand: k[1], kicker: k[2], title: k[2] };
+  }
+  return { ...base, title: segs.length ? segs[segs.length - 1] : host, sub: segs.length ? host : "" };
+}
+
 // ---- card faces (after Plannotator's Inbox wall, wallFaceText.ts): what a text card draws inside its box ----
 
 // Inline Markdown words without their marks: **bold**, _em_, `code`, [label](url), images gone.
@@ -225,11 +341,39 @@ export function plainInline(text) {
 
 // The first blocks of a Markdown (or plain text) file: { kind: "h1" | "h2" | "p" | "li", text, checked? }.
 // Front matter, fences, tables, rules and HTML lines are skipped; a task item keeps checked true/false.
+// Splits YAML front matter off a Markdown file: { meta: { name?, title?, description? }, body }.
+// Front matter cut short by a partial read (no closing ---) is dropped whole.
+export function frontMatter(text) {
+  const src = String(text ?? "").replace(/^\uFEFF/, "");
+  const open = /^---[ \t]*\r?\n/.exec(src);
+  if (!open) return { meta: {}, body: src };
+  const rest = src.slice(open[0].length);
+  const close = /(^|\r?\n)(---|\.\.\.)[ \t]*(\r?\n|$)/.exec(rest);
+  const yaml = close ? rest.slice(0, close.index) : rest;
+  const body = close ? rest.slice(close.index + close[0].length) : "";
+  const meta = {};
+  const lines = yaml.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(name|title|description|summary):\s*(.*)$/.exec(lines[i]);
+    if (!m || meta[m[1]]) continue;
+    let v = m[2].trim();
+    if (/^[|>][-+]?$/.test(v) || v === "") { // block scalar: the indented lines below
+      const more = [];
+      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]) || lines[i + 1].trim() === "")) more.push(lines[++i].trim());
+      v = more.filter(Boolean).join(" ");
+    }
+    v = v.replace(/^(["'])(.*)\1$/, "$2").trim();
+    if (v) meta[m[1]] = v.slice(0, 240);
+  }
+  return { meta, body };
+}
+
 export function documentBlocks(text, markdown = true, max = 10) {
   const blocks = [];
   if (typeof text !== "string") return blocks;
   let fence = false;
-  const body = markdown ? text.replace(/^\uFEFF/, "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "") : text.replace(/^\uFEFF/, "");
+  const fm = markdown ? frontMatter(text) : null;
+  const body = markdown ? fm.body : text.replace(/^\uFEFF/, "");
   for (const raw of body.split(/\r?\n/)) {
     if (blocks.length >= max) break;
     const line = raw.trimEnd();
@@ -253,6 +397,13 @@ export function documentBlocks(text, markdown = true, max = 10) {
     const quote = /^\s*>\s?(.*)$/.exec(line);
     const t = plainInline(quote ? quote[1] : line);
     if (t) blocks.push({ kind: "p", text: t.slice(0, 200) });
+  }
+  // Nothing but front matter (a SKILL.md cut short, say): its name and description stand in for the page.
+  if (markdown && blocks.length === 0) {
+    const name = fm.meta.title || fm.meta.name;
+    const about = fm.meta.description || fm.meta.summary;
+    if (name) blocks.push({ kind: "h1", text: plainInline(name).slice(0, 120) });
+    if (about) blocks.push({ kind: "p", text: plainInline(about).slice(0, 200) });
   }
   return blocks;
 }

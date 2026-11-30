@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 const sh = (script, args = []) => exec("sh", ["-c", script, "sh", ...args]);
@@ -344,6 +344,8 @@ const programIcon = (p, size, color) => {
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 };
 const THUMB_BOX_H = 112;
+// Card-face line metrics: text size and a fixed line height, in px.
+const DOC_LINE = { h1: { size: 11, lh: 15 }, h2: { size: 9, lh: 13 }, li: { size: 8, lh: 12 }, p: { size: 8, lh: 12 } };
 const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|tsv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org)$/i;
 
 function makeReadonlyEditor(name, text, t) {
@@ -466,6 +468,8 @@ export default class Mentions extends View {
     this.htmlTitles = new Map();
     this.qlThumbs = new Map();
     this.pdfPages = new Map();
+    this.externalDomains = DEFAULT_EXTERNAL_DOMAINS.slice();
+    this.hoverCard = null;
     this.previewItem = null;
     this.previewState = null;
     this.previewSeq = 0;
@@ -526,6 +530,27 @@ export default class Mentions extends View {
     });
   }
 
+  // settings.json's "mentions": { "open_externally": ["github.com", "*.atlassian.net", ...] }; read on every refresh,
+  // so an edit applies within a few seconds. A missing or broken file keeps the defaults.
+  async loadSettings() {
+    try {
+      const raw = await readTextFile(`${appHome()}/settings.json`);
+      this.externalDomains = externalDomains(raw ? JSON.parse(raw) : {});
+    } catch { this.externalDomains = DEFAULT_EXTERNAL_DOMAINS.slice(); }
+  }
+
+  // A link on a listed (sign-in) site: never shot headless, never previewed inline; it opens in the system browser.
+  isExternal(r) {
+    return Boolean(r?.isUrl) && opensExternally(r.url, this.externalDomains);
+  }
+
+  openExternally(url) {
+    if (!/^https?:\/\//i.test(url ?? "")) return null;
+    return exec("/usr/bin/open", [url])
+      .then(res => { if (res?.code !== 0) throw new Error(res?.stderr?.trim() || `open exited with code ${res?.code}`); })
+      .catch(e => notify({ title: "Couldn't open this link", body: String(e), level: "error" }));
+  }
+
   isVisible() {
     return Boolean(props()?.overlay) || slotInFront("mentions");
   }
@@ -568,6 +593,7 @@ export default class Mentions extends View {
     this.lastRefreshAt = Date.now();
     cx.spawn(async (cx) => {
       try {
+        await this.loadSettings();
         // Fast stat-only path: when re-polling the same file-backed session and size/mtime didn't change,
         // skip hc get + lsof + 2MB tail + parseSession + 200x file existence checks.
         const prev = this.sessionCache.get(terminal);
@@ -721,6 +747,7 @@ export default class Mentions extends View {
     if (this.closed) return;
     const textTodo = [], qlTodo = [];
     for (const r of v.rows) {
+      if (r.previewKind === "url" && this.isExternal(r)) continue;
       if (r.previewKind === "url" && /^https?:\/\//i.test(r.url ?? "") && !this.qlThumbs.has(r.url)) {
         if (qlTodo.length < 12) qlTodo.push(r);
         continue;
@@ -758,7 +785,7 @@ export default class Mentions extends View {
             } else {
               if (this.excerpts.has(r.path)) continue;
               this.excerpts.set(r.path, null); // tried once, even if the read fails
-              const res = await sh('head -c 6144 "$1" 2>/dev/null', [r.path]).catch(() => null);
+              const res = await sh('head -c 16384 "$1" 2>/dev/null', [r.path]).catch(() => null);
               try { if (res?.code === 0) this.excerpts.set(r.path, textFace(r.name || r.path, res.stdout)); } catch { /* keep null */ }
             }
           }
@@ -1199,6 +1226,7 @@ export default class Mentions extends View {
 
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
+    if (this.isExternal(r)) { this.openExternally(r.url); return; }
     this.bPausedForHide = false;
     this.ui = pickRow(r, this.ui);
     const seq = ++this.previewSeq;
@@ -1284,8 +1312,9 @@ export default class Mentions extends View {
     if (!items.length || !this.previewItem) return;
     const idx = items.findIndex((r) => r.fk === this.previewItem.fk || r.id === this.previewItem.id);
     if (idx < 0) return;
-    const next = items[idx + delta];
-    if (next) this.openPreview(next, cx);
+    let i = idx + delta;
+    while (items[i] && this.isExternal(items[i])) i += delta; // sign-in links have no inline preview
+    if (items[i]) this.openPreview(items[i], cx);
   }
 
   act(key, r, cx) {
@@ -1297,7 +1326,8 @@ export default class Mentions extends View {
     }
     if (key === "enter") {
       if (this.ui?.view === "artifacts") { this.openPreview(r, cx); return true; }
-      if (r.isUrl) exec("open", [r.url]);
+      if (this.isExternal(r)) this.openExternally(r.url);
+      else if (r.isUrl) exec("open", [r.url]);
       else this.openInFiles(r.path);
     } else if (key === "p") this.openPreview(r, cx);
     else if (key === "e" && !r.isUrl && !r.isImg) this.nvim(r);
@@ -1585,6 +1615,7 @@ export default class Mentions extends View {
         .child(div().text_size(11).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(r.name.replace(/\.pdf$/i, "")))
         .when(Boolean(pages), (el) => el.child(div().text_size(9).text_color(t.dim).child(`${pages} ${pages === 1 ? "page" : "pages"}`))));
     }
+    if (kind === "url" && this.isExternal(r)) return box.items_stretch().justify_start().child(this.unfurlFace(r, t));
     if (kind === "url") {
       const shot = this.qlThumbs.get(r.url);
       if (shot) return box.child(this.coverImage(shot, "top"));
@@ -1607,26 +1638,48 @@ export default class Mentions extends View {
   }
 
   // Markdown or text as a small rendered page: title, headings, paragraphs and (ticked) list items.
+  // Every line keeps its own height (flex_none + a fixed line height), so lines never squeeze into
+  // each other in the fixed box; whatever does not fit is cut cleanly at the box's bottom edge.
   docFace(r, face, t) {
     const blocks = face.blocks;
     const titled = blocks[0]?.kind === "h1";
     const title = !titled && face.markdown ? r.name.replace(/\.[^.]+$/, "") : null;
+    const row = (el, lh) => el.flex_none().min_w(0).line_height(`${lh}px`);
     const tick = (checked) => h_flex().flex_none().size(7).mt(2).items_center().justify_center().rounded(2).border_1()
       .border_color(checked ? t.accent : alpha(t.foreground, "40")).when(checked, (el) => el.bg(t.accent));
     const line = (b) => {
-      if (b.kind === "h1") return div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(b.text);
-      if (b.kind === "h2") return div().mt(1).text_size(9).font_semibold().text_color(alpha(t.foreground, "d9")).truncate().child(b.text);
+      const s = DOC_LINE[b.kind] ?? DOC_LINE.p;
+      if (b.kind === "h1") return row(div(), s.lh).h(s.lh).text_size(s.size).font_semibold().text_color(t.foreground).truncate().child(b.text);
+      if (b.kind === "h2") return row(div(), s.lh).h(s.lh).mt(2).text_size(s.size).font_semibold().text_color(alpha(t.foreground, "d9")).truncate().child(b.text);
       if (b.kind === "li") {
-        return h_flex().items_start().gap(4).min_w(0)
-          .child(b.checked === undefined ? div().flex_none().size(3).mt(3).ml(1).rounded(2).bg(alpha(t.foreground, "80")) : tick(b.checked))
-          .child(div().flex_1().min_w(0).text_size(8).text_color(b.checked ? t.dim : alpha(t.foreground, "b3")).truncate().child(b.text));
+        return row(h_flex(), s.lh).h(s.lh).items_start().gap(4)
+          .child(b.checked === undefined ? div().flex_none().size(3).mt(4).ml(1).rounded(2).bg(alpha(t.foreground, "80")) : tick(b.checked))
+          .child(div().flex_1().min_w(0).text_size(s.size).line_height(`${s.lh}px`).text_color(b.checked ? t.dim : alpha(t.foreground, "b3")).truncate().child(b.text));
       }
-      const p = div().text_size(8).text_color(alpha(t.foreground, "99")).whitespace_normal().max_h(22).overflow_hidden().child(b.text);
-      return face.markdown ? p : mono(p.whitespace_nowrap().truncate());
+      if (!face.markdown) return mono(row(div(), s.lh).h(s.lh).text_size(s.size).text_color(alpha(t.foreground, "99")).whitespace_nowrap().truncate().child(b.text));
+      // A paragraph wraps to at most two whole lines.
+      return row(div(), s.lh).max_h(s.lh * 2).overflow_hidden().text_size(s.size).text_color(alpha(t.foreground, "99")).whitespace_normal().child(b.text);
     };
-    return v_flex().size_full().min_w(0).px(10).pt(8).pb(4).gap(3).overflow_hidden().bg(t.raised)
-      .when(Boolean(title), (el) => el.child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(title)))
+    return v_flex().size_full().min_w(0).px(10).pt(8).gap(3).overflow_hidden().bg(t.raised)
+      .when(Boolean(title), (el) => el.child(row(div(), DOC_LINE.h1.lh).h(DOC_LINE.h1.lh).text_size(DOC_LINE.h1.size).font_semibold().text_color(t.foreground).truncate().child(title)))
       .children(blocks.slice(0, 8).map(line));
+  }
+
+  // A sign-in site's link drawn like a shared-link unfurl: the site's mark and name, a kicker, the title from the URL.
+  unfurlFace(r, t) {
+    const c = linkCard(r.url);
+    const initial = (c.site.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase();
+    return h_flex().size_full().min_w(0).overflow_hidden().bg(t.raised)
+      .child(div().flex_none().w(4).h_full().bg(c.brand))
+      .child(v_flex().flex_1().min_w(0).h_full().px(10).pt(9).pb(8).gap(5).overflow_hidden()
+        .child(h_flex().flex_none().h(18).gap(6).items_center().min_w(0)
+          .child(h_flex().flex_none().size(18).items_center().justify_center().rounded(5).bg(c.brand)
+            .child(div().text_size(10).font_semibold().line_height("12px").text_color("#ffffff").child(initial)))
+          .child(label(c.site).flex_1().text_size(10).font_medium().line_height("14px").text_color(alpha(t.foreground, "b3"))))
+        .when(Boolean(c.kicker), (el) => el.child(label(c.kicker).flex_none().h(12).text_size(8).line_height("12px").font_medium().text_color(t.dim)))
+        .child(div().flex_none().min_w(0).max_h(34).overflow_hidden().text_size(12).line_height("17px").font_semibold()
+          .whitespace_normal().text_color(t.foreground).child(c.title))
+        .when(Boolean(c.sub), (el) => el.child(mono(label(c.sub).flex_none().h(12).text_size(8).line_height("12px").text_color(t.dim)))));
   }
 
   // CSV/TSV as a small table: a header row and the first rows, cells cut short.
@@ -1662,12 +1715,23 @@ export default class Mentions extends View {
   artifactCard(r, v, t) {
     const selected = v.selId === r.id;
     const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
+    const external = this.isExternal(r);
+    const thumb = this.artifactThumb(r, t);
     return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(8).border_1().cursor_pointer()
       .border_color(ringed ? t.accent : selected ? alpha(t.foreground, "26") : alpha(t.foreground, "10"))
       .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
       .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
       .on_click((_e, cx) => { this.usingKeys = false; this.openPreview(r, cx); })
-      .child(this.artifactThumb(r, t))
+      .when(external, (el) => el.on_hover((on, cx) => {
+        const next = on ? r.id : this.hoverCard === r.id ? null : this.hoverCard;
+        if (next !== this.hoverCard) { this.hoverCard = next; cx.notify(); }
+      }))
+      .child(external && (this.hoverCard === r.id || selected)
+        ? thumb.child(h_flex().absolute().top(6).right(6).size(20).items_center().justify_center().rounded(5)
+          .bg(alpha(t.background, "e6")).border_1().border_color(alpha(t.foreground, "26"))
+          .accessibility_label("Opens in your browser")
+          .child(svg(`${MOD}/icons/arrow-up-right.svg`).size(12).text_color(t.foreground)))
+        : thumb)
       .child(v_flex().min_w(0).gap(1).px(2)
         .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
         .child(h_flex().items_center().gap(6)

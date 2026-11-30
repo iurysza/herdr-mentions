@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -728,6 +728,56 @@ check("buildArtifacts counts categories, filters by category and search, groups 
   // Flat grid left/right navigation
   assert.equal(stepKey("l", all.rows, all.rows[0].id).sel, all.rows[1].id);
   assert.equal(stepKey("h", all.rows, all.rows[1].id).sel, all.rows[0].id);
+});
+
+check("front matter is skipped even when long or cut short; a front-matter-only SKILL.md shows its name and description", () => {
+  const long = "---\nname: gemini-api-cli\ndescription: >-\n  Call the Gemini API\n  from the shell.\nmetadata:\n" + "  k: v\n".repeat(900) + "---\n\n# Gemini API\n\nBody line.\n";
+  assert.equal(long.length > 6144, true);
+  assert.deepEqual(plain(documentBlocks(long)).slice(0, 2), [{ kind: "h1", text: "Gemini API" }, { kind: "p", text: "Body line." }]);
+  const cut = long.slice(0, 3000); // the read stopped inside the front matter
+  assert.deepEqual(plain(documentBlocks(cut)), [{ kind: "h1", text: "gemini-api-cli" }, { kind: "p", text: "Call the Gemini API from the shell." }]);
+  assert.deepEqual(plain(frontMatter("---\nname: \"x\"\n---\nhi").meta), { name: "x" });
+  assert.equal(frontMatter("no front matter").body, "no front matter");
+  assert.equal(documentBlocks("---\nfoo: 1\n---\n").length, 0, "nothing to show stays empty");
+  assert.deepEqual(plain(documentBlocks("a ---\nb", false)), [{ kind: "p", text: "a ---" }, { kind: "p", text: "b" }], "plain text keeps its dashes");
+});
+
+check("open_externally setting: defaults, cleaning, and host-suffix matching", () => {
+  assert.deepEqual(plain(externalDomains({})), plain(DEFAULT_EXTERNAL_DOMAINS));
+  assert.deepEqual(plain(externalDomains({ mentions: { open_externally: "github.com" } })), plain(DEFAULT_EXTERNAL_DOMAINS), "non-list keeps defaults");
+  assert.deepEqual(plain(externalDomains({ mentions: { open_externally: [" HTTPS://www.GitHub.com/x ", 3, "", "*.Corp.io"] } })), ["github.com", "*.corp.io"]);
+  assert.deepEqual(plain(externalDomains({ mentions: { open_externally: [] } })), [], "an empty list turns it off");
+  const d = DEFAULT_EXTERNAL_DOMAINS;
+  assert.equal(hostOf("https://user@WWW.GitHub.com:443/a"), "github.com");
+  for (const u of ["https://github.com/o/r/pull/1", "https://gist.github.com/x", "https://sumupteam.atlassian.net/browse/SA-1", "https://sumup.slack.com/archives/C1", "https://app.slack.com/client/T1/C1", "https://linear.app/x/issue/AB-1", "https://www.notion.so/p", "https://docs.google.com/document/d/1"]) {
+    assert.equal(opensExternally(u, d), true, u);
+  }
+  for (const u of ["https://notgithub.com/x", "https://github.com.evil.io/x", "https://atlassian.net.evil.io/", "https://example.com/", "mailto:a@github.com", "file:///github.com", ""]) {
+    assert.equal(opensExternally(u, d), false, u);
+  }
+  assert.equal(opensExternally("https://github.com/x", []), false);
+});
+
+check("linkCard titles a sign-in link from its URL: GitHub PR/issue/actions/repo, Jira key, Slack channel", () => {
+  const pick = (u) => { const c = linkCard(u); return [c.site, c.kicker, c.title, c.sub]; };
+  assert.deepEqual(pick("https://github.com/sumup/mobile-platform-images/pull/81"), ["GitHub", "Pull request", "sumup/mobile-platform-images #81", ""]);
+  assert.deepEqual(pick("https://github.com/sumup/r/pull/75/files"), ["GitHub", "Pull request", "sumup/r #75", "Files changed"]);
+  assert.deepEqual(pick("https://github.com/o/r/issues/12#issuecomment-1"), ["GitHub", "Issue", "o/r #12", ""]);
+  assert.deepEqual(pick("https://github.com/o/r/actions/runs/123456/job/789"), ["GitHub", "Actions job", "o/r", "Run 123456"]);
+  assert.deepEqual(pick("https://github.com/o/r/actions/runs/123456"), ["GitHub", "Actions run", "o/r", "Run 123456"]);
+  assert.deepEqual(pick("https://github.com/o/r"), ["GitHub", "Repository", "o/r", ""]);
+  assert.deepEqual(pick("https://github.com/o/r/blob/main/src/a.kt"), ["GitHub", "File", "src/a.kt", "o/r @ main"]);
+  assert.deepEqual(pick("https://github.com/o"), ["GitHub", "Profile", "o", ""]);
+  assert.deepEqual(pick("https://sumupteam.atlassian.net/browse/SA-132612"), ["Jira", "Issue", "SA-132612", "sumupteam"]);
+  assert.deepEqual(pick("https://x.atlassian.net/jira/software/projects/SA/boards/1?selectedIssue=SA-9"), ["Jira", "Issue", "SA-9", "x"]);
+  assert.equal(linkCard("https://x.atlassian.net/wiki/spaces/ENG/pages/1/Release+Notes").title, "Release Notes");
+  assert.deepEqual(pick("https://sumup.slack.com/archives/C0123ABC/p1700000000000"), ["Slack", "Message", "#C0123ABC", "sumup"]);
+  assert.deepEqual(pick("https://sumup.slack.com/archives/C0123ABC"), ["Slack", "Channel", "#C0123ABC", "sumup"]);
+  assert.deepEqual(pick("https://app.slack.com/client/T1/C2"), ["Slack", "Channel", "#C2", ""]);
+  assert.equal(linkCard("https://linear.app/acme/issue/eng-12/fix").title, "ENG-12");
+  assert.equal(linkCard("https://www.notion.so/acme/Launch-plan-0123456789abcdef0123456789abcdef").title, "Launch plan");
+  assert.equal(linkCard("https://docs.google.com/spreadsheets/d/1/edit").site, "Google Sheets");
+  assert.match(linkCard("https://github.com/o/r").brand, /^#[0-9a-f]{6}$/);
 });
 
 console.log(`\n${passed} checks passed`);

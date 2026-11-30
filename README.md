@@ -86,6 +86,16 @@ After creating the symlink above, [Herdr Inbox](https://github.com/iurysza/herdr
 }
 ```
 
+## Links that open in your browser
+
+Links to sign-in sites are never shot or previewed inline. Their card draws an unfurl face (site mark, name, a title read from the URL), shows an arrow-up-right mark on hover, and Enter or a click opens the system browser. Set the list in `~/.config/herdr-app/settings.json`; it is read again on each refresh. Patterns match the host or any subdomain:
+
+```json
+"mentions": { "open_externally": ["github.com", "*.atlassian.net", "*.slack.com", "linear.app", "notion.so", "docs.google.com"] }
+```
+
+That list is the default when the key is missing. An empty list turns it off.
+
 ## Keyboard shortcuts
 
 | Key | Action |

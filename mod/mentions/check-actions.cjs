@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace };", c);
+    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -215,6 +215,57 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     mod.pdfPages.set(pdf.path, 1);
     assert.equal(mod.cardTypeLabel(pdf), "PDF \u00b7 1 page");
     assert.ok(texts(mod.artifactThumb(pdf, t)).includes("1 page"));
+  });
+
+  await check("listed sign-in sites are never shot or previewed inline: Enter/click opens the system browser with literal argv", async () => {
+    const { mod, launched } = make();
+    mod.externalDomains = model.DEFAULT_EXTERNAL_DOMAINS.slice();
+    Object.assign(mod, { qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), closed: false, cacheId: "c", cacheSerial: 0 });
+    const pr = { ...row, id: "pr", path: null, isUrl: true, previewKind: "url", url: "https://github.com/sumup/mobile-platform-images/pull/81", name: "81" };
+    const jira = { ...row, id: "j", path: null, isUrl: true, previewKind: "url", url: "https://sumupteam.atlassian.net/browse/SA-132612", name: "SA-132612" };
+    const open = { ...row, id: "o", path: null, isUrl: true, previewKind: "url", url: "https://example.com/a", name: "a" };
+    mod.view = () => ({ view: "artifacts", rows: [pr, jira, open] });
+    const shot = [];
+    mod.generateLinkShot = async (u) => { shot.push(u); return "cache/web.png"; };
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    mod.cacheArtifacts(mod.view(), cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    assert.deepEqual(shot, ["https://example.com/a"], "only the unlisted link is shot");
+    mod.ui = { view: "artifacts" };
+    let previewed = 0;
+    mod.browserOpen = () => { previewed++; };
+    assert.equal(mod.act("enter", pr, cx), true);
+    mod.openPreview(jira, cx); // a card click
+    assert.equal(previewed, 0, "no inline browser for listed sites");
+    assert.equal(mod.previewItem ?? null, null);
+    assert.deepEqual(launched, [{ command: "/usr/bin/open", args: [pr.url] }, { command: "/usr/bin/open", args: [jira.url] }]);
+    // The card draws the unfurl face with the URL's title, and the hover mark shows only while hovered.
+    const t = new Proxy({}, { get: () => "#808080" });
+    assert.ok(texts(mod.artifactThumb(pr, t)).includes("sumup/mobile-platform-images #81"));
+    assert.ok(texts(mod.artifactThumb(jira, t)).includes("SA-132612"));
+    const hasMark = (node) => node?.ops?.accessibility_label === "Opens in your browser" || (node?.kids ?? []).some(hasMark);
+    const v = { selId: null };
+    assert.equal(hasMark(mod.artifactCard(pr, v, t)), false);
+    mod.hoverCard = pr.id;
+    assert.equal(hasMark(mod.artifactCard(pr, v, t)), true);
+    mod.hoverCard = open.id;
+    assert.equal(hasMark(mod.artifactCard(open, v, t)), false, "inline links get no external mark");
+    mod.openExternally("javascript:alert(1)");
+    assert.equal(launched.length, 2, "only http(s) goes to open");
+  });
+
+  await check("markdown card lines keep a fixed height and never shrink into each other", () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: () => "#808080" });
+    const md = { path: "/r/SKILL.md", name: "SKILL.md", previewKind: "markdown", typeLabel: "Markdown" };
+    mod.excerpts = new Map([[md.path, model.textFace("SKILL.md", "# PR description\n## Goal\nWrite a long paragraph.\n- item\n")]]);
+    const face = mod.artifactThumb(md, t).kids[0];
+    assert.ok(face.kids.length >= 4);
+    for (const ln of face.kids) {
+      assert.ok("flex_none" in ln.ops, "line must not shrink");
+      assert.match(String(ln.ops.line_height), /^\d+px$/, "explicit line height");
+    }
   });
 
   console.log(`\n${passed} action checks passed`);
