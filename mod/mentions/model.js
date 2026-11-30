@@ -207,6 +207,27 @@ export function timeBucket(ts, now) {
     : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
 
+// ---- linked machines ----
+
+// A terminal address split into its machine and local id: "work-herdr/t101" -> { machine: "work-herdr", id: "t101" };
+// a local "t17b" has machine null. Only the first "/" splits.
+export function splitAddress(address) {
+  const a = String(address ?? "");
+  const i = a.indexOf("/");
+  return i > 0 ? { machine: a.slice(0, i), id: a.slice(i + 1) } : { machine: null, id: a };
+}
+
+// Where a remote file's local copy goes, relative to appHome: one folder per view and machine, a name made of a
+// hash of the path and its size:mtime stamp (so an edited file is copied again) and the original name (Quick Look
+// and sips pick the reader by extension).
+export function remoteCachePath(cacheDir, viewId, machine, path, stamp = "") {
+  let h = 2166136261;
+  for (const ch of `${path}\n${stamp}`) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
+  const safe = (x) => String(x ?? "").replace(/[^\w.-]/g, "_");
+  const base = safe(String(path ?? "").split("/").pop()).slice(-80) || "file";
+  return `${cacheDir}/${safe(viewId)}-remote/${safe(machine)}/${(h >>> 0).toString(16).padStart(8, "0")}-${base}`;
+}
+
 // ---- problems shown as calm empty states ----
 
 // A path for one dim line: home as ~, then cut in the middle so both ends stay readable.

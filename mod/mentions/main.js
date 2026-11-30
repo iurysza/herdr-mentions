@@ -6,10 +6,11 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, DEFAULT_EXTERNAL_DOMAINS, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
-const sh = (script, args = []) => exec("sh", ["-c", script, "sh", ...args]);
+// A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
+const sh = (script, args = [], on = null) => on ? exec("sh", ["-c", script, "sh", ...args], { on }) : exec("sh", ["-c", script, "sh", ...args]);
 const sqlQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
 const cwdVariants = (cwd) => {
   if (!cwd) return [];
@@ -18,22 +19,45 @@ const cwdVariants = (cwd) => {
   return [cwd];
 };
 
-async function procStartMs(pid) {
+async function procStartMs(pid, on = null) {
   if (!pid) return NaN;
-  const r = await sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s 2>/dev/null', [String(pid)]);
+  const r = await sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s 2>/dev/null', [String(pid)], on);
   const n = Number(r.stdout.trim());
   return r.code === 0 && Number.isFinite(n) && n > 0 ? n * 1000 : NaN;
 }
 
-async function lsofPaths(pid) {
+async function lsofPaths(pid, on = null) {
   if (!pid) return [];
-  const r = await exec("lsof", ["-Fn", "-p", String(pid)]);
+  const r = await exec("lsof", ["-Fn", "-p", String(pid)], ...(on ? [{ on }] : []));
   if (r.code !== 0) return [];
   return r.stdout.split("\n").filter((l) => l.startsWith("n")).map((l) => l.slice(1));
 }
 
-async function sqliteQuery(db, sql) {
-  return exec("sqlite3", ["-cmd", ".timeout 1000", `file:${db}?mode=ro`, sql]);
+async function sqliteQuery(db, sql, on = null) {
+  return exec("sqlite3", ["-cmd", ".timeout 1000", `file:${db}?mode=ro`, sql], ...(on ? [{ on }] : []));
+}
+
+// Where a session lives: the machine (null here) and that machine's home, with the host calls bound to it.
+function machineHost(on, homeDir) {
+  return {
+    on, home: homeDir,
+    sh: (script, args = []) => sh(script, args, on),
+    sqlite: (db, sql) => sqliteQuery(db, sql, on),
+    lsof: (pid) => lsofPaths(pid, on),
+    procStart: (pid) => procStartMs(pid, on),
+  };
+}
+
+// A linked machine's $HOME, asked once per machine (an hc round trip is ~0.1 s).
+const remoteHomes = new Map();
+async function machineHome(on) {
+  if (!on) return home();
+  if (remoteHomes.has(on)) return remoteHomes.get(on);
+  const r = await sh('printf %s "$HOME"', [], on);
+  const h = r.code === 0 ? r.stdout.trim() : "";
+  if (!h.startsWith("/")) throw new Error(`Cannot read ${on}'s home folder.`);
+  remoteHomes.set(on, h);
+  return h;
 }
 
 function pickByTime(items, start, maxDeltaMs = 15000) {
@@ -54,16 +78,16 @@ function pickByTime(items, start, maxDeltaMs = 15000) {
 }
 
 // ---- per-agent session resolvers ----
-async function resolvePi(info, argv, cwd, pid) {
+async function resolvePi(info, argv, cwd, pid, m = machineHost(null, home())) {
   const legacy = info.labels?.["pi.session"];
   const labeled = info.labels?.["pi.session.file"] || (legacy?.startsWith("/") ? legacy : "");
   if (labeled) return { agent: "pi", cwd, pid, file: labeled, key: labeled, how: "pi.session.file label" };
   const flag = extractFlag(argv, ["--session"]);
   if (flag) return { agent: "pi", cwd, pid, file: flag, key: flag, how: "argv --session" };
   if (!pid || !cwd) throw new Error("no foreground pid/cwd (not an agent?)");
-  const dir = piSessionDir(cwd, home());
+  const dir = piSessionDir(cwd, m.home);
   // process start epoch + candidate files (name carries UTC timestamp)
-  const s = await sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s; ls -1 "$2"', [String(pid), dir]);
+  const s = await m.sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s; ls -1 "$2"', [String(pid), dir]);
   if (s.code !== 0) throw new Error("no Pi session dir " + dir + " " + s.stderr.trim());
   const [startS, ...names] = s.stdout.split("\n").filter(Boolean);
   const start = Number(startS) * 1000;
@@ -78,7 +102,7 @@ async function resolvePi(info, argv, cwd, pid) {
   const roots = [];
   for (const c of cands.slice(0, 8)) {
     if (c.d > 4000) break;
-    const h = await sh('head -n1 "$1"', [`${dir}/${c.n}`]);
+    const h = await m.sh('head -n1 "$1"', [`${dir}/${c.n}`]);
     let hd; try { hd = JSON.parse(h.stdout); } catch { continue; }
     if (hd.type === "session" && !hd.parentSession) roots.push(c);
   }
@@ -88,7 +112,7 @@ async function resolvePi(info, argv, cwd, pid) {
       // process start has 1 s resolution: break ties by the launch prompt in argv == first user message
       const hay = argv.join("\n");
       for (const c of roots) {
-        const g = await sh('grep -m1 \'"role":"user"\' "$1"', [`${dir}/${c.n}`]);
+        const g = await m.sh('grep -m1 \'"role":"user"\' "$1"', [`${dir}/${c.n}`]);
         let um; try { um = JSON.parse(g.stdout).message; } catch { continue; }
         const txt = (Array.isArray(um.content) ? um.content.map(x => x.text ?? "").join("") : String(um.content ?? "")).trim().slice(0, 80);
         if (txt && hay.includes(txt)) { pick = c; how = `start-time ${c.d} ms + prompt match among ${roots.length}`; break; }
@@ -101,13 +125,13 @@ async function resolvePi(info, argv, cwd, pid) {
   throw new Error(`no Pi session within 4s of process start (cands ${cands.slice(0, 3).map(c => c.n.slice(0, 23) + "~" + c.d).join(", ")})`);
 }
 
-async function resolveAgy(argv, cwd, pid) {
-  const agyHome = `${home()}/.gemini/antigravity-cli`;
+async function resolveAgy(argv, cwd, pid, m = machineHost(null, home())) {
+  const agyHome = `${m.home}/.gemini/antigravity-cli`;
   const make = (id, how) => {
     const file = `${agyHome}/brain/${id}/.system_generated/logs/transcript.jsonl`;
     return { agent: "agy", cwd, pid, file, key: file, how, mayBeEmpty: true };
   };
-  const open = await lsofPaths(pid);
+  const open = await m.lsof(pid);
   for (const p of open) {
     const m = /\/\.gemini\/antigravity-cli\/presence\/([0-9a-f-]{36})\.lock$/i.exec(p);
     if (m) return make(m[1], "presence lock");
@@ -122,29 +146,29 @@ async function resolveAgy(argv, cwd, pid) {
     const db = `${agyHome}/conversation_summaries.db`;
     const uris = [...new Set(cwdVariants(cwd).flatMap((c) => [c, encodeURI(c)]))];
     const likes = uris.map((c) => `workspace_uris LIKE ${sqlQuote(`%"file://${c}"%`)}`).join(" OR ");
-    const q = await sqliteQuery(db, `SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = '' AND (${likes}) ORDER BY last_modified_time DESC LIMIT 1;`);
+    const q = await m.sqlite(db, `SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = '' AND (${likes}) ORDER BY last_modified_time DESC LIMIT 1;`);
     const id = q.code === 0 ? q.stdout.trim() : "";
     if (id) return make(id, "conversation_summaries.db");
   }
   throw new Error("No Antigravity CLI session found for this terminal.");
 }
 
-async function resolveClaude(argv, cwd, pid) {
-  const claudeHome = `${home()}/.claude`;
+async function resolveClaude(argv, cwd, pid, m = machineHost(null, home())) {
+  const claudeHome = `${m.home}/.claude`;
   const findById = async (id, prefCwd, how, created = NaN) => {
     for (const c of [...cwdVariants(prefCwd), ...cwdVariants(cwd)]) {
-      const cand = `${claudeProjectDir(c, home())}/${id}.jsonl`;
-      const chk = await sh('[ -f "$1" ]', [cand]);
+      const cand = `${claudeProjectDir(c, m.home)}/${id}.jsonl`;
+      const chk = await m.sh('[ -f "$1" ]', [cand]);
       if (chk.code === 0) return { agent: "claude", cwd: prefCwd || cwd, pid, file: cand, key: cand, created, how };
     }
-    const found = await sh('find "$1" -maxdepth 2 -name "$2.jsonl" -print -quit 2>/dev/null', [`${claudeHome}/projects`, id]);
+    const found = await m.sh('find "$1" -maxdepth 2 -name "$2.jsonl" -print -quit 2>/dev/null', [`${claudeHome}/projects`, id]);
     const path = found.stdout.trim();
     if (path) return { agent: "claude", cwd: prefCwd || cwd, pid, file: path, key: path, created, how };
-    const fallback = `${claudeProjectDir(prefCwd || cwd || "", home())}/${id}.jsonl`;
+    const fallback = `${claudeProjectDir(prefCwd || cwd || "", m.home)}/${id}.jsonl`;
     return { agent: "claude", cwd: prefCwd || cwd, pid, file: fallback, key: fallback, created, how, mayBeEmpty: true };
   };
   if (pid) {
-    const s = await sh('cat "$1" 2>/dev/null', [`${claudeHome}/sessions/${pid}.json`]);
+    const s = await m.sh('cat "$1" 2>/dev/null', [`${claudeHome}/sessions/${pid}.json`]);
     if (s.code === 0 && s.stdout.trim()) {
       try {
         const meta = JSON.parse(s.stdout);
@@ -155,10 +179,10 @@ async function resolveClaude(argv, cwd, pid) {
   const flag = extractFlag(argv, ["--resume", "--session-id"]);
   if (flag) return findById(flag, cwd, "argv --resume");
   if (!cwd) throw new Error("No Claude Code session found (missing cwd).");
-  const start = await procStartMs(pid);
+  const start = await m.procStart(pid);
   for (const c of cwdVariants(cwd)) {
-    const dir = claudeProjectDir(c, home());
-    const st = await sh('stat -f "%B %m %N" "$1"/*.jsonl 2>/dev/null', [dir]);
+    const dir = claudeProjectDir(c, m.home);
+    const st = await m.sh('stat -f "%B %m %N" "$1"/*.jsonl 2>/dev/null', [dir]);
     const items = st.stdout.split("\n").filter(Boolean).map((line) => {
       const m = /^(\d+) (\d+) (.+)$/.exec(line);
       return m ? { created: Number(m[1]) * 1000, updated: Number(m[2]) * 1000, file: m[3] } : null;
@@ -169,19 +193,19 @@ async function resolveClaude(argv, cwd, pid) {
   throw new Error(`No Claude Code session found for ${cwd}.`);
 }
 
-async function resolveCodex(argv, cwd, pid) {
-  const codexHome = `${home()}/.codex`;
+async function resolveCodex(argv, cwd, pid, m = machineHost(null, home())) {
+  const codexHome = `${m.home}/.codex`;
   const db = `${codexHome}/state_5.sqlite`;
   const byId = async (id, how) => {
-    const q = await sqliteQuery(db, `SELECT rollout_path FROM threads WHERE id = ${sqlQuote(id)} LIMIT 1;`);
+    const q = await m.sqlite(db, `SELECT rollout_path FROM threads WHERE id = ${sqlQuote(id)} LIMIT 1;`);
     const p = q.code === 0 ? q.stdout.trim() : "";
     if (p) return { agent: "codex", cwd, pid, file: p, key: p, how };
-    const found = await sh('find "$1" -name "*$2.jsonl" -print -quit 2>/dev/null', [`${codexHome}/sessions`, id]);
+    const found = await m.sh('find "$1" -name "*$2.jsonl" -print -quit 2>/dev/null', [`${codexHome}/sessions`, id]);
     const fp = found.stdout.trim();
     if (fp) return { agent: "codex", cwd, pid, file: fp, key: fp, how };
     return null;
   };
-  const open = await lsofPaths(pid);
+  const open = await m.lsof(pid);
   for (const p of open) {
     if (/\/\.codex\/sessions\/.*\.jsonl$/.test(p)) return { agent: "codex", cwd, pid, file: p, key: p, how: "open rollout" };
   }
@@ -199,9 +223,9 @@ async function resolveCodex(argv, cwd, pid) {
     if (hit) return hit;
   }
   if (cwd) {
-    const start = await procStartMs(pid);
+    const start = await m.procStart(pid);
     const inList = cwdVariants(cwd).map(sqlQuote).join(", ");
-    const q = await sqliteQuery(db, `SELECT rollout_path || char(9) || COALESCE(created_at_ms, created_at * 1000) || char(9) || COALESCE(updated_at_ms, updated_at * 1000) FROM threads WHERE cwd IN (${inList}) AND archived = 0 ORDER BY updated_at DESC LIMIT 20;`);
+    const q = await m.sqlite(db, `SELECT rollout_path || char(9) || COALESCE(created_at_ms, created_at * 1000) || char(9) || COALESCE(updated_at_ms, updated_at * 1000) FROM threads WHERE cwd IN (${inList}) AND archived = 0 ORDER BY updated_at DESC LIMIT 20;`);
     if (q.code === 0 && q.stdout.trim()) {
       const items = q.stdout.trim().split("\n").map((line) => {
         const [file, c, u] = line.split("\t");
@@ -214,8 +238,8 @@ async function resolveCodex(argv, cwd, pid) {
   throw new Error(`No Codex session found${cwd ? ` for ${cwd}` : ""}.`);
 }
 
-async function resolveCursor(argv, cwd, pid) {
-  const open = await lsofPaths(pid);
+async function resolveCursor(argv, cwd, pid, m = machineHost(null, home())) {
+  const open = await m.lsof(pid);
   for (const p of open) {
     if (/\/\.cursor\/projects\/.*\/agent-transcripts\/.*\.jsonl$/.test(p)) {
       return { agent: "cursor", cwd, pid, file: p, key: p, how: "open transcript" };
@@ -224,21 +248,21 @@ async function resolveCursor(argv, cwd, pid) {
   const flag = extractFlag(argv, ["--resume"]);
   if (flag) {
     for (const c of cwdVariants(cwd)) {
-      const base = `${cursorProjectDir(c, home())}/agent-transcripts`;
+      const base = `${cursorProjectDir(c, m.home)}/agent-transcripts`;
       for (const name of [flag, `agent-${flag}`]) {
         const cand = `${base}/${name}/${name}.jsonl`;
-        const chk = await sh('[ -f "$1" ]', [cand]);
+        const chk = await m.sh('[ -f "$1" ]', [cand]);
         if (chk.code === 0) return { agent: "cursor", cwd: c, pid, file: cand, key: cand, how: "argv --resume" };
       }
     }
-    const found = await sh('find "$1" -path "*/agent-transcripts/*" \\( -name "$2.jsonl" -o -name "agent-$2.jsonl" \\) -print -quit 2>/dev/null', [`${home()}/.cursor/projects`, flag]);
+    const found = await m.sh('find "$1" -path "*/agent-transcripts/*" \\( -name "$2.jsonl" -o -name "agent-$2.jsonl" \\) -print -quit 2>/dev/null', [`${m.home}/.cursor/projects`, flag]);
     if (found.stdout.trim()) return { agent: "cursor", cwd, pid, file: found.stdout.trim(), key: found.stdout.trim(), how: "argv --resume" };
   }
   if (!cwd) throw new Error("No Cursor session found (missing cwd).");
-  const start = await procStartMs(pid);
+  const start = await m.procStart(pid);
   for (const c of cwdVariants(cwd)) {
-    const dir = `${cursorProjectDir(c, home())}/agent-transcripts`;
-    const st = await sh('stat -f "%B %m %N" "$1"/*/*.jsonl "$1"/*.jsonl 2>/dev/null', [dir]);
+    const dir = `${cursorProjectDir(c, m.home)}/agent-transcripts`;
+    const st = await m.sh('stat -f "%B %m %N" "$1"/*/*.jsonl "$1"/*.jsonl 2>/dev/null', [dir]);
     const items = st.stdout.split("\n").filter(Boolean).map((line) => {
       const m = /^(\d+) (\d+) (.+)$/.exec(line);
       return m ? { created: Number(m[1]) * 1000, updated: Number(m[2]) * 1000, file: m[3] } : null;
@@ -249,18 +273,18 @@ async function resolveCursor(argv, cwd, pid) {
   throw new Error(`No Cursor transcript found for ${cwd}.`);
 }
 
-async function resolveOpencode(argv, cwd, pid) {
-  const db = `${home()}/.local/share/opencode/opencode.db`;
+async function resolveOpencode(argv, cwd, pid, m = machineHost(null, home())) {
+  const db = `${m.home}/.local/share/opencode/opencode.db`;
   const flag = extractFlag(argv, ["-s", "--session"]);
   if (flag) {
-    const q = await sqliteQuery(db, `SELECT time_created FROM session_v2 WHERE id = ${sqlQuote(flag)} LIMIT 1;`);
+    const q = await m.sqlite(db, `SELECT time_created FROM session_v2 WHERE id = ${sqlQuote(flag)} LIMIT 1;`);
     const created = q.code === 0 && q.stdout.trim() ? Number(q.stdout.trim()) : NaN;
     return { agent: "opencode", cwd, pid, db, sessionId: flag, created, key: `opencode:${flag}`, how: "argv --session" };
   }
   if (!cwd) throw new Error("No OpenCode session found (missing cwd).");
-  const start = await procStartMs(pid);
+  const start = await m.procStart(pid);
   const inList = cwdVariants(cwd).map(sqlQuote).join(", ");
-  const q = await sqliteQuery(db, `SELECT id || char(9) || time_created || char(9) || time_updated FROM session_v2 WHERE directory IN (${inList}) AND (parent_id IS NULL OR parent_id = '') ORDER BY time_updated DESC LIMIT 20;`);
+  const q = await m.sqlite(db, `SELECT id || char(9) || time_created || char(9) || time_updated FROM session_v2 WHERE directory IN (${inList}) AND (parent_id IS NULL OR parent_id = '') ORDER BY time_updated DESC LIMIT 20;`);
   if (q.code === 0 && q.stdout.trim()) {
     const items = q.stdout.trim().split("\n").map((line) => {
       const [id, c, u] = line.split("\t");
@@ -274,24 +298,28 @@ async function resolveOpencode(argv, cwd, pid) {
 
 // ---- terminal -> agent session ----
 async function resolveSession(terminal, agentEntry = null) {
-  const r = await hc(["get", terminal, "--json"]);
+  const { machine } = splitAddress(terminal);
+  const r = await hc(["get", terminal, "--json"]); // the full address: hc routes work-herdr/t101 to its machine
   if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
   const info = JSON.parse(r.stdout);
   const agent = detectAgent(info, agentEntry);
   const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
   const pid = info.foreground?.pid, cwd = info.foreground?.cwd || info.cwd;
-  const finish = async (p) => ({ ...(await p), title: sessionTitle(agentEntry, info, AGENTS[agent]?.label ?? "") });
-  if (agent === "agy") return finish(resolveAgy(argv, cwd, pid));
-  if (agent === "claude") return finish(resolveClaude(argv, cwd, pid));
-  if (agent === "codex") return finish(resolveCodex(argv, cwd, pid));
-  if (agent === "cursor") return finish(resolveCursor(argv, cwd, pid));
-  if (agent === "opencode") return finish(resolveOpencode(argv, cwd, pid));
-  if (agent === "pi") return finish(resolvePi(info, argv, cwd, pid));
+  const finish = async (p) => ({ ...(await p), on: machine, home: m.home, title: sessionTitle(agentEntry, info, AGENTS[agent]?.label ?? "") });
+  const supported = ["agy", "claude", "codex", "cursor", "opencode", "pi"].includes(agent);
+  const m = supported ? machineHost(machine, await machineHome(machine)) : null;
+  if (agent === "agy") return finish(resolveAgy(argv, cwd, pid, m));
+  if (agent === "claude") return finish(resolveClaude(argv, cwd, pid, m));
+  if (agent === "codex") return finish(resolveCodex(argv, cwd, pid, m));
+  if (agent === "cursor") return finish(resolveCursor(argv, cwd, pid, m));
+  if (agent === "opencode") return finish(resolveOpencode(argv, cwd, pid, m));
+  if (agent === "pi") return finish(resolvePi(info, argv, cwd, pid, m));
   throw new Error(`Unsupported agent in ${terminal} (${info.status?.app || info.foreground?.name || "unknown"}).`);
 }
 
 // ---- session I/O ----
 async function load(s, branch) {
+  const on = s.on ?? null, homeDir = s.home ?? home();
   let raw = "", start = NaN;
   if (s.agent === "opencode") {
     const sid = sqlQuote(s.sessionId);
@@ -303,29 +331,29 @@ async function load(s, branch) {
       FROM session_part p JOIN session_message m ON m.id = p.message_id
       WHERE p.session_id = ${sid} AND p.type IN ('tool', 'text')
     ) ORDER BY s ASC, o ASC;`;
-    const q = await sqliteQuery(s.db, sql);
+    const q = await sqliteQuery(s.db, sql, on);
     if (q.code !== 0) throw new Error(q.stderr.trim() || "Cannot read OpenCode session.");
     raw = q.stdout;
     start = Number.isFinite(s.created) ? s.created : sessionStartOf(raw.slice(0, raw.indexOf("\n")));
   } else {
-    const exists = await sh('[ -f "$1" ]', [s.file]);
+    const exists = await sh('[ -f "$1" ]', [s.file], on);
     if (exists.code !== 0) {
-      if (s.mayBeEmpty) return { data: { roots: {}, turns: [], entries: [], home: home(), cwd: s.cwd, now: Date.now() }, time: "—" };
+      if (s.mayBeEmpty) return { data: { roots: {}, turns: [], entries: [], home: homeDir, cwd: s.cwd, now: Date.now() }, time: "—" };
       throw new Error(`Session file not found: ${s.file}`);
     }
-    const r = await sh('head -n1 "$1"; printf "\\n"; tail -c "$2" "$1"', [s.file, String(TAIL)]);
+    const r = await sh('head -n1 "$1"; printf "\\n"; tail -c "$2" "$1"', [s.file, String(TAIL)], on);
     if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot read ${AGENTS[s.agent]?.label ?? "agent"} session.`);
     const nl = r.stdout.indexOf("\n");
     const firstLine = nl >= 0 ? r.stdout.slice(0, nl) : r.stdout;
     start = sessionStartOf(firstLine, baseName(s.file));
     raw = nl >= 0 ? r.stdout.slice(nl + 1) : r.stdout;
   }
-  const data = parseSession(raw, { cwd: s.cwd, home: home(), now: Date.now(), branch });
+  const data = parseSession(raw, { cwd: s.cwd, home: homeDir, now: Date.now(), branch });
   if (!Number.isFinite(start) && Number.isFinite(s.created)) start = s.created;
   if (!Number.isFinite(start) && data.turns.length) start = data.turns[0].ts;
   const paths = softPaths(data), existing = new Set();
   for (let i = 0; i < paths.length; i += 200) {
-    const p = await sh('for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done', paths.slice(i, i + 200));
+    const p = await sh('for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done', paths.slice(i, i + 200), on);
     for (const path of p.stdout.split("\0")) if (path) existing.add(path);
   }
   return { data: keepExisting(data, existing), time: Number.isFinite(start) ? clock(start) : "—" };
@@ -335,6 +363,8 @@ const MOD = "mods/mentions";
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
 const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
 const CACHE = "cache/mentions";
+// A remote file's local copy (for Quick Look, sips, the image view and Open in app) reads at most this much.
+const REMOTE_COPY_MAX = 8 * 1024 * 1024;
 const freshUI = () => ({ view: "turn", q: "", category: "all", opened: {}, sel: null, selFile: null });
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
@@ -484,6 +514,7 @@ export default class Mentions extends View {
     this.qlThumbs = new Map();
     this.pdfPages = new Map();
     this.externalDomains = DEFAULT_EXTERNAL_DOMAINS.slice();
+    this.remoteCopies = new Map();
     this.hoverCard = null;
     this.previewItem = null;
     this.previewState = null;
@@ -586,7 +617,7 @@ export default class Mentions extends View {
     try { this.filterInput?.release(); } catch { /* ignore */ }
     try { this.dialogInput?.release(); } catch { /* ignore */ }
     // Drop only this view's files. An embedded and an overlay copy may coexist.
-    await sh('rm -rf "$1"/"$2"-ql; for f in "$1"/"$2"-*; do [ ! -e "$f" ] || rm -f "$f"; done', [`${appHome()}/${CACHE}`, this.cacheId]);
+    await sh('rm -rf "$1"/"$2"-ql "$1"/"$2"-remote; for f in "$1"/"$2"-*; do [ ! -e "$f" ] || rm -f "$f"; done', [`${appHome()}/${CACHE}`, this.cacheId]);
   }
 
   follow() {
@@ -614,7 +645,7 @@ export default class Mentions extends View {
         const prev = this.sessionCache.get(terminal);
         let session = null, stamp = null;
         if (prev?.session?.file && this.state.terminal === terminal && this.state.key === prev.session.key) {
-          const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [prev.session.file]);
+          const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [prev.session.file], prev.session.on);
           const curStamp = stRes.code === 0 ? stRes.stdout.trim() : "";
           if (curStamp && curStamp === prev.stamp) return;
           if (curStamp) { session = prev.session; stamp = curStamp; }
@@ -622,15 +653,16 @@ export default class Mentions extends View {
         if (!session) {
           session = await resolveSession(terminal, agentEntry);
           if (session.file) {
-            const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [session.file]);
+            const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [session.file], session.on);
             stamp = stRes.code === 0 ? stRes.stdout.trim() : "";
           }
         }
-        if (session.cwd && !this.branches.has(session.cwd)) {
-          const b = await exec("git", ["-C", session.cwd, "rev-parse", "--abbrev-ref", "HEAD"]);
-          this.branches.set(session.cwd, b.code === 0 ? b.stdout.trim() : null);
+        const where = `${session.on ?? ""}:${session.cwd ?? ""}`;
+        if (session.cwd && !this.branches.has(where)) {
+          const b = await exec("git", ["-C", session.cwd, "rev-parse", "--abbrev-ref", "HEAD"], ...(session.on ? [{ on: session.on }] : []));
+          this.branches.set(where, b.code === 0 ? b.stdout.trim() : null);
         }
-        const st = await load(session, session.cwd ? this.branches.get(session.cwd) : null);
+        const st = await load(session, session.cwd ? this.branches.get(where) : null);
         if (this.closed || this.last !== terminal) return;
         if (session.file && stamp) this.sessionCache.set(terminal, { session, stamp });
         if (this.state.key !== session.key) {
@@ -643,6 +675,7 @@ export default class Mentions extends View {
         this.state = {
           ...st, terminal, key: session.key, file: session.file ?? null,
           agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "", sessionTitle: session.title ?? "",
+          machine: session.on ?? null, home: session.home ?? home(),
         };
         this.sync(cx);
       } catch (e) {
@@ -659,7 +692,7 @@ export default class Mentions extends View {
   // itself: keep the last good list and try again on the next sync. Anything else shows as a calm problem state.
   refreshFailed(terminal, e, cx) {
     this.sessionCache.delete(terminal);
-    const problem = describeProblem(e, home());
+    const problem = describeProblem(e, this.state.home ?? home());
     if (problem.tone === "wait" && this.state.terminal === terminal && this.state.data) return;
     this.state = { terminal, error: String(e?.message ?? e), problem };
     this.sync(cx);
@@ -698,7 +731,9 @@ export default class Mentions extends View {
           if (this.closed) break;
           const todo = [...want].filter(([p]) => !this.cached.has(p));
           if (!todo.length) continue;
-          const args = todo.flatMap(([src, name]) => [src, `${this.cacheId}-${++this.cacheSerial}-${name.replace(/[^\w.-]/g, "_").slice(-80)}`]);
+          const local = this.machine() ? await Promise.all(todo.map(([src]) => this.localCopy(src))) : todo.map(([src]) => src);
+          const args = todo.flatMap(([src, name], i) => local[i] ? [local[i], `${this.cacheId}-${++this.cacheSerial}-${name.replace(/[^\w.-]/g, "_").slice(-80)}`] : []);
+          const origin = new Map(todo.map(([src], i) => [local[i], src]));
           const out = await sh(`mkdir -p "$1" || exit; d=$1; shift
             while [ "$#" -ge 2 ]; do
               if [ -f "$1" ] && { ln -f "$1" "$d/$2" 2>/dev/null || cp -f "$1" "$d/$2"; }; then printf '%s\\n' "$2"; fi
@@ -706,7 +741,7 @@ export default class Mentions extends View {
             done`, [dir, ...args]);
           const copied = new Set(out.stdout.split("\n"));
           for (let i = 0; i < args.length; i += 2) {
-            if (copied.has(args[i + 1])) this.cached.set(args[i], `${CACHE}/${args[i + 1]}`);
+            if (copied.has(args[i + 1])) this.cached.set(origin.get(args[i]) ?? args[i], `${CACHE}/${args[i + 1]}`);
           }
           if (this.closed) { await remove([...this.cached.values()]); break; }
           cx.notify();
@@ -715,9 +750,35 @@ export default class Mentions extends View {
     });
   }
 
+  // The linked machine the shown session runs on ("work-herdr"), or null when it is this Mac.
+  machine() { return this.state?.machine ?? null; }
+
+  // A mentioned file as a local path: itself here; for a remote session, a copy pulled once into the cache
+  // (`hc exec --on M head -c 8MB`, bytes as they are), or null when the file is gone or unreachable.
+  localCopy(path) {
+    const on = this.machine();
+    if (!on || !path) return Promise.resolve(path || null);
+    const key = `${on}\n${path}`;
+    if (!this.remoteCopies.has(key)) {
+      const rel = remoteCachePath(CACHE, this.cacheId, on, path);
+      const dest = `${appHome()}/${rel}`;
+      const job = sh(`mkdir -p "$(dirname "$4")" || exit 1
+        h=$(command -v hc 2>/dev/null || printf %s "$HC_BIN_PATH"); [ -x "$h" ] || exit 1
+        "$h" exec --on "$1" head -c "$3" -- "$2" > "$4.part" 2>/dev/null && [ -s "$4.part" ] && mv -f "$4.part" "$4" && printf ok || { rm -f "$4.part"; exit 1; }`,
+        [on, path, String(REMOTE_COPY_MAX), dest], null)
+        .then((r) => r.code === 0 && r.stdout.trim() === "ok" ? dest : null)
+        .catch(() => null)
+        .then((got) => { if (!got) this.remoteCopies.delete(key); return got; });
+      this.remoteCopies.set(key, job);
+    }
+    return this.remoteCopies.get(key);
+  }
+
   // QuickLook's picture of a file. With `fill`, it is cropped to the card's THUMB_W x THUMB_H shape (top kept), so
   // the card draws it edge to edge; the large preview asks for the whole picture.
-  async generateQuickLook(src, size = 480, fill = false) {
+  async generateQuickLook(path, size = 480, fill = false) {
+    const src = await this.localCopy(path);
+    if (!src) return null;
     const dir = `${appHome()}/${CACHE}`;
     const tmp = `${dir}/${this.cacheId}-ql`;
     const destName = `${this.cacheId}-ql-${++this.cacheSerial}.png`;
@@ -740,8 +801,10 @@ export default class Mentions extends View {
   }
 
   // An image's card picture: a centred THUMB_W x THUMB_H cover crop beside the original (which the preview keeps).
-  async generateImageCover(src) {
-    if (/\.svg$/i.test(src)) return null; // sips can't read SVG; the card keeps the whole picture
+  async generateImageCover(path) {
+    if (/\.svg$/i.test(path)) return null; // sips can't read SVG; the card keeps the whole picture
+    const src = await this.localCopy(path);
+    if (!src) return null;
     const dir = `${appHome()}/${CACHE}`;
     const destName = `${this.cacheId}-cover-${++this.cacheSerial}.png`;
     const out = await sh('mkdir -p "$1" && [ -f "$2" ] && sips -s format png "$2" --out "$3" >/dev/null 2>&1 && printf ok', [dir, src, `${dir}/${destName}`]);
@@ -751,7 +814,7 @@ export default class Mentions extends View {
 
   // A PDF's page count from its first 4 MB, or null. The shell keeps only the page dictionaries, so little crosses over.
   async readPdfPages(src) {
-    const res = await sh(`head -c 4194304 "$1" 2>/dev/null | LC_ALL=C tr -c '[:print:]\\n' ' ' | LC_ALL=C grep -oE '<<[^<>]*>>' | LC_ALL=C grep -E '/Type ?/Page' | head -n 5000; true`, [src]).catch(() => null);
+    const res = await sh(`head -c 4194304 "$1" 2>/dev/null | LC_ALL=C tr -c '[:print:]\\n' ' ' | LC_ALL=C grep -oE '<<[^<>]*>>' | LC_ALL=C grep -E '/Type ?/Page' | head -n 5000; true`, [src], this.machine()).catch(() => null);
     return res?.code === 0 ? pdfPageCount(res.stdout) : null;
   }
 
@@ -803,12 +866,12 @@ export default class Mentions extends View {
             } else if (r.previewKind === "html") {
               if (this.htmlTitles.has(r.path)) continue;
               this.htmlTitles.set(r.path, ""); // tried once, even if the read fails
-              const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path]).catch(() => null);
+              const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path], this.machine()).catch(() => null);
               try { if (res?.code === 0) this.htmlTitles.set(r.path, extractHtmlTitle(res.stdout)); } catch { /* keep "" */ }
             } else {
               if (this.excerpts.has(r.path)) continue;
               this.excerpts.set(r.path, null); // tried once, even if the read fails
-              const res = await sh('head -c 16384 "$1" 2>/dev/null', [r.path]).catch(() => null);
+              const res = await sh('head -c 16384 "$1" 2>/dev/null', [r.path], this.machine()).catch(() => null);
               try { if (res?.code === 0) this.excerpts.set(r.path, textFace(r.name || r.path, res.stdout)); } catch { /* keep null */ }
             }
           }
@@ -910,6 +973,12 @@ export default class Mentions extends View {
   }
 
   openDefault(absPath) {
+    if (this.machine()) {
+      return this.localCopy(absPath).then((local) => local
+        ? exec("/usr/bin/open", ["--", local]).then(r => { if (r.code !== 0) throw new Error(r.stderr.trim() || `open exited with code ${r.code}`); })
+        : Promise.reject(new Error(`Couldn't copy it from ${this.machine()}.`)))
+        .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
+    }
     return exec("/usr/bin/open", ["--", absPath])
       .then(r => { if (r.code !== 0) throw new Error(r.stderr.trim() || `open exited with code ${r.code}`); })
       .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
@@ -1262,10 +1331,19 @@ export default class Mentions extends View {
     else { this.browserPause(); this.listFocus?.focus(); }
     cx.notify();
     if (liveWeb) {
-      this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
+      if (r.isUrl || !this.machine()) this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
+      else {
+        // A remote page shows from its local copy (its own relative files stay on the other Mac).
+        cx.spawn(async (cx) => {
+          const local = await this.localCopy(r.path);
+          if (this.closed || this.previewSeq !== seq) return;
+          if (local) this.browserOpen(fileUrl(local), cx);
+          else { this.previewState = { ...this.previewState, kind: "text", mode: "preview", loading: false, error: "This file is no longer on disk." }; cx.notify(); }
+        });
+      }
       if (kind === "html" && r.path) {
         cx.spawn(async (cx) => {
-          const text = await readTextFile(r.path).catch(() => null);
+          const text = await readTextFile(r.path, { on: this.machine() }).catch(() => null);
           if (this.closed || this.previewSeq !== seq) return;
           this.previewState = { ...this.previewState, text };
           cx.notify();
@@ -1278,7 +1356,8 @@ export default class Mentions extends View {
         if (!this.cached.has(r.path) && r.path) {
           const dir = `${appHome()}/${CACHE}`;
           const name = `${this.cacheId}-${++this.cacheSerial}-${r.name.replace(/[^\w.-]/g, "_").slice(-80)}`;
-          const out = await sh('mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', [dir, r.path, name]);
+          const src = await this.localCopy(r.path);
+          const out = src ? await sh('mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', [dir, src, name]) : { stdout: "" };
           if (out.stdout.trim() === "ok") this.cached.set(r.path, `${CACHE}/${name}`);
         }
         if (this.closed || this.previewSeq !== seq) return;
@@ -1288,7 +1367,7 @@ export default class Mentions extends View {
       }
       if (kind === "markdown" || kind === "text") {
         let text = null, error = null;
-        try { text = await readTextFile(r.path); }
+        try { text = await readTextFile(r.path, { on: this.machine() }); }
         catch (e) { error = readProblemMessage(e); }
         if (this.closed || this.previewSeq !== seq) return;
         if (text === null && !error) error = "This file is no longer on disk.";
@@ -1324,7 +1403,11 @@ export default class Mentions extends View {
     this.previewState = { ...st, mode: next };
     if (st.kind === "html") {
       if (next === "source") { this.browserPause(); this.listFocus?.focus(); }
-      else { this.browserFocus?.focus(); this.browserOpen(fileUrl(r.path), cx); }
+      else {
+        this.browserFocus?.focus();
+        if (!this.machine()) this.browserOpen(fileUrl(r.path), cx);
+        else this.localCopy(r.path).then((local) => { if (local && !this.closed) this.browserOpen(fileUrl(local), cx); });
+      }
     }
     cx.notify();
   }
@@ -1351,9 +1434,10 @@ export default class Mentions extends View {
       if (this.ui?.view === "artifacts") { this.openPreview(r, cx); return true; }
       if (this.isExternal(r)) this.openExternally(r.url);
       else if (r.isUrl) exec("open", [r.url]);
+      else if (this.machine()) this.openPreview(r, cx); // Herdr Files shows this Mac only
       else this.openInFiles(r.path);
     } else if (key === "p") this.openPreview(r, cx);
-    else if (key === "e" && !r.isUrl && !r.isImg) this.nvim(r);
+    else if (key === "e" && !r.isUrl && !r.isImg && !this.machine()) this.nvim(r); // Neovim opens on this Mac only
     else if (key === "o" && !r.isUrl) this.openDefault(r.path);
     else if (key === "y") {
       cx.write_to_clipboard(r.url ?? r.path);
@@ -1376,7 +1460,7 @@ export default class Mentions extends View {
         else this.openDefault(this.previewItem.path);
         return true;
       }
-      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg) { this.nvim(this.previewItem); return true; }
+      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && !this.machine()) { this.nvim(this.previewItem); return true; }
       if (key === "y") return this.act("y", this.previewItem, cx);
       return false;
     }
@@ -1403,6 +1487,17 @@ export default class Mentions extends View {
     else if (c.startsWith("key:")) this.key(c.slice(4), cx);
   }
 
+  // "remote: work-herdr" beside the title when the agent runs on a linked machine.
+  remoteBadge(t) {
+    const on = this.machine();
+    if (!on) return null;
+    return h_flex().flex_none().h(18).px(6).gap(4).items_center().rounded(4)
+      .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "14"))
+      .tooltip(`This agent runs on ${on}. Previews and Open in app use a copy on this Mac.`)
+      .child(svg(`${MOD}/icons/globe.svg`).size(10).text_color(t.dim))
+      .child(mono(div().text_size(10).line_height("14px").text_color(t.muted).child(`remote: ${on}`)));
+  }
+
   header(v, t) {
     const overlay = Boolean(props()?.overlay);
     const title = this.last ? sessionTitle(this.lastAgent, null, this.state.sessionTitle || this.state.agentLabel) : "No agent session";
@@ -1425,7 +1520,8 @@ export default class Mentions extends View {
         .child(h_flex().flex_1().min_w(0).items_center().gap(6)
           .when(Boolean(tipText), (e) => e.tooltip(tipText))
           .when(Boolean(iconEl), (e) => e.child(iconEl))
-          .child(label(title).flex_1().text_size(12).font_medium().text_color(this.last ? t.foreground : t.dim)))
+          .child(label(title).flex_1().text_size(12).font_medium().text_color(this.last ? t.foreground : t.dim))
+          .when(Boolean(this.machine()), (e) => e.child(this.remoteBadge(t))))
         .child(switcher)
         .when(overlay, (e) => e.child(h_flex().id("m-close").size(22).flex_none().items_center().justify_center().rounded(6)
           .cursor_pointer().role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
@@ -1528,7 +1624,7 @@ export default class Mentions extends View {
   // What a screen shows when it has nothing to list: the session's problem, or a plain empty note.
   emptyInfo(what, filtered) {
     const st = this.state;
-    if (st.error) return st.problem ?? describeProblem(st.error, home());
+    if (st.error) return st.problem ?? describeProblem(st.error, st.home ?? home());
     if (filtered) return { icon: "search", title: filtered, help: "Clear the filter to see everything." };
     if (st.data) return { icon: what === "files" ? "folder-open" : "image", title: what === "files" ? "Nothing mentioned yet" : "No artifacts yet", help: what === "files" ? "Files and links the agent mentions show up here." : "Images, pages and documents the agent mentions show up here." };
     if (this.last) return { tone: "wait", icon: "refresh-cw", title: "Reading session\u2026", help: "" };
@@ -1823,7 +1919,7 @@ export default class Mentions extends View {
           .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
         .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
-          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) }))
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
     }
     const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
@@ -1903,8 +1999,8 @@ export default class Mentions extends View {
           .on_click((_e, cx) => this.cycleBrowserZoom(cx))
           .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
-        .when(!r.isUrl, (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
-        .when(kind === "markdown" || kind === "text" || kind === "html", (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
+        .when(!r.isUrl && !this.machine(), (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
+        .when((kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
         .child(iconBtn("ext", kind === "html" || kind === "url" ? "external-link" : "app-window", kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal))
         .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx))))
       .when(isLiveWeb && this.bLoading, (el) => el.child(div().absolute().bottom(0).left(0).right(0).h(2).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 700 })));
@@ -1917,7 +2013,7 @@ export default class Mentions extends View {
         .child(div().text_size(12).text_color(t.dim).child("Loading preview…"));
     } else if (st.error) {
       body = v_flex().size_full().items_center().justify_center().bg(t.background)
-        .child(emptyState(t, describePreviewProblem(st.error, r.path ?? "", home()), !r.isUrl && !/no longer on disk/i.test(st.error)
+        .child(emptyState(t, describePreviewProblem(st.error, r.path ?? "", this.state.home ?? home()), !r.isUrl && !/no longer on disk/i.test(st.error)
           ? actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }) : null));
     } else if (kind === "image") {
       const cached = this.cached.get(r.path);
@@ -1973,9 +2069,9 @@ export default class Mentions extends View {
       .child(mono(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.dim).child(d.path)))
       .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step in"]]) :
         h_flex().flex_wrap().items_center().gap(4)
-          .child(actBtn(d.isUrl ? "Open" : "Herdr Files", "enter", d.isUrl ? "external-link" : "folder-tree", "↵"))
+          .child(actBtn(d.isUrl ? "Open" : this.machine() ? "Preview" : "Herdr Files", "enter", d.isUrl ? "external-link" : this.machine() ? "eye" : "folder-tree", "↵"))
           .child(actBtn("Preview", "p", "eye"))
-          .when(!d.isUrl && !d.isImg, (el) => el.child(actBtn("Neovim", "e", "square-pen")))
+          .when(!d.isUrl && !d.isImg && !this.machine(), (el) => el.child(actBtn("Neovim", "e", "square-pen")))
           .when(!d.isUrl, (el) => el.child(actBtn("Default app", "o", "app-window")))
           .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
   }

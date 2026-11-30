@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -818,6 +818,20 @@ check("shortPath keeps ~ and both ends; preview problems read plainly", () => {
   assert.equal(pp("This is a binary file, so there's no text to preview inline.").title, "No text to preview");
   assert.equal(pp("Image preview unavailable.").title, "Can't show this image");
   assert.equal(pp("Couldn't read this file for preview.").title, "Can't preview this file");
+});
+
+check("splitAddress reads the machine off a terminal address; remoteCachePath is stable, per machine and safe", () => {
+  assert.deepEqual(plain(splitAddress("work-herdr/t101")), { machine: "work-herdr", id: "t101" });
+  assert.deepEqual(plain(splitAddress("t17b")), { machine: null, id: "t17b" });
+  assert.deepEqual(plain(splitAddress("m/a/b")), { machine: "m", id: "a/b" }, "only the first / splits");
+  assert.deepEqual(plain(splitAddress("/t1")), { machine: null, id: "/t1" });
+  assert.deepEqual(plain(splitAddress(null)), { machine: null, id: "" });
+  const a = remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/x/My Shot.png");
+  assert.match(a, /^cache\/mentions\/v1-remote\/work-herdr\/[0-9a-f]{8}-My_Shot\.png$/);
+  assert.equal(remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/x/My Shot.png"), a, "same file, same copy");
+  assert.notEqual(remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/y/My Shot.png"), a, "same name elsewhere gets its own copy");
+  assert.notEqual(remoteCachePath("cache/mentions", "v1", "other", "/Users/x/My Shot.png"), a);
+  assert.ok(!remoteCachePath("c", "v", "../m", "/../../etc/passwd").includes(".."+"/"), "no path escapes the cache");
 });
 
 console.log(`\n${passed} checks passed`);

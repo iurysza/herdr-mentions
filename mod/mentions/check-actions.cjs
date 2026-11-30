@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, describeProblem, describePreviewProblem, shortPath };", c);
+    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -30,7 +30,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
-    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", Date,
+    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", appHome: () => "/app", Input: { new: element }, Date,
     Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", ...model,
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
@@ -301,6 +301,48 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     // Preview errors use the same calm face, with the shortened path.
     const r = { path: "/Users/u/gone.md", name: "gone.md", previewKind: "markdown" };
     assert.equal(model.describePreviewProblem("This file is no longer on disk.", r.path, "/Users/u").detail, "~/gone.md");
+  });
+
+  await check("remote files: previews pull a bounded copy through hc on the other Mac, and Open in app opens that copy", async () => {
+    const { mod, launched } = make({ result: { code: 0, stdout: "ok", stderr: "" } });
+    mod.cacheId = "v1";
+    mod.remoteCopies = new Map();
+    mod.state = { machine: "work-herdr", home: "/Users/iury.souza" };
+    const src = "/Users/iury.souza/dev/shot one.png";
+    const copy = await mod.localCopy(src);
+    assert.ok(copy.endsWith("-shot_one.png") && copy.includes("/v1-remote/work-herdr/"), copy);
+    const pull = launched[0];
+    assert.equal(pull.command, "sh");
+    assert.match(pull.args[1], /exec --on "\$1" head -c "\$3" -- "\$2"/);
+    assert.deepEqual(pull.args.slice(3), ["work-herdr", src, String(8 * 1024 * 1024), copy], "literal argv, 8 MB cap");
+    await mod.localCopy(src);
+    assert.equal(launched.length, 1, "copied once");
+    await mod.openDefault(src);
+    assert.deepEqual(launched[1], { command: "/usr/bin/open", args: ["--", copy] });
+    // Enter on a remote file previews it (Herdr Files and Neovim are this Mac's), and no Neovim is offered.
+    let previewed = null;
+    mod.openPreview = (r) => { previewed = r; };
+    const r = { ...row, path: src, isImg: false };
+    assert.equal(mod.act("enter", r, {}), true);
+    assert.equal(previewed, r);
+    assert.equal(mod.act("e", r, {}), false);
+    const t = new Proxy({}, { get: () => "#808080" });
+    const detail = { isHeader: false, isUrl: false, isImg: false, isM: true, kind: "M", name: "a.txt", path: src };
+    const labels = texts(mod.inspector({ detail, cur: row }, t));
+    assert.ok(labels.includes("Preview") && !labels.includes("Neovim") && !labels.includes("Herdr Files"), JSON.stringify(labels));
+    // The header says where the agent runs.
+    assert.ok(texts(mod.remoteBadge(t)).includes("remote: work-herdr"));
+    mod.state = {};
+    assert.equal(mod.remoteBadge(t), null);
+    assert.equal(await mod.localCopy("/x"), "/x", "a local session uses the file itself");
+  });
+
+  await check("a failed remote pull is not cached, so the next look tries again", async () => {
+    const { mod, launched } = make({ result: { code: 1, stdout: "", stderr: "" } });
+    Object.assign(mod, { cacheId: "v1", remoteCopies: new Map(), state: { machine: "work-herdr" } });
+    assert.equal(await mod.localCopy("/gone.png"), null);
+    assert.equal(await mod.localCopy("/gone.png"), null);
+    assert.equal(launched.length, 2);
   });
 
   console.log(`\n${passed} action checks passed`);

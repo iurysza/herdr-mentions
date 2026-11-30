@@ -10,20 +10,21 @@ const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8")
 
 const source = strip("model.js") + "\n" + strip("panel-focus.js") + "\n" + strip("main.js")
   .replace("export default class Mentions", "globalThis.Mentions = class Mentions")
-  + "\nglobalThis.__api = { resolveSession, load };";
+  + "\nglobalThis.__api = { resolveSession, load, sh, machineHome, remoteHomes };";
 
 const HOME = "/Users/u";
 const CWD = "/Users/u/dev/app";
 
-function harness({ info, agentEntry = null, onExec }) {
+function harness({ info, agentEntry = null, onExec, gets = [] }) {
   const ctx = vm.createContext({
     View: class {}, Date, encodeURI,
     home: () => HOME,
     hc: async (args) => {
       assert.equal(args[0], "get");
+      gets.push(args[1]);
       return { code: 0, stdout: JSON.stringify(info), stderr: "" };
     },
-    exec: async (cmd, args) => onExec(cmd, args),
+    exec: async (cmd, args, opts) => onExec(cmd, args, opts),
     agents: () => (agentEntry ? [agentEntry] : []),
   });
   vm.runInContext(source, ctx);
@@ -173,6 +174,61 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
       onExec: () => ({ code: 1, stdout: "", stderr: "" }),
     });
     await assert.rejects(() => resolveSession("t99"), /Unsupported agent in t99/);
+  });
+
+  await check("sh passes { on } only for a linked machine, with literal argv", async () => {
+    const seen = [];
+    const { sh } = harness({ info: {}, onExec: (cmd, args, opts) => { seen.push({ cmd, args, opts }); return { code: 0, stdout: "", stderr: "" }; } });
+    await sh('head -c 1 "$1"', ["/a b"]);
+    await sh('head -c 1 "$1"', ["/a b"], "work-herdr");
+    assert.deepEqual(JSON.parse(JSON.stringify(seen)), [
+      { cmd: "sh", args: ["-c", 'head -c 1 "$1"', "sh", "/a b"] },
+      { cmd: "sh", args: ["-c", 'head -c 1 "$1"', "sh", "/a b"], opts: { on: "work-herdr" } },
+    ]);
+  });
+
+  await check("a remote Pi session resolves and loads on its machine, with that machine's home, asked once", async () => {
+    const RHOME = "/Users/iury.souza", RCWD = `${RHOME}/dev/app`;
+    const file = `${RHOME}/.pi/agent/sessions/--Users-iury.souza-dev-app--/2026-11-20T10-52-28-831Z_633f.jsonl`;
+    const calls = [], gets = [];
+    const header = JSON.stringify({ type: "session", id: "x", timestamp: "2026-11-20T10:52:28.831Z", cwd: RCWD });
+    const msg = JSON.stringify({ type: "message", timestamp: "2026-11-20T10:53:00.000Z", message: { role: "assistant", content: [{ type: "text", text: `See ${RHOME}/dev/app/README.md` }] } });
+    const { resolveSession, load, remoteHomes } = harness({
+      gets,
+      info: { cwd: RCWD, labels: { "pi.session.file": file }, foreground: { pid: 12393, cwd: RCWD, name: "node", argv: ["pi"] }, status: { app: "pi" } },
+      onExec: (cmd, args, opts) => {
+        calls.push({ cmd, script: args?.[1] ?? "", on: opts?.on ?? null });
+        if (cmd === "sh" && args[1].includes('"$HOME"')) return { code: 0, stdout: RHOME, stderr: "" };
+        if (cmd === "sh" && args[1].includes('[ -f "$1" ]') && !args[1].includes("for p")) return { code: 0, stdout: "", stderr: "" };
+        if (cmd === "sh" && args[1].includes("tail -c")) return { code: 0, stdout: header + "\n" + header + "\n" + msg + "\n", stderr: "" };
+        if (cmd === "sh" && args[1].includes("for p")) return { code: 0, stdout: `${RHOME}/dev/app/README.md\0`, stderr: "" };
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    });
+    const s = await resolveSession("work-herdr/t101");
+    assert.deepEqual(gets, ["work-herdr/t101"], "hc get uses the full address");
+    assert.equal(s.on, "work-herdr");
+    assert.equal(s.home, RHOME);
+    assert.equal(s.file, file);
+    await resolveSession("work-herdr/t101");
+    assert.equal(calls.filter((c) => c.script.includes('"$HOME"')).length, 1, "remote home asked once");
+    assert.equal(remoteHomes.get("work-herdr"), RHOME);
+    const loaded = await load(s, "main");
+    assert.equal(loaded.data.home, RHOME, "paths shorten with the remote home");
+    assert.ok(calls.length > 0 && calls.every((c) => c.on === "work-herdr"), JSON.stringify(calls));
+  });
+
+  await check("a local terminal never passes { on }", async () => {
+    const calls = [];
+    const file = `${HOME}/.pi/agent/sessions/x.jsonl`;
+    const { resolveSession } = harness({
+      info: { cwd: CWD, labels: { "pi.session.file": file }, foreground: { pid: 9, argv: ["pi"] } },
+      onExec: (cmd, args, opts) => { calls.push(opts); return { code: 1, stdout: "", stderr: "" }; },
+    });
+    const s = await resolveSession("t17b");
+    assert.equal(s.on, null);
+    assert.equal(s.home, HOME);
+    assert.deepEqual(calls, [], "a labelled local session needs no host call at all");
   });
 
   console.log(`\n${passed} session checks passed`);
