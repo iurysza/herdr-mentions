@@ -7,12 +7,19 @@ const vm = require("node:vm");
 const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8").replace(/^import [^;]*;\r?\n/gm, "").replace(/^export function /gm, "function ");
 const source = strip("panel-focus.js") + strip("main.js").replace("export default class Mentions", "globalThis.Mentions = class Mentions");
 const plain = (x) => JSON.parse(JSON.stringify(x));
+// model.js's pure helpers, as main.js imports them.
+const model = (() => {
+  const c = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
+    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace };", c);
+  return c.m;
+})();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R" };
 
 function element() {
-  const target = { kids: [], child(x) { this.kids.push(x); return el; }, children(xs) { this.kids.push(...xs); return el; }, when(on, fn) { return on ? fn(el) : el; } };
-  const el = new Proxy(target, { get(t, key) { return key in t ? t[key] : () => el; } });
+  const target = { kids: [], ops: {}, child(x) { this.kids.push(x); return el; }, children(xs) { this.kids.push(...xs); return el; }, when(on, fn) { return on ? fn(el) : el; } };
+  const el = new Proxy(target, { get(t, key) { return key in t ? t[key] : (...a) => { t.ops[key] = a[0]; return el; }; } });
   return el;
 }
 const texts = (node) => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(texts);
@@ -24,7 +31,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), Date,
-    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", extractDocExcerpt: () => null,
+    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", ...model,
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
       { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
@@ -168,6 +175,46 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.qlThumbs.get("https://example.com/a"), "cache/web.png");
     assert.equal(made.length, 31, "each made once; a mailto link gets none");
     assert.equal(mod.htmlTitles.size, 30, "every page title read, past the 24 cap");
+  });
+
+  await check("cards fill their box: pictures are cropped to the card shape and laid over it like object-fit cover", async () => {
+    const { mod, launched } = make({ result: { code: 0, stdout: "  pixelWidth: 960\n  pixelHeight: 960\n", stderr: "" } });
+    assert.equal(await mod.coverCrop("/cache/p.png", "top"), true);
+    const sipsCall = launched.find((c) => c.command === "sips");
+    assert.deepEqual(sipsCall.args, ["--resampleWidth", String(model.THUMB_W), "-c", String(model.THUMB_H), String(model.THUMB_W), "--cropOffset", "1", "0", "/cache/p.png", "--out", "/cache/p.png"]);
+    // The drawn picture covers the box (at least as wide and tall), from the top, centred across, in every grid width.
+    for (const w of [300, 420, 619, 700, 1000]) {
+      mod.panelWidth = w;
+      const cols = w >= 880 ? 4 : w >= 620 ? 3 : 2;
+      const real = (w - 20 - (cols - 1) * 8) / cols - 14;
+      for (const bw of [real - 12, real, real + 12]) {
+        const { left, top, w: iw, h: ih } = mod.coverImage("cache/p.png", "top").ops;
+        assert.ok(left <= 0 && left + iw >= bw && top === 0 && ih >= 112, `panel ${w}, box ${bw}: ${JSON.stringify({ left, iw, ih })}`);
+        assert.ok(Math.abs(iw / ih - model.THUMB_W / model.THUMB_H) < 0.02, "no distortion");
+      }
+    }
+    const c = mod.coverImage("cache/p.png", "center").ops;
+    assert.ok(c.top <= 0);
+  });
+
+  await check("text cards draw Plannotator faces: a page, a table, code with its language; PDFs show their page count", () => {
+    const { mod } = make();
+    Object.assign(mod, { qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), pdfPages: new Map(), panelWidth: 420 });
+    const t = new Proxy({}, { get: () => "#808080" });
+    const card = (r, face) => { mod.excerpts.set(r.path, face); return texts(mod.artifactThumb(r, t)); };
+    const md = { path: "/r/plan.md", name: "plan.md", previewKind: "markdown", typeLabel: "Markdown" };
+    assert.deepEqual(card(md, model.textFace("plan.md", "Intro **bold**\n- [x] done\n")), ["plan", "Intro bold", "done"], "untitled Markdown gets its name as title");
+    const csv = { path: "/r/d.csv", name: "d.csv", previewKind: "text", typeLabel: "CSV table" };
+    assert.deepEqual(card(csv, model.textFace("d.csv", "a,b\n1,2\n")), ["a", "b", "1", "2"]);
+    const kt = { path: "/r/M.kt", name: "M.kt", previewKind: "text", typeLabel: "Kotlin" };
+    assert.deepEqual(card(kt, model.textFace("M.kt", "fun main() {}\n")), ["fun main() {}", "Kotlin"]);
+    const pdf = { path: "/r/s.pdf", name: "s.pdf", previewKind: "pdf", typeLabel: "PDF" };
+    assert.equal(mod.cardTypeLabel(pdf), "PDF");
+    mod.pdfPages.set(pdf.path, 3);
+    assert.equal(mod.cardTypeLabel(pdf), "PDF \u00b7 3 pages");
+    mod.pdfPages.set(pdf.path, 1);
+    assert.equal(mod.cardTypeLabel(pdf), "PDF \u00b7 1 page");
+    assert.ok(texts(mod.artifactThumb(pdf, t)).includes("1 page"));
   });
 
   console.log(`\n${passed} action checks passed`);

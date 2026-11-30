@@ -125,7 +125,7 @@ const EXT_MARKDOWN = new Set(["md", "markdown", "mdx"]);
 const TYPE_LABELS = {
   md: "Markdown", markdown: "Markdown", mdx: "MDX",
   html: "HTML page", htm: "HTML page",
-  pdf: "PDF document", txt: "Text", log: "Log", csv: "CSV", xml: "XML", rtf: "RTF", doc: "Word doc", docx: "Word doc",
+  pdf: "PDF", txt: "Text", log: "Log", csv: "CSV table", tsv: "TSV table", xml: "XML", rtf: "RTF", doc: "Word doc", docx: "Word doc",
   png: "PNG image", jpg: "JPEG image", jpeg: "JPEG image", webp: "WebP image", gif: "GIF image", svg: "SVG image", bmp: "BMP image", ico: "Icon", avif: "AVIF image", heic: "HEIC image",
   mp4: "MP4 video", mov: "MOV video", webm: "WebM video", mkv: "MKV video", m4v: "M4V video", avi: "AVI video",
   js: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", jsx: "JSX",
@@ -207,30 +207,153 @@ export function timeBucket(ts, now) {
     : `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 }
 
-// Extract a short heading + body lines from text/markdown for the miniature document card thumbnail.
-export function extractDocExcerpt(text, maxLines = 6) {
-  if (typeof text !== "string" || !text.trim()) return { title: "", lines: [] };
-  const stripped = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
-  const clean = (s) => s
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+// ---- card faces (after Plannotator's Inbox wall, wallFaceText.ts): what a text card draws inside its box ----
+
+// Inline Markdown words without their marks: **bold**, _em_, `code`, [label](url), images gone.
+export function plainInline(text) {
+  return String(text ?? "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[`*_~]+/g, "")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(\*|_)(.+?)\1/g, "$2")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/~~(.+?)~~/g, "$1")
+    .replace(/<[^>]+>/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  let title = "";
-  const lines = [];
-  for (const raw of stripped.split(/\r?\n/)) {
-    const trimmed = raw.trim();
-    if (!trimmed || /^[-=*_]{3,}$/.test(trimmed) || /^```/.test(trimmed)) continue;
-    const isHeading = /^#{1,6}\s+/.test(trimmed);
-    const c = clean(trimmed);
-    if (!c) continue;
-    if (!title && (isHeading || lines.length === 0)) { title = c.slice(0, 64); continue; }
-    lines.push({ text: c.slice(0, 80), heading: isHeading });
-    if (lines.length >= maxLines) break;
+}
+
+// The first blocks of a Markdown (or plain text) file: { kind: "h1" | "h2" | "p" | "li", text, checked? }.
+// Front matter, fences, tables, rules and HTML lines are skipped; a task item keeps checked true/false.
+export function documentBlocks(text, markdown = true, max = 10) {
+  const blocks = [];
+  if (typeof text !== "string") return blocks;
+  let fence = false;
+  const body = markdown ? text.replace(/^\uFEFF/, "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "") : text.replace(/^\uFEFF/, "");
+  for (const raw of body.split(/\r?\n/)) {
+    if (blocks.length >= max) break;
+    const line = raw.trimEnd();
+    if (markdown && /^\s*(```|~~~)/.test(line)) { fence = !fence; continue; }
+    if (fence || line.trim() === "") continue;
+    if (!markdown) { blocks.push({ kind: "p", text: line.trim().slice(0, 160) }); continue; }
+    if (/^\s*\|/.test(line) || /^\s*[-*_=]{3,}\s*$/.test(line) || /^\s*<\/?[a-z!]/i.test(line)) continue;
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      const t = plainInline(heading[2].replace(/\s#+\s*$/, ""));
+      if (t) blocks.push({ kind: heading[1].length === 1 && blocks.length === 0 ? "h1" : "h2", text: t.slice(0, 120) });
+      continue;
+    }
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    if (item) {
+      const task = /^\[([ xX])\]\s*(.*)$/.exec(item[1]);
+      const t = plainInline(task ? task[2] : item[1]);
+      if (t) blocks.push(task ? { kind: "li", text: t.slice(0, 160), checked: task[1] !== " " } : { kind: "li", text: t.slice(0, 160) });
+      continue;
+    }
+    const quote = /^\s*>\s?(.*)$/.exec(line);
+    const t = plainInline(quote ? quote[1] : line);
+    if (t) blocks.push({ kind: "p", text: t.slice(0, 200) });
   }
-  return { title, lines };
+  return blocks;
+}
+
+// The first rows of a CSV or TSV: up to `rows` rows of `cols` cells (quoted cells kept whole), each cell cut short.
+export function tableRows(text, tab = false, rows = 6, cols = 4, cellMax = 24) {
+  const out = [];
+  if (typeof text !== "string") return out;
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    if (out.length >= rows) break;
+    if (line.trim() === "") continue;
+    const cells = [];
+    if (tab) cells.push(...line.split("\t"));
+    else {
+      let cell = "", quoted = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quoted) {
+          if (ch === '"' && line[i + 1] === '"') { cell += '"'; i += 1; }
+          else if (ch === '"') quoted = false;
+          else cell += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ",") { cells.push(cell); cell = ""; }
+        else cell += ch;
+      }
+      cells.push(cell);
+    }
+    out.push(cells.slice(0, cols).map((c) => { const s = c.trim(); return s.length > cellMax ? s.slice(0, cellMax - 1) + "…" : s; }));
+  }
+  return out;
+}
+
+const CODE_LANGUAGES = {
+  ts: "TypeScript", tsx: "TypeScript", mts: "TypeScript", cts: "TypeScript", js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", cjs: "JavaScript",
+  py: "Python", rb: "Ruby", go: "Go", rs: "Rust", java: "Java", kt: "Kotlin", kts: "Kotlin", swift: "Swift", c: "C", h: "C", cpp: "C++", cc: "C++", hpp: "C++",
+  cs: "C#", php: "PHP", sql: "SQL", sh: "Shell", bash: "Shell", zsh: "Shell", json: "JSON", jsonc: "JSON", jsonl: "JSONL", yaml: "YAML", yml: "YAML",
+  toml: "TOML", css: "CSS", scss: "SCSS", xml: "XML", vue: "Vue", svelte: "Svelte", lua: "Lua", dart: "Dart", ex: "Elixir", exs: "Elixir",
+  scala: "Scala", graphql: "GraphQL", gql: "GraphQL", env: "Env", gradle: "Gradle",
+};
+
+// A code file's language name ("TypeScript", "Kotlin"), or "" when the file is not code.
+export const codeLanguage = (name) => CODE_LANGUAGES[extOf(name)] ?? "";
+
+// What a text card draws, from the file's first bytes: a Markdown/text page, a CSV/TSV table or a few code lines.
+export function textFace(name, text) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const ext = extOf(name);
+  if (ext === "csv" || ext === "tsv") {
+    const rows = tableRows(text, ext === "tsv", 6, 4);
+    return rows.length ? { kind: "table", rows } : null;
+  }
+  const lang = codeLanguage(name);
+  if (lang) {
+    const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).slice(0, 8).map((l) => l.replace(/\t/g, "  ").slice(0, 120));
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    return lines.length ? { kind: "code", lang, lines } : null;
+  }
+  const markdown = EXT_MARKDOWN.has(ext);
+  const blocks = documentBlocks(text, markdown, 10);
+  return blocks.length ? { kind: "doc", markdown, blocks } : null;
+}
+
+// A PDF's page count from its bytes (`/Type /Pages … /Count N`, else the `/Type /Page` objects), or null.
+// The dictionary's keys may come in any order, so each `<< … >>` holding /Type /Pages is read for its /Count.
+export function pdfPageCount(bytes) {
+  if (typeof bytes !== "string") return null;
+  let most = 0;
+  for (const d of bytes.matchAll(/<<[^<>]{0,800}>>/g)) {
+    if (!/\/Type\s*\/Pages\b/.test(d[0])) continue;
+    const c = /\/Count\s+(\d+)/.exec(d[0]);
+    if (c) most = Math.max(most, Number(c[1]));
+  }
+  if (most > 0) return most;
+  const pages = bytes.match(/\/Type\s*\/Page\b(?!s)/g)?.length ?? 0;
+  return pages > 0 ? pages : null;
+}
+
+// The card thumbnail's fixed shape: every generated picture is cropped to THUMB_W x THUMB_H.
+// 1.6:1 is the box's shape in a two-column grid; wider boxes crop the bottom (pages keep their top).
+export const THUMB_W = 640, THUMB_H = 400;
+
+// sips arguments that turn a w x h picture into exactly W x H with no distortion: scale until it covers, then crop.
+// anchor "top" keeps the top of a page (sips reads --cropOffset 0 0 as "centre", so the top is offset row 1);
+// "center" keeps the middle (photos).
+export function coverPlan(w, h, W = THUMB_W, H = THUMB_H, anchor = "top") {
+  if (!(w > 0 && h > 0 && W > 0 && H > 0)) return null;
+  const byWidth = w * H <= h * W; // narrower (or equal) than the box: fit the width, crop the height
+  const scaled = byWidth ? { w: W, h: Math.max(H, Math.round(h * W / w)) } : { w: Math.max(W, Math.round(w * H / h)), h: H };
+  const resample = byWidth ? ["--resampleWidth", String(W)] : ["--resampleHeight", String(H)];
+  const crop = ["-c", String(H), String(W)];
+  const offset = anchor === "top" && byWidth && scaled.h > H ? ["--cropOffset", "1", "0"] : [];
+  return { scaled, args: [...resample, ...crop, ...offset] };
+}
+
+// Where a W x H picture sits in a bw x bh box to cover it (CSS object-fit: cover): centred across, top-anchored down
+// (anchor "top") or centred ("center"). The box clips what overflows.
+export function coverRect(bw, bh, W = THUMB_W, H = THUMB_H, anchor = "top") {
+  if (!(bw > 0 && bh > 0 && W > 0 && H > 0)) return { left: 0, top: 0, w: bw, h: bh };
+  const s = Math.max(bw / W, bh / H);
+  const w = Math.ceil(W * s), h = Math.ceil(H * s);
+  return { left: Math.floor((bw - w) / 2), top: anchor === "top" ? 0 : Math.floor((bh - h) / 2), w, h };
 }
 
 export function extractHtmlTitle(text) {

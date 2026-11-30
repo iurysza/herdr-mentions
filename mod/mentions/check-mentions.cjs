@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractDocExcerpt, extractHtmlTitle };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractDocExcerpt, extractHtmlTitle } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -592,7 +592,7 @@ check("artifactCategory, fileTypeLabel, previewKind and editorLanguage classify 
   assert.equal(fileTypeLabel({ path: "/tmp/plan.md" }), "Markdown");
   assert.equal(previewKind({ path: "/tmp/plan.md" }), "markdown");
   assert.equal(artifactCategory({ path: "/tmp/spec.pdf" }), "documents");
-  assert.equal(fileTypeLabel({ path: "/tmp/spec.pdf" }), "PDF document");
+  assert.equal(fileTypeLabel({ path: "/tmp/spec.pdf" }), "PDF");
   assert.equal(previewKind({ path: "/tmp/spec.pdf" }), "pdf");
   assert.equal(artifactCategory({ path: "/tmp/app.tsx" }), "other");
   assert.equal(fileTypeLabel({ path: "/tmp/app.tsx" }), "TSX");
@@ -609,14 +609,89 @@ check("timeBucket groups Today, Yesterday, and short date labels cleanly", () =>
   assert.equal(timeBucket(new Date(2025, 4, 3, 12, 0, 0).getTime(), now), "May 3, 2025");
 });
 
-check("extractDocExcerpt strips frontmatter/markdown and extractHtmlTitle grabs <title> or <h1>", () => {
-  const ex = extractDocExcerpt("---\ntitle: ignored\n---\n\n# Daily Report\n\nAll **four** pieces [fit](https://x.test).\n\n## Next\n- Ship it\n");
-  assert.equal(ex.title, "Daily Report");
-  assert.equal(ex.lines[0].text, "All four pieces fit.");
-  assert.equal(ex.lines[1].text, "Next");
-  assert.equal(ex.lines[1].heading, true);
+check("documentBlocks renders Markdown as a mini page: marks stripped, headings, ticked lists; extractHtmlTitle grabs <title> or <h1>", () => {
+  assert.equal(plainInline("All **four** _pieces_ `fit` [here](https://x.test) ![pic](a.png) ~~gone~~"), "All four pieces fit here gone");
+  const blocks = plain(documentBlocks("---\ntitle: ignored\n---\n\n# Daily Report\n\nAll **four** pieces [fit](https://x.test).\n\n```js\nskip()\n```\n| a | b |\n## Next\n- [x] Ship *it*\n- [ ] Test\n- plain\n> quoted `code`\n---\n"));
+  assert.deepEqual(blocks, [
+    { kind: "h1", text: "Daily Report" },
+    { kind: "p", text: "All four pieces fit." },
+    { kind: "h2", text: "Next" },
+    { kind: "li", text: "Ship it", checked: true },
+    { kind: "li", text: "Test", checked: false },
+    { kind: "li", text: "plain" },
+    { kind: "p", text: "quoted code" },
+  ]);
+  assert.equal(documentBlocks("## Not first-level\n").at(0).kind, "h2", "only a leading # is the page title");
+  assert.deepEqual(plain(documentBlocks("a **b**\n\n c\n", false)), [{ kind: "p", text: "a **b**" }, { kind: "p", text: "c" }], "plain text keeps its marks");
   assert.equal(extractHtmlTitle("<html><head><title>  PR Explainer  </title></head><body><h1>Ignored</h1></body></html>"), "PR Explainer");
   assert.equal(extractHtmlTitle("<html><body><h1>Fallback Heading</h1></body></html>"), "Fallback Heading");
+});
+
+check("tableRows parses CSV (quotes, escaped quotes) and TSV, capped to rows x cols with long cells cut", () => {
+  const rows = plain(tableRows('name,"city, state",note,a,b,c\nAda,"London, UK","said ""hi""",1,2,3\n\nBob,Rio,' + "x".repeat(40) + "\n", false, 5, 4));
+  assert.deepEqual(rows[0], ["name", "city, state", "note", "a"]);
+  assert.deepEqual(rows[1], ["Ada", "London, UK", 'said "hi"', "1"]);
+  assert.equal(rows.length, 3, "blank lines skipped");
+  assert.equal(rows[2][2].length, 24);
+  assert.ok(rows[2][2].endsWith("\u2026"));
+  assert.deepEqual(plain(tableRows("a\tb\n1\t2", true)), [["a", "b"], ["1", "2"]]);
+  assert.equal(tableRows(Array.from({ length: 20 }, (_, i) => `r${i},x`).join("\n"), false, 5).length, 5);
+});
+
+check("codeLanguage and textFace pick the card face; type labels read like Plannotator's", () => {
+  assert.equal(codeLanguage("/a/b.ts"), "TypeScript");
+  assert.equal(codeLanguage("Main.kt"), "Kotlin");
+  assert.equal(codeLanguage("x.py"), "Python");
+  assert.equal(codeLanguage("build.gradle.kts"), "Kotlin");
+  assert.equal(codeLanguage("notes.md"), "");
+  assert.equal(codeLanguage("data.csv"), "");
+  const code = plain(textFace("a.kt", "package x\n\tfun main() {}\n" + "\n".repeat(3) + Array.from({ length: 20 }, (_, i) => `val v${i} = ${i}`).join("\n")));
+  assert.equal(code.kind, "code");
+  assert.equal(code.lang, "Kotlin");
+  assert.equal(code.lines.length, 8);
+  assert.equal(code.lines[1], "  fun main() {}", "tabs become two spaces");
+  assert.equal(textFace("t.csv", "a,b\n1,2").kind, "table");
+  assert.equal(textFace("t.tsv", "a\tb").rows[0][1], "b");
+  const doc = textFace("plan.md", "# Plan\n- [ ] one");
+  assert.equal(doc.kind, "doc");
+  assert.equal(doc.markdown, true);
+  assert.equal(textFace("a.md", "   \n"), null);
+  assert.equal(fileTypeLabel({ path: "/x/a.csv" }), "CSV table");
+  assert.equal(fileTypeLabel({ path: "/x/a.ts" }), "TypeScript");
+  assert.equal(fileTypeLabel({ path: "/x/a.md" }), "Markdown");
+  assert.equal(fileTypeLabel({ path: "/x/a.png" }), "PNG image");
+  assert.equal(fileTypeLabel({ path: "/x/a.html" }), "HTML page");
+  assert.equal(fileTypeLabel({ path: "/x/a.pdf" }), "PDF");
+});
+
+check("pdfPageCount reads /Type /Pages /Count in any key order, else counts /Type /Page", () => {
+  assert.equal(pdfPageCount("1 0 obj << /Kids [3 0 R] /Count 3 /Type /Pages >> endobj << /Type /Pages /Count 1 >>"), 3);
+  assert.equal(pdfPageCount("<< /Type /Page >> << /Type /Page /Parent 2 0 R >>"), 2);
+  assert.equal(pdfPageCount("not a pdf"), null);
+});
+
+check("coverPlan crops any picture to exactly the card shape with no distortion, top kept for pages", () => {
+  assert.ok(THUMB_W / THUMB_H > 1.4 && THUMB_W / THUMB_H < 2.2, "a wide card shape");
+  const sq = plain(coverPlan(960, 960));
+  assert.deepEqual(sq.scaled, { w: THUMB_W, h: THUMB_W }, "a square scales to the width");
+  assert.deepEqual(sq.args, ["--resampleWidth", String(THUMB_W), "-c", String(THUMB_H), String(THUMB_W), "--cropOffset", "1", "0"]);
+  assert.ok(!plain(coverPlan(960, 960, THUMB_W, THUMB_H, "center")).args.includes("--cropOffset"), "photos crop centred");
+  const wide = plain(coverPlan(2000, 500));
+  assert.deepEqual(wide.args, ["--resampleHeight", String(THUMB_H), "-c", String(THUMB_H), String(THUMB_W)]);
+  for (const [w, h] of [[480, 480], [1200, 2400], [3000, 400], [THUMB_W, THUMB_H]]) {
+    const p = coverPlan(w, h);
+    assert.ok(p.scaled.w >= THUMB_W && p.scaled.h >= THUMB_H, `${w}x${h} covers`);
+    assert.ok(Math.abs(p.scaled.w / p.scaled.h - w / h) < 0.01 * (w / h), `${w}x${h} keeps its aspect`);
+  }
+  assert.equal(coverPlan(0, 10), null);
+  // A wider box than the picture: drawn wider, cropped at the bottom, never above the top.
+  const r = plain(coverRect(400, 112));
+  assert.equal(r.w >= 400 && r.h >= 112, true);
+  assert.equal(r.top, 0);
+  assert.equal(Math.abs(r.w / r.h - THUMB_W / THUMB_H) < 0.02, true);
+  const tall = plain(coverRect(120, 112, THUMB_W, THUMB_H, "center"));
+  assert.ok(tall.h >= 112 && tall.h <= 113);
+  assert.ok(tall.left < 0 && tall.w >= 120);
 });
 
 check("buildArtifacts counts categories, filters by category and search, groups by day, and supports flat stepKey", () => {

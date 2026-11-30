@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, baseName, buildView, claudeProjectDir, clock, cursorProjectDir, detectAgent, editorLanguage, extractDocExcerpt, extractFlag, extractHtmlTitle, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 const sh = (script, args = []) => exec("sh", ["-c", script, "sh", ...args]);
@@ -343,7 +343,8 @@ const programIcon = (p, size, color) => {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 };
-const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org)$/i;
+const THUMB_BOX_H = 112;
+const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|tsv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org)$/i;
 
 function makeReadonlyEditor(name, text, t) {
   const lang = editorLanguage(name);
@@ -464,6 +465,7 @@ export default class Mentions extends View {
     this.excerpts = new Map();
     this.htmlTitles = new Map();
     this.qlThumbs = new Map();
+    this.pdfPages = new Map();
     this.previewItem = null;
     this.previewState = null;
     this.previewSeq = 0;
@@ -664,14 +666,44 @@ export default class Mentions extends View {
     });
   }
 
-  async generateQuickLook(src, size = 480) {
+  // QuickLook's picture of a file. With `fill`, it is cropped to the card's THUMB_W x THUMB_H shape (top kept), so
+  // the card draws it edge to edge; the large preview asks for the whole picture.
+  async generateQuickLook(src, size = 480, fill = false) {
     const dir = `${appHome()}/${CACHE}`;
     const tmp = `${dir}/${this.cacheId}-ql`;
     const destName = `${this.cacheId}-ql-${++this.cacheSerial}.png`;
     const out = await sh(`mkdir -p "$1" && qlmanage -t -s "$4" -o "$1" "$2" >/dev/null 2>&1
       bn=$(basename "$2")
       if [ -f "$1/$bn.png" ]; then mv -f "$1/$bn.png" "$3" && printf ok; fi`, [tmp, src, `${dir}/${destName}`, String(size)]);
-    return out.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
+    if (out.stdout.trim() !== "ok") return null;
+    if (fill && !(await this.coverCrop(`${dir}/${destName}`, "top"))) return null;
+    return `${CACHE}/${destName}`;
+  }
+
+  // Crop a picture in place to exactly THUMB_W x THUMB_H with no distortion (scale to cover, then crop).
+  async coverCrop(file, anchor = "top") {
+    const dims = await sh('sips -g pixelWidth -g pixelHeight "$1" 2>/dev/null', [file]);
+    const w = Number(/pixelWidth:\s*(\d+)/.exec(dims.stdout)?.[1]), h = Number(/pixelHeight:\s*(\d+)/.exec(dims.stdout)?.[1]);
+    const plan = coverPlan(w, h, THUMB_W, THUMB_H, anchor);
+    if (!plan) return false;
+    const res = await exec("sips", [...plan.args, file, "--out", file], { timeout: 15000 });
+    return res.code === 0;
+  }
+
+  // An image's card picture: a centred THUMB_W x THUMB_H cover crop beside the original (which the preview keeps).
+  async generateImageCover(src) {
+    if (/\.svg$/i.test(src)) return null; // sips can't read SVG; the card keeps the whole picture
+    const dir = `${appHome()}/${CACHE}`;
+    const destName = `${this.cacheId}-cover-${++this.cacheSerial}.png`;
+    const out = await sh('mkdir -p "$1" && [ -f "$2" ] && sips -s format png "$2" --out "$3" >/dev/null 2>&1 && printf ok', [dir, src, `${dir}/${destName}`]);
+    if (out.stdout.trim() !== "ok" || !(await this.coverCrop(`${dir}/${destName}`, "center"))) return null;
+    return `${CACHE}/${destName}`;
+  }
+
+  // A PDF's page count from its first 4 MB, or null. The shell keeps only the page dictionaries, so little crosses over.
+  async readPdfPages(src) {
+    const res = await sh(`head -c 4194304 "$1" 2>/dev/null | LC_ALL=C tr -c '[:print:]\\n' ' ' | LC_ALL=C grep -oE '<<[^<>]*>>' | LC_ALL=C grep -E '/Type ?/Page' | head -n 5000; true`, [src]).catch(() => null);
+    return res?.code === 0 ? pdfPageCount(res.stdout) : null;
   }
 
   // A web link's card picture, from a one-off headless Chrome (browserd.mjs --shot); null when the link doesn't answer.
@@ -680,7 +712,8 @@ export default class Mentions extends View {
     const dir = `${appHome()}/${CACHE}`;
     await sh('mkdir -p "$1"', [dir]);
     const node = await resolveNodeBin();
-    const res = await exec(node, [`${appHome()}/${MOD}/browserd.mjs`, "--shot", "--url", url, "--out", `${dir}/${destName}`, "--size", String(size)], { timeout: 30000 });
+    const res = await exec(node, [`${appHome()}/${MOD}/browserd.mjs`, "--shot", "--url", url, "--out", `${dir}/${destName}`,
+      "--width", String(THUMB_W), "--height", String(THUMB_H)], { timeout: 30000 });
     return res.code === 0 && res.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
   }
 
@@ -693,6 +726,11 @@ export default class Mentions extends View {
         continue;
       }
       if (!r.path) continue;
+      if (r.previewKind === "image" && !this.qlThumbs.has(r.path)) {
+        if (qlTodo.length < 12) qlTodo.push(r);
+        continue;
+      }
+      if (r.previewKind === "pdf" && !this.pdfPages.has(r.path) && textTodo.length < 24) textTodo.push(r);
       if ((r.previewKind === "markdown" || r.previewKind === "text") && TEXT_CARD_RE.test(r.path) && !this.excerpts.has(r.path)) {
         if (textTodo.length < 24) textTodo.push(r);
       } else if (r.previewKind === "html" && !this.htmlTitles.has(r.path)) {
@@ -708,7 +746,11 @@ export default class Mentions extends View {
         try {
           for (const r of textTodo) {
             if (this.closed) break;
-            if (r.previewKind === "html") {
+            if (r.previewKind === "pdf") {
+              if (this.pdfPages.has(r.path)) continue;
+              this.pdfPages.set(r.path, null); // tried once
+              this.pdfPages.set(r.path, await this.readPdfPages(r.path).catch(() => null));
+            } else if (r.previewKind === "html") {
               if (this.htmlTitles.has(r.path)) continue;
               this.htmlTitles.set(r.path, ""); // tried once, even if the read fails
               const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path]).catch(() => null);
@@ -716,8 +758,8 @@ export default class Mentions extends View {
             } else {
               if (this.excerpts.has(r.path)) continue;
               this.excerpts.set(r.path, null); // tried once, even if the read fails
-              const res = await sh('head -c 4096 "$1" 2>/dev/null', [r.path]).catch(() => null);
-              try { if (res?.code === 0) this.excerpts.set(r.path, extractDocExcerpt(res.stdout)); } catch { /* keep null */ }
+              const res = await sh('head -c 6144 "$1" 2>/dev/null', [r.path]).catch(() => null);
+              try { if (res?.code === 0) this.excerpts.set(r.path, textFace(r.name || r.path, res.stdout)); } catch { /* keep null */ }
             }
           }
           if (!this.closed) cx.notify();
@@ -736,7 +778,9 @@ export default class Mentions extends View {
             const key = r.previewKind === "url" ? r.url : r.path;
             if (this.qlThumbs.has(key)) continue;
             this.qlThumbs.set(key, null); // tried once, even if making it fails
-            const rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url, 480) : this.generateQuickLook(r.path, 480)).catch(() => null);
+            const rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url)
+              : r.previewKind === "image" ? this.generateImageCover(r.path)
+              : this.generateQuickLook(r.path, 960, true)).catch(() => null);
             this.qlThumbs.set(key, rel);
             if (!this.closed) cx.notify();
           }
@@ -1473,11 +1517,34 @@ export default class Mentions extends View {
       }));
   }
 
+  // The thumbnail box's width, from the grid's own sums (grid px 10, gap 8, card p 6 + border 1).
+  thumbBoxWidth() {
+    const w = Math.max(240, this.panelWidth || 420);
+    const cols = w >= 880 ? 4 : w >= 620 ? 3 : 2;
+    return Math.max(80, Math.floor((w - 20 - (cols - 1) * 8) / cols) - 14);
+  }
+
+  // A picture laid over the whole box like CSS object-fit: cover (top kept for pages, centred for photos).
+  coverImage(path, anchor = "top") {
+    // panelWidth only moves in 24 px steps, so the box may be ~12 px wider or narrower than measured: draw 20 px
+    // past each side (the box clips it), so no bar ever shows.
+    const rc = coverRect(this.thumbBoxWidth() + 40, THUMB_BOX_H, THUMB_W, THUMB_H, anchor);
+    return image(path).absolute().left(rc.left - 20).top(rc.top).w(rc.w).h(rc.h);
+  }
+
+  // The type under a card's name; a PDF adds its page count once read.
+  cardTypeLabel(r) {
+    const pages = r.previewKind === "pdf" ? this.pdfPages?.get(r.path) : null;
+    return pages ? `PDF · ${pages} ${pages === 1 ? "page" : "pages"}` : r.typeLabel;
+  }
+
   artifactThumb(r, t) {
     const kind = r.previewKind;
-    const box = h_flex().relative().flex_none().h(112).w_full().min_w(0).items_center().justify_center().overflow_hidden()
+    const box = h_flex().relative().flex_none().h(THUMB_BOX_H).w_full().min_w(0).items_center().justify_center().overflow_hidden()
       .rounded(6).border_1().border_color(alpha(t.foreground, "10")).bg(t.background);
     if (kind === "image") {
+      const cover = this.qlThumbs.get(r.path);
+      if (cover) return box.child(this.coverImage(cover, "center"));
       const cached = this.cached.get(r.path);
       return box.child(cached
         ? image(cached).size_full()
@@ -1487,7 +1554,7 @@ export default class Mentions extends View {
       const ql = this.qlThumbs.get(r.path);
       if (ql) {
         return box
-          .child(image(ql).size_full())
+          .child(this.coverImage(ql, "top"))
           .when(kind === "video", (el) => el.child(h_flex().absolute().size(30).items_center().justify_center().rounded(15)
             .bg(alpha("#000000", "99")).border_1().border_color(alpha("#ffffff", "40"))
             .child(svg(`${MOD}/icons/play.svg`).size(13).text_color("#ffffff"))));
@@ -1508,14 +1575,19 @@ export default class Mentions extends View {
             .child(div().text_size(11).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(htmlTitle))
             .child(div().text_size(9).text_color(t.dim).child("HTML page"))));
       }
-      return box.child(v_flex().w("74%").h_full().mt(10).px(8).pt(8).gap(4).rounded(4).bg(t.raised)
-        .border_1().border_color(alpha(t.foreground, "12")).items_center().justify_center()
-        .child(svg(`${MOD}/icons/file-text.svg`).size(20).text_color(t.ansi1))
-        .child(mono(div().text_size(10).font_semibold().text_color(t.dim).child("PDF"))));
+      // PDF without a picture: a page card with its mark, name and page count (Plannotator's PdfPage).
+      const pages = this.pdfPages?.get(r.path);
+      return box.items_end().child(v_flex().w("72%").h(THUMB_BOX_H - 10).px(10).pt(10).gap(5).overflow_hidden()
+        .rounded_t(4).bg(t.raised).border_1().border_color(alpha(t.foreground, "12"))
+        .child(h_flex().gap(4).items_center()
+          .child(svg(`${MOD}/icons/file-text.svg`).size(11).flex_none().text_color(t.ansi1))
+          .child(mono(div().text_size(9).font_semibold().text_color(t.ansi1).child("PDF"))))
+        .child(div().text_size(11).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(r.name.replace(/\.pdf$/i, "")))
+        .when(Boolean(pages), (el) => el.child(div().text_size(9).text_color(t.dim).child(`${pages} ${pages === 1 ? "page" : "pages"}`))));
     }
     if (kind === "url") {
       const shot = this.qlThumbs.get(r.url);
-      if (shot) return box.child(image(shot).size_full());
+      if (shot) return box.child(this.coverImage(shot, "top"));
       const host = (/^https?:\/\/([^/?#]+)/.exec(r.url ?? "")?.[1]) || r.name;
       return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
         .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))
@@ -1525,20 +1597,66 @@ export default class Mentions extends View {
           .child(label(r.name).text_size(11).font_medium().text_color(alpha(t.foreground, "e6")))
           .when(Boolean(r.dir), (el) => el.child(mono(label(r.dir).text_size(9).text_color(t.dim))))));
     }
-    // Markdown / text / code: Plannotator-style miniature paper sheet excerpt.
-    const ex = this.excerpts.get(r.path);
-    if (ex && (ex.title || ex.lines.length)) {
-      return box.items_end().justify_center().child(v_flex().w("78%").h(102).px(8).pt(7).pb(4).gap(3).overflow_hidden()
-        .rounded(4).bg(t.raised).border_1().border_color(alpha(t.foreground, "12"))
-        .when(Boolean(ex.title), (el) => el.child(div().text_size(9).font_semibold().text_color(alpha(t.foreground, "e6")).truncate().child(ex.title)))
-        .children(ex.lines.slice(0, 6).map((ln) => div().text_size(8).truncate()
-          .text_color(ln.heading ? alpha(t.foreground, "bf") : t.dim)
-          .when(ln.heading, (e) => e.font_medium())
-          .child(ln.text))));
-    }
+    const face = this.excerpts.get(r.path);
+    if (face?.kind === "doc") return box.items_stretch().justify_start().child(this.docFace(r, face, t));
+    if (face?.kind === "table") return box.items_stretch().justify_start().child(this.tableFace(face, t));
+    if (face?.kind === "code") return box.items_stretch().justify_start().child(this.codeFace(face, t));
     return box.child(v_flex().items_center().gap(5)
       .child(svg(`${MOD}/icons/${r.category === "documents" ? "file-text" : "file"}.svg`).size(20).text_color(t.dim))
       .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+  }
+
+  // Markdown or text as a small rendered page: title, headings, paragraphs and (ticked) list items.
+  docFace(r, face, t) {
+    const blocks = face.blocks;
+    const titled = blocks[0]?.kind === "h1";
+    const title = !titled && face.markdown ? r.name.replace(/\.[^.]+$/, "") : null;
+    const tick = (checked) => h_flex().flex_none().size(7).mt(2).items_center().justify_center().rounded(2).border_1()
+      .border_color(checked ? t.accent : alpha(t.foreground, "40")).when(checked, (el) => el.bg(t.accent));
+    const line = (b) => {
+      if (b.kind === "h1") return div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(b.text);
+      if (b.kind === "h2") return div().mt(1).text_size(9).font_semibold().text_color(alpha(t.foreground, "d9")).truncate().child(b.text);
+      if (b.kind === "li") {
+        return h_flex().items_start().gap(4).min_w(0)
+          .child(b.checked === undefined ? div().flex_none().size(3).mt(3).ml(1).rounded(2).bg(alpha(t.foreground, "80")) : tick(b.checked))
+          .child(div().flex_1().min_w(0).text_size(8).text_color(b.checked ? t.dim : alpha(t.foreground, "b3")).truncate().child(b.text));
+      }
+      const p = div().text_size(8).text_color(alpha(t.foreground, "99")).whitespace_normal().max_h(22).overflow_hidden().child(b.text);
+      return face.markdown ? p : mono(p.whitespace_nowrap().truncate());
+    };
+    return v_flex().size_full().min_w(0).px(10).pt(8).pb(4).gap(3).overflow_hidden().bg(t.raised)
+      .when(Boolean(title), (el) => el.child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(title)))
+      .children(blocks.slice(0, 8).map(line));
+  }
+
+  // CSV/TSV as a small table: a header row and the first rows, cells cut short.
+  tableFace(face, t) {
+    const cols = Math.max(1, ...face.rows.map((row) => row.length));
+    const numeric = (s) => /^[-+$€£]?\d[\d,.\s]*%?$/.test(s);
+    return v_flex().size_full().min_w(0).overflow_hidden().bg(t.raised)
+      .children(face.rows.slice(0, 6).map((row, ri) => h_flex().w_full().min_w(0).h(17).flex_none().items_center()
+        .border_b(1).border_color(alpha(t.foreground, ri === 0 ? "1c" : "0c"))
+        .when(ri === 0, (el) => el.bg(alpha(t.foreground, "0a")))
+        .children(Array.from({ length: cols }, (_, ci) => {
+          const s = row[ci] ?? "";
+          return div().flex_1().min_w(0).px(5).h_full().flex().items_center()
+            .when(ci > 0, (el) => el.border_l(1).border_color(alpha(t.foreground, "0c")))
+            .child(div().min_w(0).w_full().truncate().text_size(8)
+              .when(ri === 0, (el) => el.font_semibold().text_color(alpha(t.foreground, "d9")))
+              .when(ri > 0, (el) => el.text_color(alpha(t.foreground, "a6")))
+              .when(ri > 0 && numeric(s), (el) => mono(el.text_right()))
+              .child(s));
+        }))));
+  }
+
+  // Code: the first lines in monospace on the code background, with its language in a small tag.
+  codeFace(face, t) {
+    return div().relative().size_full().min_w(0).overflow_hidden().bg(alpha(t.foreground, "06"))
+      .child(mono(v_flex().size_full().min_w(0).px(8).pt(7).gap(1)
+        .children(face.lines.slice(0, 8).map((ln) => div().h(11).min_w(0).whitespace_nowrap().overflow_hidden()
+          .text_size(8).text_color(alpha(t.foreground, "b3")).child(ln || " ")))))
+      .child(div().absolute().right(5).bottom(5).px(5).py(1).rounded(4).bg(t.raised).border_1().border_color(alpha(t.foreground, "14"))
+        .text_size(8).font_medium().text_color(t.dim).child(face.lang));
   }
 
   artifactCard(r, v, t) {
@@ -1553,7 +1671,7 @@ export default class Mentions extends View {
       .child(v_flex().min_w(0).gap(1).px(2)
         .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
         .child(h_flex().items_center().gap(6)
-          .child(label(r.typeLabel).flex_1().text_size(11).text_color(t.dim))
+          .child(label(this.cardTypeLabel(r)).flex_1().text_size(11).text_color(t.dim))
           .child(mono(div().flex_none().text_size(10).text_color(alpha(t.foreground, "66")).child(r.age)))));
   }
 
