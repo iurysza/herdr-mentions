@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress };", c);
+    + "\nglobalThis.m = { AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -40,7 +40,8 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
     run: (...args) => calls.push(plain(args)),
     exec: (command, args) => {
       launched.push({ command, args: plain(args) });
-      return error ? Promise.reject(error) : Promise.resolve(result);
+      if (error) return Promise.reject(error);
+      return Promise.resolve(typeof result === "function" ? result(command, args) : result);
     },
     notify: (n) => notices.push(plain(n)),
   });
@@ -343,6 +344,76 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(await mod.localCopy("/gone.png"), null);
     assert.equal(await mod.localCopy("/gone.png"), null);
     assert.equal(launched.length, 2);
+  });
+
+  await check("Artifacts cards show hover Plannotator button for docs/pages/links (hidden on images/external) and launch inside embedded browser", async () => {
+    const { mod, launched } = make({
+      result: (cmd, args) => {
+        if (args.includes("start")) {
+          return { code: 0, stdout: JSON.stringify({ ok: true, id: "p1", pid: 4242, url: "http://localhost:55123", stateFile: "/tmp/p1.json" }), stderr: "" };
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      },
+    });
+    const t = new Proxy({}, { get: () => "#808080" });
+    Object.assign(mod, {
+      externalDomains: ["github.com"],
+      excerpts: new Map(),
+      htmlTitles: new Map(),
+      qlThumbs: new Map(),
+      pdfPages: new Map(),
+      cached: new Map(),
+      state: { terminal: "t7", agent: "pi", title: "Pi", cwd: "/tmp" },
+      ui: { view: "artifacts", selId: null, selFile: null },
+      previewSeq: 0,
+      bNav: { url: "", title: "", canBack: false, canForward: false },
+      bZoom: 1,
+      bFrames: [],
+      bIncoming: null,
+      bError: "",
+      bStatus: "",
+      bLoading: false,
+    });
+
+    const hasBtn = (node, targetId) => {
+      if (!node || typeof node !== "object") return false;
+      if (node.ops?.id === targetId) return true;
+      return (node.kids || []).some((c) => hasBtn(c, targetId));
+    };
+
+    const docCard = { id: "doc1", name: "spec.md", path: "/tmp/spec.md", previewKind: "markdown", age: "1m" };
+    const imgCard = { id: "img1", name: "shot.png", path: "/tmp/shot.png", previewKind: "image", age: "1m" };
+    const extCard = { id: "ext1", name: "github.com", isUrl: true, url: "https://github.com/o/r", previewKind: "url", age: "1m" };
+
+    mod.hoverCard = "doc1";
+    assert.ok(hasBtn(mod.artifactCard(docCard, { selId: null }, t), "m-art-ann-doc1"), "doc card shows Plannotator button on hover");
+    mod.hoverCard = "img1";
+    assert.ok(!hasBtn(mod.artifactCard(imgCard, { selId: "img1" }, t), "m-art-ann-img1"), "image card hides Plannotator button");
+    mod.hoverCard = "ext1";
+    assert.ok(!hasBtn(mod.artifactCard(extCard, { selId: "ext1" }, t), "m-art-ann-ext1"), "sign-in external URL hides Plannotator button");
+
+    let openedUrl = null;
+    mod.browserOpen = (u) => { openedUrl = u; };
+    mod.browserPause = () => {};
+    const tasks = [];
+    const cx = {
+      notify() {},
+      spawn(fn) { tasks.push(fn(cx)); },
+      timer: { after() {} },
+    };
+    mod.openPlannotator(docCard, cx);
+    await Promise.all(tasks);
+
+    assert.equal(openedUrl, "http://localhost:55123", "opens Plannotator loopback URL in embedded browser");
+    const startCall = launched.find((c) => c.args.includes("start"));
+    assert.ok(startCall, "invokes plannotator-session.mjs start");
+    assert.ok(startCall.args.includes("--terminal") && startCall.args.includes("t7"), "binds to active agent terminal");
+
+    // Closing preview stops the background Plannotator process.
+    mod.closePreview(cx);
+    await new Promise((r) => setTimeout(r, 20));
+    const stopCall = launched.find((c) => c.args.includes("stop"));
+    assert.ok(stopCall && stopCall.args.includes("/tmp/p1.json"), "stops Plannotator on Back/close");
   });
 
   console.log(`\n${passed} action checks passed`);

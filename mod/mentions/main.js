@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -697,6 +697,23 @@ export default class Mentions extends View {
     return Boolean(r?.isUrl) && opensExternally(r.url, this.externalDomains);
   }
 
+  canAnnotate(r) {
+    return canAnnotateInPlannotator(r, this.externalDomains);
+  }
+
+  stopPlannotator(p) {
+    if (!p || p.detached || p.stopped) return;
+    p.stopped = true;
+    if (!p.stateFile && !p.pid) return;
+    resolveNodeBin().then((node) => {
+      const script = `${appHome()}/${MOD}/plannotator-session.mjs`;
+      const args = [script, "stop"];
+      if (p.stateFile) args.push("--state", p.stateFile);
+      if (p.pid) args.push("--pid", String(p.pid));
+      return exec(node, args, { timeout: 5000 });
+    }).catch(() => {});
+  }
+
   openExternally(url) {
     if (!/^https?:\/\//i.test(url ?? "")) return null;
     return exec("/usr/bin/open", [url])
@@ -709,6 +726,7 @@ export default class Mentions extends View {
   }
 
   releasePreviewState() {
+    if (this.previewState?.plannotator) this.stopPlannotator(this.previewState.plannotator);
     try { this.previewState?.editor?.release(); } catch { /* ignore */ }
   }
 
@@ -1492,6 +1510,101 @@ export default class Mentions extends View {
     });
   }
 
+  openPlannotator(r, cx) {
+    if (!r || r.isHeader || !this.canAnnotate(r)) return;
+    this.bPausedForHide = false;
+    this.ui = pickRow(r, this.ui);
+    const seq = ++this.previewSeq;
+    const terminal = this.state.terminal || this.last || "";
+    const agentTitle = this.state.title || AGENTS[this.state.agent]?.label || "agent";
+    this.releasePreviewState();
+    this.previewItem = r;
+    const plannotator = { id: null, pid: null, url: null, stateFile: null, terminal, agentTitle, detached: false, stopped: false };
+    this.previewState = { loading: true, kind: "plannotator", mode: "preview", plannotator, text: null, editor: null, error: null };
+    this.browserFocus?.focus();
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        let target = r.isUrl ? r.url : r.path;
+        if (!r.isUrl && this.machine()) {
+          target = await this.localCopy(r.path);
+          if (this.closed || this.previewSeq !== seq) return;
+          if (!target) {
+            this.previewState = { ...this.previewState, loading: false, error: "This file is no longer on disk." };
+            cx.notify();
+            return;
+          }
+        }
+        const node = await resolveNodeBin();
+        if (this.closed || this.previewSeq !== seq) return;
+        const script = `${appHome()}/${MOD}/plannotator-session.mjs`;
+        const cliArgs = [script, "start", "--app-home", appHome(), "--target", target, "--title", r.name];
+        if (terminal) cliArgs.push("--terminal", terminal);
+        if (!this.machine() && this.state.cwd) cliArgs.push("--cwd", this.state.cwd);
+        const res = await exec(node, cliArgs, { timeout: 15000 });
+        let data = null;
+        try { data = res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null; } catch { /* handled below */ }
+        if (this.closed || this.previewSeq !== seq) {
+          if (data?.stateFile || data?.pid) this.stopPlannotator({ stateFile: data.stateFile, pid: data.pid, detached: false, stopped: false });
+          return;
+        }
+        if (res.code !== 0 || !data?.ok || !data.url) {
+          const errMsg = data?.error || res.stderr?.trim() || `Plannotator failed (exit ${res.code}).`;
+          this.previewState = { ...this.previewState, loading: false, error: errMsg };
+          cx.notify();
+          return;
+        }
+        Object.assign(plannotator, { id: data.id, pid: data.pid, url: data.url, stateFile: data.stateFile });
+        this.previewState = { ...this.previewState, loading: false, plannotator };
+        this.browserOpen(data.url, cx);
+        this.pollPlannotator(seq, data.stateFile, agentTitle, r.name, cx);
+      } catch (err) {
+        if (this.closed || this.previewSeq !== seq) return;
+        this.previewState = { ...this.previewState, loading: false, error: String(err?.message ?? err) };
+        cx.notify();
+      }
+    });
+  }
+
+  pollPlannotator(seq, stateFile, agentTitle, fileName, cx) {
+    if (!stateFile) return;
+    const tick = () => {
+      if (this.closed || this.previewSeq !== seq || this.previewState?.kind !== "plannotator") return;
+      cx.spawn(async (cx) => {
+        const raw = await readTextFile(stateFile).catch(() => null);
+        if (this.closed || this.previewSeq !== seq || this.previewState?.kind !== "plannotator") return;
+        if (raw) {
+          let st = null;
+          try { st = JSON.parse(raw); } catch { /* ignore */ }
+          if (st?.status === "done") {
+            if (this.previewState?.plannotator) this.previewState.plannotator.stopped = true;
+            sh('rm -f "$1"', [stateFile]).catch(() => {});
+            if (st.shouldSend) {
+              if (st.sent) notify({ title: "Annotations sent", body: `Delivered feedback on ${fileName} to ${agentTitle}`, level: "success" });
+              else if (!st.terminal) notify({ title: "Annotations finished", body: "No connected agent terminal to receive feedback.", level: "warning" });
+              else notify({ title: "Couldn't deliver annotations", body: st.sendError || "hc send failed", level: "error" });
+            } else if (st.decision === "approved") {
+              notify({ title: "Approved in Plannotator", body: fileName, level: "info" });
+            }
+            this.closePreview(cx);
+            return;
+          }
+          if (st?.status === "error") {
+            if (this.previewState?.plannotator) this.previewState.plannotator.stopped = true;
+            sh('rm -f "$1"', [stateFile]).catch(() => {});
+            this.browserPause();
+            this.previewState = { ...this.previewState, loading: false, error: st.error || "Plannotator exited with an error." };
+            cx.notify();
+            return;
+          }
+        }
+        cx.timer.after(600, () => tick());
+      });
+    };
+    cx.timer.after(600, () => tick());
+  }
+
   closePreview(cx) {
     ++this.previewSeq;
     this.bPausedForHide = false;
@@ -1545,6 +1658,7 @@ export default class Mentions extends View {
       else if (this.machine()) this.openPreview(r, cx); // Herdr Files shows this Mac only
       else this.openInFiles(r.path);
     } else if (key === "p") this.openPreview(r, cx);
+    else if (key === "a" && this.canAnnotate(r)) this.openPlannotator(r, cx);
     else if (key === "e" && !r.isUrl && !r.isImg && !this.machine()) this.nvim(r); // Neovim opens on this Mac only
     else if (key === "o" && !r.isUrl) this.openDefault(r.path);
     else if (key === "y") {
@@ -1960,22 +2074,38 @@ export default class Mentions extends View {
     const selected = v.selId === r.id;
     const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
     const external = this.isExternal(r);
+    const annotatable = !external && this.canAnnotate(r);
     const thumb = this.artifactThumb(r, t);
+    const showCorner = this.hoverCard === r.id || selected;
+    const face = external && showCorner
+      ? thumb.child(h_flex().absolute().top(6).right(6).size(20).items_center().justify_center().rounded(5)
+        .bg(alpha(t.background, "e6")).border_1().border_color(alpha(t.foreground, "26"))
+        .accessibility_label("Opens in your browser")
+        .child(svg(`${MOD}/icons/arrow-up-right.svg`).size(12).text_color(t.foreground)))
+      : annotatable && showCorner
+        ? thumb.child(h_flex().id(`m-art-ann-${r.id}`).absolute().top(6).right(6).size(22).items_center().justify_center().rounded(5)
+          .bg(alpha(t.background, "eb")).border_1().border_color(alpha(t.foreground, "28")).cursor_pointer()
+          .role("button").accessibility_label("Annotate in Plannotator").tooltip("Annotate in Plannotator (a)")
+          .hover((s) => s.bg(t.solid).border_color(t.solid).text_color(t.solid_foreground))
+          .text_color(t.foreground)
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.usingKeys = false;
+            this.openPlannotator(r, cx);
+          })
+          .child(svg(`${MOD}/icons/plannotator.svg`).size(12)))
+        : thumb;
+
     return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(8).border_1().cursor_pointer()
       .border_color(ringed ? t.accent : selected ? alpha(t.foreground, "26") : alpha(t.foreground, "10"))
       .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
       .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
       .on_click((_e, cx) => { this.usingKeys = false; this.openPreview(r, cx); })
-      .when(external, (el) => el.on_hover((on, cx) => {
+      .when(external || annotatable, (el) => el.on_hover((on, cx) => {
         const next = on ? r.id : this.hoverCard === r.id ? null : this.hoverCard;
         if (next !== this.hoverCard) { this.hoverCard = next; cx.notify(); }
       }))
-      .child(external && (this.hoverCard === r.id || selected)
-        ? thumb.child(h_flex().absolute().top(6).right(6).size(20).items_center().justify_center().rounded(5)
-          .bg(alpha(t.background, "e6")).border_1().border_color(alpha(t.foreground, "26"))
-          .accessibility_label("Opens in your browser")
-          .child(svg(`${MOD}/icons/arrow-up-right.svg`).size(12).text_color(t.foreground)))
-        : thumb)
+      .child(face)
       .child(v_flex().min_w(0).gap(1).px(2)
         .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
         .child(h_flex().items_center().gap(6)
@@ -2036,7 +2166,7 @@ export default class Mentions extends View {
           .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
         .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
-          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
     }
     const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
@@ -2081,12 +2211,19 @@ export default class Mentions extends View {
   previewView(t) {
     const r = this.previewItem, st = this.previewState ?? { loading: true, kind: previewKind(r), mode: "preview" };
     const kind = st.kind;
-    const isLiveWeb = (kind === "html" || kind === "url") && st.mode === "preview";
+    const isPlannotator = kind === "plannotator";
+    const plannotatorUrl = st.plannotator?.url || "";
+    const isLiveWeb = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
     const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
-    const shownPath = r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
-    const titleText = isLiveWeb && this.bNav.title ? this.bNav.title : r.name;
+    const shownPath = isPlannotator
+      ? (plannotatorUrl || (r.isUrl ? r.url : r.path ?? ""))
+      : r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
+    const titleText = isPlannotator ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
     const openExternal = () => {
-      if (r.isUrl) exec("open", [this.bNav.url || r.url]);
+      if (isPlannotator && plannotatorUrl) {
+        if (st.plannotator) st.plannotator.detached = true;
+        exec("open", [plannotatorUrl]);
+      } else if (r.isUrl) exec("open", [this.bNav.url || r.url]);
       else this.openDefault(r.path);
     };
     const iconBtn = (id, icon, tipText, disabled, onClick) => h_flex().id(`m-p-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
@@ -2108,6 +2245,10 @@ export default class Mentions extends View {
             .child(iconBtn("back", "arrow-left", "Back in page (⌥←)", !this.bNav.canBack, () => this.browserSend({ t: "back" })))
             .child(iconBtn("fwd", "arrow-right", "Forward in page (⌥→)", !this.bNav.canForward, () => this.browserSend({ t: "forward" }))))
           .child(iconBtn("reload", "refresh-cw", "Reload (⌘R)", false, () => this.browserSend({ t: "reload" }))))
+        .when(isPlannotator, (el) => el
+          .child(h_flex().h(20).px(6).gap(4).flex_none().items_center().rounded(4).bg(alpha(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent)
+            .child(svg(`${MOD}/icons/plannotator.svg`).size(10.5).flex_none())
+            .child(div().child(st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator"))))
         .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
         .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
           .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
@@ -2116,9 +2257,9 @@ export default class Mentions extends View {
           .on_click((_e, cx) => this.cycleBrowserZoom(cx))
           .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
-        .when(!r.isUrl && !this.machine(), (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
-        .when((kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
-        .child(iconBtn("ext", kind === "html" || kind === "url" ? "external-link" : "app-window", kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal))
+        .when(!isPlannotator && !r.isUrl && !this.machine(), (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
+        .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
+        .when(!isPlannotator || Boolean(plannotatorUrl), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || kind === "url" ? "external-link" : "app-window", isPlannotator || kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))
         .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx))))
       .when(isLiveWeb && this.bLoading, (el) => el.child(div().absolute().bottom(0).left(0).right(0).h(2).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 700 })));
 
@@ -2127,11 +2268,14 @@ export default class Mentions extends View {
       body = this.browserViewport(t, r, st, openExternal);
     } else if (st.loading) {
       body = h_flex().size_full().items_center().justify_center().bg(t.background)
-        .child(div().text_size(12).text_color(t.dim).child("Loading preview…"));
+        .child(div().text_size(12).text_color(t.dim).child(isPlannotator ? "Starting Plannotator…" : "Loading preview…"));
     } else if (st.error) {
       body = v_flex().size_full().items_center().justify_center().bg(t.background)
-        .child(emptyState(t, describePreviewProblem(st.error, r.path ?? "", this.state.home ?? home()), !r.isUrl && !/no longer on disk/i.test(st.error)
-          ? actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }) : null));
+        .child(emptyState(t, isPlannotator
+          ? { icon: "plannotator", title: "Couldn't open Plannotator", help: st.error, detail: shownPath }
+          : describePreviewProblem(st.error, r.path ?? "", this.state.home ?? home()),
+          !isPlannotator && !r.isUrl && !/no longer on disk/i.test(st.error)
+            ? actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }) : null));
     } else if (kind === "image") {
       const cached = this.cached.get(r.path);
       body = h_flex().size_full().p(12).items_center().justify_center().bg(t.background)

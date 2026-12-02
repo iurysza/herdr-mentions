@@ -121,6 +121,12 @@ const EXT_VIDEOS = new Set(["mp4", "mov", "webm", "mkv", "m4v", "avi"]);
 const EXT_PAGES = new Set(["html", "htm"]);
 const EXT_DOCS = new Set(["md", "markdown", "mdx", "pdf", "txt", "rst", "adoc", "org", "rtf", "doc", "docx"]);
 const EXT_MARKDOWN = new Set(["md", "markdown", "mdx"]);
+const EXT_BINARY = new Set([
+  "pdf", "doc", "docx", "rtf", "xls", "xlsx", "ppt", "pptx",
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+  "dmg", "pkg", "bin", "exe", "dll", "so", "dylib", "wasm",
+  "sqlite", "sqlite3", "db", "mp3", "wav", "m4a", "ogg", "flac", "aac",
+]);
 
 const TYPE_LABELS = {
   md: "Markdown", markdown: "Markdown", mdx: "MDX",
@@ -188,6 +194,44 @@ export function previewKind(entry) {
   if (EXT_PAGES.has(ext)) return "html";
   if (EXT_MARKDOWN.has(ext)) return "markdown";
   return "text";
+}
+
+// Whether an entry can be opened directly in `plannotator annotate`:
+// markdown, plain text/code/config, HTML pages, and non-sign-in URLs (not raster/SVG images, videos, PDFs, or binary files).
+export function canAnnotateInPlannotator(entry, externalPatterns = DEFAULT_EXTERNAL_DOMAINS) {
+  if (!entry || entry.isHeader) return false;
+  if (entry.isUrl) return Boolean(entry.url) && !opensExternally(entry.url, externalPatterns);
+  if (!entry.path) return false;
+  const ext = extOf(entry.path || entry.name);
+  if (EXT_IMAGES.has(ext) || EXT_VIDEOS.has(ext) || EXT_BINARY.has(ext)) return false;
+  const kind = entry.previewKind ?? previewKind(entry);
+  return kind === "markdown" || kind === "text" || kind === "html";
+}
+
+export function extractPlannotatorUrl(output) {
+  if (typeof output !== "string" || !output) return null;
+  const m = /https?:\/\/(?:localhost|127\.0\.0\.1):\d+[^\s"'<>]*/i.exec(output);
+  return m ? m[0].replace(/[.,;)]+$/, "") : null;
+}
+
+export function parsePlannotatorResult(stdout) {
+  const trimmed = String(stdout ?? "").trim();
+  if (!trimmed) return { shouldSend: false, decision: "dismissed", message: "" };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object") {
+      const decision = String(parsed.decision ?? "").toLowerCase();
+      const message = String(parsed.message ?? parsed.feedback ?? "").trim();
+      if (decision === "dismissed") return { shouldSend: false, decision: "dismissed", message: "" };
+      if (decision === "approved" && !message) return { shouldSend: false, decision: "approved", message: "" };
+      if (message) return { shouldSend: true, decision: decision || "annotated", message };
+      return { shouldSend: false, decision: decision || "dismissed", message: "" };
+    }
+  } catch { /* fall through to plaintext */ }
+  if (/^Review session closed without feedback\.?$/i.test(trimmed)) {
+    return { shouldSend: false, decision: "dismissed", message: "" };
+  }
+  return { shouldSend: true, decision: "annotated", message: trimmed };
 }
 
 export const editorLanguage = (name) => (/^(gnu)?makefile$/i.test(baseName(String(name ?? ""))) ? "makefile" : EDITOR_LANGUAGES[extOf(name)]);

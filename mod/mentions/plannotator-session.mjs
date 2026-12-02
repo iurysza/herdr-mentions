@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+// Detached Plannotator annotate runner for Mentions' embedded browser.
+//   start: spawns a detached watcher, waits for Plannotator's loopback URL, prints JSON `{ ok, id, pid, url, stateFile }`
+//   run:   internal background worker: runs `plannotator --browser none annotate <target> --json`, records ready/done state,
+//          and delivers non-empty annotations to the highlighted agent terminal via `hc send`.
+//   stop:  terminates a running Plannotator session and removes its state file.
+
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { extractPlannotatorUrl, parsePlannotatorResult } from "./model.js";
+
+function parseArgs(argv) {
+  const out = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const k = a.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) { out[k] = next; i++; }
+      else out[k] = true;
+    } else {
+      out._.push(a);
+    }
+  }
+  return out;
+}
+
+function enrichedEnv() {
+  const home = homedir();
+  const extra = [
+    join(home, ".local", "bin"),
+    join(home, ".local", "share", "mise", "shims"),
+    join(home, ".volta", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ];
+  const cur = process.env.PATH || "";
+  const parts = [...extra, ...cur.split(":").filter(Boolean)];
+  return { ...process.env, PATH: [...new Set(parts)].join(":") };
+}
+
+function writeJsonAtomic(filePath, obj) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj), "utf8");
+  renameSync(tmp, filePath);
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function cmdStart(args) {
+  const appHome = args["app-home"] || join(homedir(), ".config", "herdr-app");
+  const target = args.target || "";
+  if (!target) {
+    process.stdout.write(JSON.stringify({ ok: false, error: "Missing --target" }));
+    process.exit(1);
+  }
+  const id = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+  const stateDir = join(appHome, "data", "mentions-plannotator");
+  mkdirSync(stateDir, { recursive: true });
+  const stateFile = join(stateDir, `${id}.json`);
+  writeJsonAtomic(stateFile, {
+    id,
+    status: "starting",
+    target,
+    terminal: args.terminal || "",
+    startedAt: Date.now(),
+  });
+
+  const self = fileURLToPath(import.meta.url);
+  const runArgs = [self, "run", "--id", id, "--state", stateFile, "--target", target];
+  if (args.terminal) runArgs.push("--terminal", args.terminal);
+  if (args.title) runArgs.push("--title", args.title);
+  if (args.cwd) runArgs.push("--cwd", args.cwd);
+
+  const child = spawn(process.execPath, runArgs, {
+    detached: true,
+    stdio: "ignore",
+    env: enrichedEnv(),
+  });
+  child.unref();
+
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    const st = readJsonSafe(stateFile);
+    if (st?.status === "ready" && st.url) {
+      process.stdout.write(JSON.stringify({ ok: true, id, pid: st.pid, runnerPid: st.runnerPid, url: st.url, stateFile }));
+      return;
+    }
+    if (st?.status === "error") {
+      try { unlinkSync(stateFile); } catch { /* ignore */ }
+      process.stdout.write(JSON.stringify({ ok: false, error: st.error || "Plannotator failed to start" }));
+      process.exit(1);
+    }
+    if (st?.status === "done") {
+      process.stdout.write(JSON.stringify({ ok: false, error: "Plannotator exited before opening a session." }));
+      process.exit(1);
+    }
+    await sleep(40);
+  }
+
+  try { process.kill(child.pid, "SIGTERM"); } catch { /* ignore */ }
+  try { unlinkSync(stateFile); } catch { /* ignore */ }
+  process.stdout.write(JSON.stringify({ ok: false, error: "Timed out waiting for Plannotator session URL." }));
+  process.exit(1);
+}
+
+function cmdRun(args) {
+  const id = args.id || "";
+  const stateFile = args.state || "";
+  const target = args.target || "";
+  const terminal = args.terminal || "";
+  const title = args.title || "";
+  const cwd = args.cwd && existsSync(args.cwd) ? args.cwd : homedir();
+  const env = enrichedEnv();
+
+  const cliArgs = ["--browser", "none", "annotate", target, "--json"];
+  if (title) cliArgs.push("--title", title);
+
+  let child;
+  try {
+    child = spawn("plannotator", cliArgs, {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    writeJsonAtomic(stateFile, { id, status: "error", error: err instanceof Error ? err.message : String(err) });
+    process.exit(1);
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let readySent = false;
+  let stopped = false;
+
+  const terminateChild = () => {
+    stopped = true;
+    try { child.kill("SIGTERM"); } catch { /* ignore */ }
+  };
+  process.on("SIGTERM", terminateChild);
+  process.on("SIGINT", terminateChild);
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+    if (!readySent) {
+      const url = extractPlannotatorUrl(stderr);
+      if (url) {
+        readySent = true;
+        writeJsonAtomic(stateFile, {
+          id,
+          status: "ready",
+          pid: child.pid,
+          runnerPid: process.pid,
+          url,
+          terminal,
+          target,
+          startedAt: Date.now(),
+        });
+      }
+    }
+  });
+
+  child.on("error", (err) => {
+    writeJsonAtomic(stateFile, {
+      id,
+      status: "error",
+      error: err?.code === "ENOENT" ? "plannotator CLI not found on PATH." : (err?.message || String(err)),
+    });
+    process.exit(1);
+  });
+
+  child.on("close", (code, signal) => {
+    if (stopped || signal === "SIGTERM" || signal === "SIGINT") {
+      try { unlinkSync(stateFile); } catch { /* ignore */ }
+      process.exit(0);
+    }
+    if (!readySent && code !== 0) {
+      const errMsg = stderr.trim().split("\n").filter(Boolean).pop() || `plannotator exited with code ${code}`;
+      writeJsonAtomic(stateFile, { id, status: "error", error: errMsg });
+      process.exit(1);
+    }
+
+    const parsed = parsePlannotatorResult(stdout);
+    let sent = false;
+    let sendError = "";
+    if (parsed.shouldSend && terminal) {
+      const r = spawnSync("hc", ["send", terminal, parsed.message], { encoding: "utf8", env });
+      if (r.status === 0) {
+        sent = true;
+      } else {
+        sendError = (r.stderr || r.error?.message || `hc send exited with code ${r.status}`).trim();
+      }
+    }
+
+    writeJsonAtomic(stateFile, {
+      id,
+      status: "done",
+      decision: parsed.decision,
+      shouldSend: parsed.shouldSend,
+      sent,
+      sendError,
+      chars: parsed.message.length,
+      terminal,
+      finishedAt: Date.now(),
+    });
+    process.exit(0);
+  });
+}
+
+function cmdStop(args) {
+  const stateFile = args.state || "";
+  const st = stateFile ? readJsonSafe(stateFile) : null;
+  for (const pid of [st?.pid, st?.runnerPid, Number(args.pid) || 0]) {
+    if (pid && Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+      try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+    }
+  }
+  if (stateFile) {
+    try { unlinkSync(stateFile); } catch { /* ignore */ }
+  }
+  process.stdout.write(JSON.stringify({ ok: true }));
+}
+
+const args = parseArgs(process.argv.slice(2));
+const cmd = args._[0];
+
+if (cmd === "start") {
+  cmdStart(args).catch((err) => {
+    process.stdout.write(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    process.exit(1);
+  });
+} else if (cmd === "run") {
+  cmdRun(args);
+} else if (cmd === "stop") {
+  cmdStop(args);
+} else {
+  process.stderr.write("Usage: plannotator-session.mjs <start|run|stop> [options]\n");
+  process.exit(2);
+}

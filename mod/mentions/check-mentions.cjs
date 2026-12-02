@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -869,6 +869,30 @@ check("the Open in browser settings: domains normalise, add/remove/reset, and sa
   assert.deepEqual(plain(externalDomains(back)), ["github.com", "*.corp.io"]);
   assert.equal(back.theme, "dark");
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check("Plannotator eligibility, URL extraction, and JSON result parsing", () => {
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/plan.md", name: "plan.md", previewKind: "markdown" }), true);
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/app.ts", name: "app.ts", previewKind: "text" }), true);
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/report.html", name: "report.html", previewKind: "html" }), true);
+  assert.equal(canAnnotateInPlannotator({ isUrl: true, url: "https://example.com/docs", name: "example.com" }), true);
+  assert.equal(canAnnotateInPlannotator({ isUrl: true, url: "https://github.com/o/r/pull/1", name: "github.com" }), false, "sign-in URLs skip inline Plannotator");
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/shot.png", name: "shot.png", previewKind: "image" }), false, "raster images hidden");
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/icon.svg", name: "icon.svg", previewKind: "image" }), false, "images hidden");
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/demo.mp4", name: "demo.mp4", previewKind: "video" }), false, "videos hidden");
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/spec.pdf", name: "spec.pdf", previewKind: "pdf" }), false, "PDFs hidden");
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/doc.docx", name: "doc.docx", previewKind: "text" }), false, "binary docs hidden");
+
+  assert.equal(
+    extractPlannotatorUrl("Resolved: /tmp/a.md\n\n  Plannotator session ready: http://localhost:52137\n"),
+    "http://localhost:52137",
+  );
+  assert.equal(extractPlannotatorUrl("no url here"), null);
+
+  assert.deepEqual(plain(parsePlannotatorResult('{"decision":"dismissed","message":""}')), { shouldSend: false, decision: "dismissed", message: "" });
+  assert.deepEqual(plain(parsePlannotatorResult('{"decision":"approved","message":""}')), { shouldSend: false, decision: "approved", message: "" });
+  assert.deepEqual(plain(parsePlannotatorResult('{"decision":"annotated","message":"Fix line 4"}')), { shouldSend: true, decision: "annotated", message: "Fix line 4" });
+  assert.deepEqual(plain(parsePlannotatorResult('{"decision":"approved","message":"Looks good, tighten intro"}')), { shouldSend: true, decision: "approved", message: "Looks good, tighten intro" });
 });
 
 console.log(`\n${passed} checks passed`);
