@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -86,43 +86,72 @@ async function resolvePi(info, argv, cwd, pid, m = machineHost(null, home())) {
   if (flag) return { agent: "pi", cwd, pid, file: flag, key: flag, how: "argv --session" };
   if (!pid || !cwd) throw new Error("no foreground pid/cwd (not an agent?)");
   const dir = piSessionDir(cwd, m.home);
-  // process start epoch + candidate files (name carries UTC timestamp)
-  const s = await m.sh('date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$1" | sed "s/ *$//")" +%s; ls -1 "$2"', [String(pid), dir]);
+  // Pi names a session after the moment it starts it. The process start finds a fresh Pi; the terminal's own start
+  // finds the session a Pi that quit and came back (`pi -c`, `pi -r`, an update) carried on, when no label says so.
+  // One shell call: the process start, then the name and first line of every file named within 4 s of either.
+  const created = Number(info.created_ms);
+  const s = await m.sh(PI_CANDIDATES, [String(pid), dir, ...(Number.isFinite(created) && created > 0 ? secondsAround(created) : [])]);
   if (s.code !== 0) throw new Error("no Pi session dir " + dir + " " + s.stderr.trim());
-  const [startS, ...names] = s.stdout.split("\n").filter(Boolean);
+  const [startS, ...rows] = s.stdout.split("\n").filter(Boolean);
   const start = Number(startS) * 1000;
-  const cands = [];
-  for (const n of names) {
-    const m = n.match(/^(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z_/);
-    if (!m) continue;
-    const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7].slice(0, 3));
-    cands.push({ n, d: Math.abs(t - start) });
+  const files = new Map();
+  for (const row of rows) {
+    const tab = row.indexOf("\t"), n = tab < 0 ? row : row.slice(0, tab), t = piFileTime(n);
+    if (Number.isFinite(t)) files.set(n, { n, t, head: tab < 0 ? "" : row.slice(tab + 1) });
   }
-  cands.sort((a, b) => a.d - b.d);
-  const roots = [];
-  for (const c of cands.slice(0, 8)) {
-    if (c.d > 4000) break;
-    const h = await m.sh('head -n1 "$1"', [`${dir}/${c.n}`]);
-    let hd; try { hd = JSON.parse(h.stdout); } catch { continue; }
-    if (hd.type === "session" && !hd.parentSession) roots.push(c);
+  const tried = [];
+  for (const [what, at] of [["start-time", start], ["terminal start", created]]) {
+    if (!Number.isFinite(at) || at <= 0) continue;
+    const hit = await pickPiRoot([...files.values()], at, what, argv, dir, m);
+    if (hit) return { agent: "pi", cwd, pid, file: `${dir}/${hit.n}`, key: `${dir}/${hit.n}`, how: hit.how };
+    tried.push(what);
   }
-  if (roots.length) {
-    let pick = roots[0], how = `start-time match (${pick.d} ms)`;
-    if (roots.length > 1) {
-      // process start has 1 s resolution: break ties by the launch prompt in argv == first user message
-      const hay = argv.join("\n");
-      for (const c of roots) {
-        const g = await m.sh('grep -m1 \'"role":"user"\' "$1"', [`${dir}/${c.n}`]);
-        let um; try { um = JSON.parse(g.stdout).message; } catch { continue; }
-        const txt = (Array.isArray(um.content) ? um.content.map(x => x.text ?? "").join("") : String(um.content ?? "")).trim().slice(0, 80);
-        if (txt && hay.includes(txt)) { pick = c; how = `start-time ${c.d} ms + prompt match among ${roots.length}`; break; }
-      }
-      if (how.startsWith("start-time match")) how += ` AMBIGUOUS (${roots.length} candidates)`;
-    }
-    const file = `${dir}/${pick.n}`;
-    return { agent: "pi", cwd, pid, file, key: file, how };
+  throw new Error(`no Pi session within 4s of ${tried.join(" or ") || "process start"} in ${dir}`);
+}
+
+// $1 pid, $2 session folder, then more name prefixes (YYYY-MM-DDTHH-MM-SS) to look for. Prints the process start
+// (epoch seconds), then "name<TAB>first line" for each file named in the 9 seconds around it or with a given prefix.
+const PI_CANDIDATES = [
+  'pid=$1; dir=$2; shift 2',
+  'st=$(date -j -f "%a %b %e %T %Y" "$(ps -o lstart= -p "$pid" | sed "s/ *$//")" +%s 2>/dev/null)',
+  '[ -d "$dir" ] || { echo "no such folder" >&2; exit 1; }',
+  'echo "${st:-0}"',
+  'if [ -n "$st" ]; then for d in -4 -3 -2 -1 0 1 2 3 4; do set -- "$@" "$(date -u -r "$((st + d))" +%Y-%m-%dT%H-%M-%S)"; done; fi',
+  'for p; do for f in "$dir/$p"-*Z_*.jsonl; do [ -f "$f" ] || continue; printf "%s\\t" "${f##*/}"; head -n1 "$f" | head -c 4096 | tr -d "\\n\\t"; printf "\\n"; done; done',
+  'exit 0',
+].join("\n");
+
+// The UTC name prefixes (to the second) of the 9 seconds around `ms`.
+function secondsAround(ms) {
+  const out = [];
+  for (let d = -4; d <= 4; d++) out.push(new Date(Math.floor(ms / 1000) * 1000 + d * 1000).toISOString().slice(0, 19).replace(/:/g, "-"));
+  return out;
+}
+
+// A Pi session file's start time, from its name (`2026-12-01T12-00-58-023Z_<id>.jsonl`).
+function piFileTime(name) {
+  const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d+)Z_.*\.jsonl$/.exec(name);
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7].slice(0, 3)) : NaN;
+}
+
+// The root session (not a fork or subagent) started within 4 s of `at`, from the first lines already read; ties
+// (1 s resolution) go to the session whose first prompt is the terminal's launch prompt.
+async function pickPiRoot(files, at, what, argv, dir, m) {
+  const roots = files.map((c) => ({ ...c, d: Math.abs(c.t - at) })).filter((c) => {
+    if (c.d > 4000) return false;
+    let hd; try { hd = JSON.parse(c.head); } catch { return false; }
+    return hd.type === "session" && !hd.parentSession;
+  }).sort((a, b) => a.d - b.d);
+  if (!roots.length) return null;
+  if (roots.length === 1) return { ...roots[0], how: `${what} match (${roots[0].d} ms)` };
+  const hay = argv.join("\n");
+  for (const c of roots) {
+    const g = await m.sh('grep -m1 \'"role":"user"\' "$1"', [`${dir}/${c.n}`]);
+    let um; try { um = JSON.parse(g.stdout).message; } catch { continue; }
+    const txt = (Array.isArray(um.content) ? um.content.map(x => x.text ?? "").join("") : String(um.content ?? "")).trim().slice(0, 80);
+    if (txt && hay.includes(txt)) return { ...c, how: `${what} ${c.d} ms + prompt match among ${roots.length}` };
   }
-  throw new Error(`no Pi session within 4s of process start (cands ${cands.slice(0, 3).map(c => c.n.slice(0, 23) + "~" + c.d).join(", ")})`);
+  return { ...roots[0], how: `${what} match (${roots[0].d} ms) AMBIGUOUS (${roots.length} candidates)` };
 }
 
 async function resolveAgy(argv, cwd, pid, m = machineHost(null, home())) {
@@ -297,11 +326,21 @@ async function resolveOpencode(argv, cwd, pid, m = machineHost(null, home())) {
 }
 
 // ---- terminal -> agent session ----
-async function resolveSession(terminal, agentEntry = null) {
-  const { machine } = splitAddress(terminal);
+async function terminalInfo(terminal) {
   const r = await hc(["get", terminal, "--json"]); // the full address: hc routes work-herdr/t101 to its machine
   if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
-  const info = JSON.parse(r.stdout);
+  return JSON.parse(r.stdout);
+}
+
+// What decides which session a terminal holds. While none of it changes, a session resolved earlier still holds.
+const resolveKey = (info) => JSON.stringify([
+  info.foreground?.pid ?? null, info.labels?.["pi.session.file"] ?? null, info.labels?.["pi.session"] ?? null,
+  info.argv ?? [], info.foreground?.argv ?? [], info.status?.app ?? null,
+]);
+
+async function resolveSession(terminal, agentEntry = null, info = null) {
+  const { machine } = splitAddress(terminal);
+  info ??= await terminalInfo(terminal);
   const agent = detectAgent(info, agentEntry);
   const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
   const pid = info.foreground?.pid, cwd = info.foreground?.cwd || info.cwd;
@@ -318,11 +357,209 @@ async function resolveSession(terminal, agentEntry = null) {
 }
 
 // ---- session I/O ----
-async function load(s, branch) {
-  const on = s.on ?? null, homeDir = s.home ?? home();
-  let raw = "", start = NaN;
-  if (s.agent === "opencode") {
-    const sid = sqlQuote(s.sessionId);
+// Every read is one round trip, which matters most on a linked Mac (~0.3 s each, and ~0.5 MB/s). Reads go through
+// SPAN_PERL on the session's own Mac: it cuts only at line ends, so a record is never split between two reads (or a
+// UTF-8 character between two decodes), reports the exact byte span it covers, and drops the records Mentions never
+// uses (SLIM_SKIP_PERL: tool output, Pi bookkeeping). A first read sends only the newest FIRST_KEEP bytes of what
+// it keeps, so the list paints quickly however large the tool output is; the rest of the TAIL window follows.
+const FIRST_KEEP = 131072;
+// perl -e SPAN_PERL file from to align keep: the complete lines of bytes [from, to) (after the first line end when
+// `align` and from > 0) that SLIM_SKIP_PERL keeps; with `keep` > 0 only the newest of them, up to `keep` bytes
+// (at least one line). Prints "start<TAB>end\n" (the byte span the lines sent stand for), then the lines.
+const SPAN_PERL = [
+  'my ($f, $from, $to, $align, $keep) = @ARGV;',
+  'open(my $h, "<:raw", $f) or exit 3;',
+  'my $buf = ""; if ($to > $from) { seek($h, $from, 0); read($h, $buf, $to - $from); }',
+  'my $s = $from;',
+  'if ($align && $from > 0) { my $i = index($buf, "\\n"); if ($i < 0) { $s += length($buf); $buf = ""; } else { $s += $i + 1; $buf = substr($buf, $i + 1); } }',
+  'my $j = rindex($buf, "\\n"); $buf = $j < 0 ? "" : substr($buf, 0, $j + 1);',
+  'my @k; my $pos = $s;',
+  `for (split /(?<=\\n)/, $buf) { my $p = $pos; $pos += length($_); push @k, [$p, $_] unless (${SLIM_SKIP_PERL}); }`,
+  'my $i = 0;',
+  'if ($keep > 0 && @k) { my $n = 0; $i = scalar(@k); while ($i > 0 && $n + length($k[$i - 1][1]) <= $keep) { $i--; $n += length($k[$i][1]); } $i = $#k if $i > $#k; }',
+  'print(($i > 0 ? $k[$i][0] : $s), "\\t", $s + length($buf), "\\n");',
+  'print $k[$_][1] for $i .. $#k;',
+].join("\n");
+// $1 file, $2 window bytes, $3 folder for the branch, $4 keep: "size mtime<TAB>branch", the first line, the span.
+const READ_FULL = [
+  '[ -f "$1" ] || exit 3',
+  "st=$(stat -f '%z %m' \"$1\") || exit 4",
+  's=${st% *}; n=$2; [ "$s" -lt "$n" ] && n=$s',
+  'b=""; [ -n "$3" ] && b=$(git -C "$3" rev-parse --abbrev-ref HEAD 2>/dev/null)',
+  "printf '%s\\t%s\\n' \"$st\" \"$b\"",
+  "head -n1 \"$1\" | head -c 65536 | tr -d '\\n'; printf '\\n'",
+  'perl -e "$SPAN_PERL" "$1" "$((s - n))" "$s" 1 "$4"',
+].join("\n");
+// A poll, $2 the offset read up to, $3 the most it may bring: "size mtime", then the span appended since, if any.
+const READ_MORE = [
+  "st=$(stat -f '%z %m' \"$1\" 2>/dev/null) || exit 3",
+  's=${st% *}',
+  "printf '%s\\n' \"$st\"",
+  '[ "$s" -gt "$2" ] && [ "$((s - $2))" -le "$3" ] && perl -e "$SPAN_PERL" "$1" "$2" "$s" 0 0',
+  "exit 0",
+].join("\n");
+// The older part of the window: complete lines of bytes [$2, $3).
+const READ_RANGE = 'perl -e "$SPAN_PERL" "$1" "$2" "$3" 1 0';
+const CHECK_FILES = 'for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done; exit 0';
+// A path found in text that was not a file is asked about again after this long (the agent may create it).
+const RECHECK_MISSING_MS = 30000;
+// How often a poll of the shown terminal also asks which session the terminal holds (a /new, /resume, a restart).
+const REVALIDATE_MS = 10000;
+const spanSh = (script, args, on) => sh(`SPAN_PERL='${SPAN_PERL}'\n${script}`, args, on);
+// A large read from a linked Mac travels gzipped (the link moves ~0.5 MB/s; session text packs ~2.5x) and is
+// unpacked here. The script's exit code survives the packing.
+const PACKED = (script) => `o=$(mktemp) || exit 5\n(\n${script}\n) > "$o"; rc=$?\ngzip -1 < "$o" | base64; rm -f "$o"; exit $rc`;
+const UNPACK = 'base64 -d -i "$1" | gunzip; s=$?; rm -f "$1"; exit $s';
+async function bulkSh(script, args, on) {
+  if (!on) return spanSh(script, args, null);
+  const r = await spanSh(PACKED(script), args, on);
+  if (!r.stdout) return r;
+  const dir = `${appHome()}/cache`, tmp = `${dir}/mentions-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.b64`;
+  await writeTextFile(tmp, r.stdout, null).catch(async () => { await sh('mkdir -p "$1"', [dir]); return writeTextFile(tmp, r.stdout, null); });
+  const u = await sh(UNPACK, [tmp]);
+  if (u.code !== 0) throw new Error(u.stderr.trim() || `Cannot unpack the session read from ${on}.`);
+  return { code: r.code, stdout: u.stdout, stderr: r.stderr };
+}
+// "start<TAB>end\n<lines>" from SPAN_PERL, read from `at` in `out`.
+function span(out, at = 0) {
+  const nl = out.indexOf("\n", at);
+  if (nl < 0) return null;
+  const [start, end] = out.slice(at, nl).split("\t").map(Number);
+  return Number.isFinite(start) && Number.isFinite(end) ? { start, end, text: out.slice(nl + 1) } : null;
+}
+
+const emptyData = (s) => ({ roots: {}, turns: [], entries: [], home: s.home ?? home(), cwd: s.cwd, now: Date.now() });
+
+// Each terminal's session, kept between polls: where it is, how far it was read, its parser, which text paths
+// exist, and the last result. A poll reads and parses only what the agent appended; going back to a terminal
+// shows its last result at once and then catches up. A result with `partial` has more to do (older turns, paths
+// still to check); fetching again finishes it.
+class SessionReader {
+  constructor() { this.entries = new Map(); }
+
+  forget(terminal) { this.entries.delete(terminal); }
+  cached(terminal) { return this.entries.get(terminal)?.last ?? null; }
+  // Read another file as this terminal's session from now on (the benchmark appends to a copy).
+  retarget(terminal, file) {
+    const e = this.entries.get(terminal);
+    if (e) this.entries.set(terminal, this.entry({ ...e.session, file, key: file }, e.sig));
+  }
+
+  entry(session, sig) {
+    return { session, sig, checkedAt: Date.now(), parser: null, empty: false, offset: 0, start: NaN, branch: null, seen: new Map(), last: null, older: null, text: "" };
+  }
+
+  // { unchanged: true } when `shownKey` is this terminal's session and nothing new arrived, else
+  // { session, data, time, partial }. `returning`: the view comes back to this terminal, so ask which session it holds.
+  async fetch(terminal, agentEntry = null, { shownKey = null, returning = false } = {}) {
+    let e = this.entries.get(terminal), info = null, fresh = null;
+    if (e) {
+      const recheck = returning || e.session.key !== shownKey || Date.now() - e.checkedAt > REVALIDATE_MS;
+      const polling = Boolean(e.session.file && e.parser);
+      const older = polling ? e.older : null;
+      const [i, more, olderText] = await Promise.all([
+        recheck ? terminalInfo(terminal) : null,
+        polling ? this.readMore(e) : null,
+        older ? this.readRange(e, older) : null,
+      ]);
+      info = i;
+      // Same terminal facts can still hold a new session (Claude /clear, Codex /new, OpenCode, a Pi whose file
+      // appeared late): resolve again and compare. A failed resolve keeps what is shown.
+      if (info && resolveKey(info) === e.sig) fresh = await resolveSession(terminal, agentEntry, info).catch(() => null);
+      if (info && (resolveKey(info) !== e.sig || (fresh && fresh.key !== e.session.key))) {
+        this.entries.delete(terminal);
+        e = null;
+      } else {
+        let changed = !e.last || e.session.key !== shownKey || Boolean(e.last.partial);
+        if (info) {
+          e.checkedAt = Date.now();
+          const title = fresh?.title ?? sessionTitle(agentEntry, info, AGENTS[e.session.agent]?.label ?? "");
+          if (title !== e.session.title) { e.session = { ...e.session, title }; changed = true; }
+        }
+        if (!e.session.file) { await this.readDb(e); changed = true; }
+        else if (!polling || more.reset) { await this.readFull(e); changed = true; }
+        else {
+          if (older) { this.prepend(e, olderText); changed = true; }
+          e.offset = more.end;
+          if (more.text) { this.feed(e, more.text); changed = true; }
+        }
+        if (!changed) return { unchanged: true };
+        return this.result(e, true);
+      }
+    }
+    if (!info) [info] = await Promise.all([terminalInfo(terminal), machineHome(splitAddress(terminal).machine).catch(() => null)]);
+    const session = fresh ?? await resolveSession(terminal, agentEntry, info);
+    e = this.entry(session, resolveKey(info));
+    this.entries.set(terminal, e);
+    if (session.file) await this.readFull(e, FIRST_KEEP);
+    else await this.readDb(e);
+    return this.result(e, false);
+  }
+
+  // The TAIL window; with `keep`, only its newest kept lines now and the rest on the next fetch.
+  async readFull(e, keep = 0) {
+    const s = e.session;
+    const r = await bulkSh(READ_FULL, [s.file, String(TAIL), s.cwd ?? "", String(keep)], s.on ?? null);
+    if (r.code === 3) {
+      if (s.mayBeEmpty) { e.parser = null; e.empty = true; return; }
+      throw new Error(`Session file not found: ${s.file}`);
+    }
+    const a = r.stdout.indexOf("\n"), b = a < 0 ? -1 : r.stdout.indexOf("\n", a + 1);
+    const sp = b < 0 ? null : span(r.stdout, b + 1);
+    if (r.code !== 0 || !sp) throw new Error(r.stderr.trim() || `Cannot read ${AGENTS[s.agent]?.label ?? "agent"} session.`);
+    const [stat, branch] = r.stdout.slice(0, a).split("\t");
+    const size = Number(stat.split(" ")[0]) || 0, from = Math.max(0, size - TAIL);
+    e.empty = false;
+    e.offset = sp.end;
+    e.branch = s.cwd ? (branch || null) : null;
+    e.start = sessionStartOf(r.stdout.slice(a + 1, b), baseName(s.file));
+    // Older bytes inside the TAIL window that this read left for later.
+    e.older = keep > 0 && sp.start > from ? { from, to: sp.start } : null;
+    e.text = e.older ? sp.text : "";
+    e.parser = createParser({ cwd: s.cwd, home: s.home ?? home(), now: Date.now(), branch: e.branch });
+    e.parser.feed(sp.text);
+  }
+
+  // The complete lines of bytes `from` up to `to` of the file, the older part of the window.
+  async readRange(e, { from, to }) {
+    const s = e.session;
+    const r = await bulkSh(READ_RANGE, [s.file, String(from), String(to)], s.on ?? null);
+    const sp = span(r.stdout);
+    if (r.code !== 0 || !sp) throw new Error(r.stderr.trim() || `Cannot read ${AGENTS[s.agent]?.label ?? "agent"} session.`);
+    return sp.text;
+  }
+
+  // The older part of the window goes in front of everything read since: the parser starts over on the whole text.
+  prepend(e, older) {
+    const s = e.session;
+    e.parser = createParser({ cwd: s.cwd, home: s.home ?? home(), now: Date.now(), branch: e.branch });
+    e.parser.feed(older + e.text);
+    e.older = null;
+    e.text = "";
+  }
+
+  // { end, text } of the complete lines appended since the last read (text "" for none), or { reset } when the
+  // file shrank, vanished or jumped. Nothing is committed here: fetch() moves the offset once every read succeeded.
+  async readMore(e) {
+    const r = await spanSh(READ_MORE, [e.session.file, String(e.offset), String(TAIL)], e.session.on ?? null);
+    const nl = r.stdout.indexOf("\n");
+    if (r.code !== 0 || nl < 0) return { reset: true };
+    const size = Number(r.stdout.slice(0, nl).split(" ")[0]);
+    if (!Number.isFinite(size) || size < e.offset || size - e.offset > TAIL) return { reset: true };
+    const sp = size > e.offset ? span(r.stdout, nl + 1) : null;
+    if (size > e.offset && (!sp || sp.start !== e.offset)) return { reset: true };
+    return sp ? { end: sp.end, text: sp.text } : { end: e.offset, text: "" };
+  }
+
+  // New complete lines go to the parser. While older bytes are still to come, the text is kept so the parser can
+  // start over with them in front.
+  feed(e, text) {
+    if (e.older) e.text += text;
+    e.parser.feed(text);
+  }
+
+  async readDb(e) {
+    const s = e.session, sid = sqlQuote(s.sessionId);
     const sql = `SELECT line FROM (
       SELECT seq AS s, 0 AS o, json_object('oc_type', type, 'ts', time_created, 'data', json(data)) AS line
       FROM session_message WHERE session_id = ${sid} AND type IN ('user', 'assistant')
@@ -331,32 +568,55 @@ async function load(s, branch) {
       FROM session_part p JOIN session_message m ON m.id = p.message_id
       WHERE p.session_id = ${sid} AND p.type IN ('tool', 'text')
     ) ORDER BY s ASC, o ASC;`;
-    const q = await sqliteQuery(s.db, sql, on);
+    const on = s.on ?? null;
+    const [q, b] = await Promise.all([
+      sqliteQuery(s.db, sql, on),
+      s.cwd ? exec("git", ["-C", s.cwd, "rev-parse", "--abbrev-ref", "HEAD"], ...(on ? [{ on }] : [])) : null,
+    ]);
     if (q.code !== 0) throw new Error(q.stderr.trim() || "Cannot read OpenCode session.");
-    raw = q.stdout;
-    start = Number.isFinite(s.created) ? s.created : sessionStartOf(raw.slice(0, raw.indexOf("\n")));
-  } else {
-    const exists = await sh('[ -f "$1" ]', [s.file], on);
-    if (exists.code !== 0) {
-      if (s.mayBeEmpty) return { data: { roots: {}, turns: [], entries: [], home: homeDir, cwd: s.cwd, now: Date.now() }, time: "—" };
-      throw new Error(`Session file not found: ${s.file}`);
+    const raw = q.stdout;
+    e.start = Number.isFinite(s.created) ? s.created : sessionStartOf(raw.slice(0, raw.indexOf("\n")));
+    e.parser = createParser({ cwd: s.cwd, home: s.home ?? home(), now: Date.now(), branch: b?.code === 0 ? b.stdout.trim() : null }).feed(raw);
+  }
+
+  // The data to show. With `check` false, paths found in text that were never checked stay hidden (they are asked
+  // about on the next fetch), so the first paint costs no extra round trip.
+  async result(e, check) {
+    const s = e.session;
+    if (e.empty || !e.parser) return (e.last = { session: s, data: emptyData(s), time: "—", partial: false });
+    const data = e.parser.snapshot({ now: Date.now() });
+    let start = e.start;
+    if (!Number.isFinite(start) && Number.isFinite(s.created)) start = s.created;
+    if (!Number.isFinite(start) && data.turns.length) start = data.turns[0].ts;
+    const soft = softPaths(data);
+    const exists = check ? await this.existing(e, soft) : new Set(soft.filter((p) => e.seen.get(p)?.ok));
+    const unchecked = !check && soft.some((p) => !e.seen.has(p));
+    return (e.last = { session: s, data: keepExisting(data, exists), time: Number.isFinite(start) ? clock(start) : "—", partial: Boolean(e.older) || unchecked });
+  }
+
+  // Which of `paths` are files. Each is asked once (a missing one again after RECHECK_MISSING_MS), all new ones in
+  // a single round trip.
+  async existing(e, paths) {
+    const now = Date.now();
+    const todo = paths.filter((p) => { const k = e.seen.get(p); return !k || (!k.ok && now - k.at > RECHECK_MISSING_MS); });
+    const chunks = [];
+    for (let i = 0; i < todo.length; i += 400) chunks.push(todo.slice(i, i + 400));
+    const found = new Set();
+    for (const r of await Promise.all(chunks.map((c) => sh(CHECK_FILES, c, e.session.on ?? null)))) {
+      for (const p of r.stdout.split("\0")) if (p) found.add(p);
     }
-    const r = await sh('head -n1 "$1"; printf "\\n"; tail -c "$2" "$1"', [s.file, String(TAIL)], on);
-    if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot read ${AGENTS[s.agent]?.label ?? "agent"} session.`);
-    const nl = r.stdout.indexOf("\n");
-    const firstLine = nl >= 0 ? r.stdout.slice(0, nl) : r.stdout;
-    start = sessionStartOf(firstLine, baseName(s.file));
-    raw = nl >= 0 ? r.stdout.slice(nl + 1) : r.stdout;
+    for (const p of todo) e.seen.set(p, { ok: found.has(p), at: now });
+    return new Set(paths.filter((p) => e.seen.get(p)?.ok));
   }
-  const data = parseSession(raw, { cwd: s.cwd, home: homeDir, now: Date.now(), branch });
-  if (!Number.isFinite(start) && Number.isFinite(s.created)) start = s.created;
-  if (!Number.isFinite(start) && data.turns.length) start = data.turns[0].ts;
-  const paths = softPaths(data), existing = new Set();
-  for (let i = 0; i < paths.length; i += 200) {
-    const p = await sh('for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done', paths.slice(i, i + 200), on);
-    for (const path of p.stdout.split("\0")) if (path) existing.add(path);
-  }
-  return { data: keepExisting(data, existing), time: Number.isFinite(start) ? clock(start) : "—" };
+}
+
+// A session read once, start to finish (checks and tools).
+async function load(s) {
+  const r = new SessionReader(), e = r.entry(s, "");
+  if (s.file) await r.readFull(e);
+  else await r.readDb(e);
+  const { data, time } = await r.result(e, true);
+  return { data, time };
 }
 
 const MOD = "mods/mentions";
@@ -507,7 +767,6 @@ export default class Mentions extends View {
     this.filterFocused = false;
     this.usingKeys = false;
     this.panelWidth = 420;
-    this.branches = new Map();
     this.cached = new Map();
     this.excerpts = new Map();
     this.htmlTitles = new Map();
@@ -540,7 +799,7 @@ export default class Mentions extends View {
     this.bPendingWheel = null;
     this.bFlushScheduled = false;
     this.bPausedForHide = false;
-    this.sessionCache = new Map();
+    this.reader = new SessionReader();
     this.lastRefreshAt = 0;
     this.cacheId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     this.cacheSerial = 0;
@@ -763,61 +1022,50 @@ export default class Mentions extends View {
     if (!force && !this.isVisible()) return;
     this.loading = true;
     this.lastRefreshAt = Date.now();
+    let again = false;
     cx.spawn(async (cx) => {
       try {
         await this.loadSettings();
-        // Fast stat-only path: when re-polling the same file-backed session and size/mtime didn't change,
-        // skip hc get + lsof + 2MB tail + parseSession + 200x file existence checks.
-        const prev = this.sessionCache.get(terminal);
-        let session = null, stamp = null;
-        if (prev?.session?.file && this.state.terminal === terminal && this.state.key === prev.session.key) {
-          const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [prev.session.file], prev.session.on);
-          const curStamp = stRes.code === 0 ? stRes.stdout.trim() : "";
-          if (curStamp && curStamp === prev.stamp) return;
-          if (curStamp) { session = prev.session; stamp = curStamp; }
-        }
-        if (!session) {
-          session = await resolveSession(terminal, agentEntry);
-          if (session.file) {
-            const stRes = await sh('stat -f "%z:%m" "$1" 2>/dev/null', [session.file], session.on);
-            stamp = stRes.code === 0 ? stRes.stdout.trim() : "";
-          }
-        }
-        const where = `${session.on ?? ""}:${session.cwd ?? ""}`;
-        if (session.cwd && !this.branches.has(where)) {
-          const b = await exec("git", ["-C", session.cwd, "rev-parse", "--abbrev-ref", "HEAD"], ...(session.on ? [{ on: session.on }] : []));
-          this.branches.set(where, b.code === 0 ? b.stdout.trim() : null);
-        }
-        const st = await load(session, session.cwd ? this.branches.get(where) : null);
-        if (this.closed || this.last !== terminal) return;
-        if (session.file && stamp) this.sessionCache.set(terminal, { session, stamp });
-        if (this.state.key !== session.key) {
-          this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q, category: this.ui.category };
-          this.browserPause();
-          this.releasePreviewState();
-          this.previewItem = null;
-          this.previewState = null;
-        }
-        this.state = {
-          ...st, terminal, key: session.key, file: session.file ?? null,
-          agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "", sessionTitle: session.title ?? "",
-          machine: session.on ?? null, home: session.home ?? home(),
-        };
-        this.sync(cx);
+        const shownKey = this.state.terminal === terminal ? this.state.key : null;
+        // Back on a terminal read before: its last list shows at once while the poll catches up.
+        const cached = shownKey ? null : this.reader.cached(terminal);
+        if (cached) this.show(terminal, cached, cx);
+        const r = await this.reader.fetch(terminal, agentEntry, { shownKey: cached ? cached.session.key : shownKey, returning: !shownKey });
+        if (this.closed || this.last !== terminal || r.unchanged) return;
+        this.show(terminal, r, cx);
+        again = Boolean(r.partial);
       } catch (e) {
         if (this.closed || this.last !== terminal) return;
         this.refreshFailed(terminal, e, cx);
       } finally {
         this.loading = false;
-        if (!this.closed && this.last !== terminal) this.refresh(cx);
+        // A first paint leaves older turns and text paths for a second read right away.
+        if (!this.closed && (this.last !== terminal || again)) this.refresh(cx, again);
       }
     });
+  }
+
+  // A session read (or its cached copy) becomes the view's state; a different session starts a fresh UI.
+  show(terminal, { session, data, time }, cx) {
+    if (this.state.key !== session.key) {
+      this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q, category: this.ui.category };
+      this.browserPause();
+      this.releasePreviewState();
+      this.previewItem = null;
+      this.previewState = null;
+    }
+    this.state = {
+      data, time, terminal, key: session.key, file: session.file ?? null,
+      agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "", sessionTitle: session.title ?? "",
+      machine: session.on ?? null, home: session.home ?? home(),
+    };
+    this.sync(cx);
   }
 
   // A session that could not be read. A file not written yet (Pi writes lazily, and rotates on compaction) fixes
   // itself: keep the last good list and try again on the next sync. Anything else shows as a calm problem state.
   refreshFailed(terminal, e, cx) {
-    this.sessionCache.delete(terminal);
+    this.reader.forget(terminal);
     const problem = describeProblem(e, this.state.home ?? home());
     if (problem.tone === "wait" && this.state.terminal === terminal && this.state.data) return;
     this.state = { terminal, error: String(e?.message ?? e), problem };

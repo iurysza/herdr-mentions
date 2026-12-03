@@ -27,7 +27,7 @@ flowchart TB
 
 Every refresh cycle checks `focused()` for the active terminal, inspects Herdr metadata and foreground process arguments via `hc`, and classifies the agent with `detectAgent()`. Resolution follows an explicit priority waterfall per harness:
 
-1. **Pi**: reads `pi.session.file` (or absolute `pi.session`) terminal label first, then `--session` argv flag, then the root session file under `~/.pi/agent/sessions/--<cwd>--/` closest to process start time (within 4 seconds, using launch prompt as tie-breaker).
+1. **Pi**: reads `pi.session.file` (or absolute `pi.session`) terminal label first, then `--session` argv flag, then the root session file under `~/.pi/agent/sessions/--<cwd>--/` named within 4 seconds of the process start, then within 4 seconds of the Herdr terminal's start (`created_ms`), using the launch prompt as tie-breaker. The terminal start covers a Pi that quit and came back on the same session (`pi -c`, `pi -r`, an update) when no label says so: its new process start matches no file name. One shell call returns the process start and the first line of every candidate.
 2. **Antigravity CLI (`agy`)**: checks open `presence/<uuid>.lock` or `conversations/<uuid>.db` handles via `lsof`, then `--conversation`, `--resume` or `-r` flags, then `conversation_summaries.db` matched by workspace URI. Reads `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`.
 3. **Claude Code**: checks `~/.claude/sessions/<pid>.json`, then `--resume` or `--session-id` flags, then `~/.claude/projects/<slug>/*.jsonl` matched by start time or recency. Skips `tool_result` turns and sidechain records.
 4. **Codex**: checks open rollout JSONL or `thread-writer-locks/<uuid>.lock` via `lsof`, then `resume <id>`, `--session` or `--thread` flags, then `~/.codex/state_5.sqlite` matched by `cwd` and time. Parses `apply_patch`, `exec` wrappers and `function_call`.
@@ -35,6 +35,17 @@ Every refresh cycle checks `focused()` for the active terminal, inspects Herdr m
 6. **OpenCode**: checks `-s` or `--session` flags, then `~/.local/share/opencode/opencode.db` (`session_v2`), reading `session_message` and `session_part` through read-only `sqlite3`.
 
 Transcript reads are capped at the tail 2 MB and 30 recent turns so large sessions do not stall the UI thread.
+
+## Session reads
+
+`SessionReader` in `mod/mentions/main.js` keeps each terminal's session between polls: the resolved session, the byte offset read so far, an incremental parser (`createParser()` in `mod/mentions/model.js`), which text-found paths exist, and the last result.
+
+- **First paint**: one round trip returns size, branch and first line. It also returns the newest 128 KB of records that Mentions keeps from the 2 MB window. Text-found paths not checked yet stay hidden, and the result is `partial`.
+- **Fill in**: the panel fetches again at once. It reads the older part of the window in parallel with the poll, restarts the parser on the whole text, and checks the new paths in one call.
+- **Polls**: one call returns the size and only the complete lines appended since the last offset. A file that shrank is read again from the start. The offset moves only after every read of that fetch succeeded.
+- **Session switches**: every 10 s, and on return to a terminal, `hc get` and the resolver run again. A session switch that changes no pid, label or argv (Claude `/clear`, Codex `/new`, OpenCode, a Pi file that appears late) still moves the panel to the new session.
+- **Line-exact reads**: `SPAN_PERL` runs on the session's own Mac. It reads a byte span, cuts only at line ends and reports the exact span it covers. A record is therefore never split between reads, and neither is a UTF-8 character. It drops records Mentions never uses (`SLIM_SKIP_PERL`: tool output, and Pi bookkeeping such as `compaction` and `custom`). `skippableRecord()` is the same rule in JS. Reads from a linked Mac are gzipped there and unpacked here, because the link moves about 0.5 MB/s.
+- **Path checks**: each text path is checked once. A missing one is checked again after 30 s.
 
 ## Transcript parsing and tree building
 
@@ -70,3 +81,13 @@ herdr-app check ~/.config/herdr-app/mods/mentions
 ```
 
 Additional focused check scripts live at `mod/mentions/check-sessions.cjs` and `mod/mentions/check-actions.cjs`.
+
+Two scripts in `bench/` cover speed and parse fidelity:
+
+```sh
+# Load time inside the live app (QuickJS, real hc round trips): cold first paint, complete, polls, switch-back.
+bench/run.sh work-herdr/t16c:t17b t17b:work-herdr/t16c
+bench/run.sh --rev 2529ce4 work-herdr/t16c:t17b t17b:work-herdr/t16c   # the same, for an older build
+# The parser, fed at once, in pieces or through the Perl filter, must read real sessions exactly as the old one did.
+node bench/parity.mjs
+```

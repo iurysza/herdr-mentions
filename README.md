@@ -29,7 +29,7 @@ flowchart LR
   Model -->|"Enter / e / o / y"| Actions["Herdr Files, Neovim, macOS app, clipboard"]
 ```
 
-Mentions refreshes every 4 seconds and reads up to 30 recent turns from the last 2 MB of the active session transcript:
+Mentions refreshes every 4 seconds and reads up to 30 recent turns from the last 2 MB of the active session transcript. It paints from the newest 128 KB of records first and fills in the rest right after. Each poll reads only the complete lines the agent appended since the last one, and returning to a terminal shows its last list at once. Tool output and Pi bookkeeping records never leave the session's Mac, and reads from a linked Mac travel gzipped:
 
 - Switch between **Turns** (`t`) and **Files** (`f` or `r`) while keeping selection on the active item.
 - **Turns** groups items chronologically, placing written files first and 4-up image thumbnail strips after regular files.
@@ -44,7 +44,7 @@ Mentions detects the active agent from Herdr terminal metadata and foreground pr
 
 | Agent | Detection | Session resolution |
 | --- | --- | --- |
-| Pi | `pi.session.file` label, `pi` app or binary | `pi.session.file` (or absolute `pi.session`) label, `--session` flag or root session under `~/.pi/agent/sessions/--<cwd>--/` matched by start time |
+| Pi | `pi.session.file` label, `pi` app or binary | `pi.session.file` (or absolute `pi.session`) label, `--session` flag or root session under `~/.pi/agent/sessions/--<cwd>--/` matched by process start, then by terminal start (a Pi restarted on the same session) |
 | Antigravity CLI | `antigravity` or `agy` | Open `presence/<uuid>.lock` or `conversations/<uuid>.db` via `lsof`, `--conversation`/`--resume`/`-r` flag or `conversation_summaries.db` matched by workspace URI |
 | Claude Code | `claude-code` or `claude` | `~/.claude/sessions/<pid>.json`, `--resume`/`--session-id` flag or `~/.claude/projects/<slug>/*.jsonl` matched by start time |
 | Codex | `codex` | Open rollout or `thread-writer-locks/<uuid>.lock` via `lsof`, `resume <id>`/`--session`/`--thread` flag or `~/.codex/state_5.sqlite` matched by `cwd` and time |
