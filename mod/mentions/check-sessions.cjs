@@ -406,6 +406,37 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  await check("a failed read of the older part keeps the list and reads the window again (Bugbot)", async () => {
+    const os = require("node:os"), { spawnSync } = require("node:child_process");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mentions-older-"));
+    const file = path.join(dir, "2026-12-01T12-00-58-023Z_o.jsonl");
+    const rec = (role, text, ts) => JSON.stringify({ type: "message", timestamp: new Date(ts).toISOString(), message: { role, content: [{ type: "text", text }] } }) + "\n";
+    const t = Date.UTC(2026, 11, 1, 12, 1, 0), filler = "lorem ipsum ".repeat(1700);
+    let body = JSON.stringify({ type: "session", id: "o", timestamp: "2026-12-01T12:00:58.023Z", cwd: dir }) + "\n";
+    for (let i = 0; i < 40; i++) body += rec("user", `turn ${i}`, t + i * 1000) + rec("assistant", filler, t + i * 1000 + 500);
+    fs.writeFileSync(file, body);
+    const info = { cwd: dir, labels: { "pi.session.file": file }, status: { app: "pi" }, foreground: { pid: 9, cwd: dir, argv: ["pi"] } };
+    const calls = [];
+    let failOlder = true;
+    const { SessionReader, READ_FULL, READ_RANGE } = harness({
+      info,
+      onExec: (cmd, args) => {
+        const is = (x) => typeof args[1] === "string" && args[1].endsWith(x);
+        if (is(READ_RANGE) && failOlder) { failOlder = false; calls.push("older:fail"); return { code: 1, stdout: "", stderr: "gunzip: broken" }; }
+        if (is(READ_FULL)) calls.push(`full:${args[6]}`);
+        const r = spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 64 << 20 });
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+      },
+    });
+    const reader = new SessionReader();
+    assert.equal((await reader.fetch("t1")).partial, true);
+    const b = await reader.fetch("t1", null, { shownKey: file });
+    assert.deepEqual(calls, ["full:131072", "older:fail", "full:0"]);
+    assert.equal(b.data.turns.length, 30);
+    assert.equal(b.data.turns.at(-1).label, "turn 39");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   await check("a tool-output record cut by the first window never swallows the record after it", async () => {
     // The 256 KB window starts 40 bytes into a large tool result: before that marker, so a per-half filter would
     // keep its head in the older part and drop its tail, gluing the head to "the lost turn" (review finding).

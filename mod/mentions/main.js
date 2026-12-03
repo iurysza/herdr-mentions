@@ -460,7 +460,8 @@ class SessionReader {
       const [i, more, olderText] = await Promise.all([
         recheck ? terminalInfo(terminal) : null,
         polling ? this.readMore(e) : null,
-        older ? this.readRange(e, older) : null,
+        // A failed read of the older part is handled like a file that changed under us: read the window again.
+        older ? this.readRange(e, older).catch(() => undefined) : null,
       ]);
       info = i;
       // Same terminal facts can still hold a new session (Claude /clear, Codex /new, OpenCode, a Pi whose file
@@ -477,7 +478,7 @@ class SessionReader {
           if (title !== e.session.title) { e.session = { ...e.session, title }; changed = true; }
         }
         if (!e.session.file) { await this.readDb(e); changed = true; }
-        else if (!polling || more.reset) { await this.readFull(e); changed = true; }
+        else if (!polling || more.reset || olderText === undefined) { await this.readFull(e); changed = true; }
         else {
           if (older) { this.prepend(e, olderText); changed = true; }
           e.offset = more.end;
