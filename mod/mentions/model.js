@@ -817,10 +817,33 @@ export function scan(text) {
 }
 
 // ---- session -> data ----
+// Records Mentions never reads are most of a session's bytes: Pi's compaction summaries and extension entries, and
+// tool output (Pi tool results, Claude tool_result turns, Codex call outputs). A marker with an unescaped `":"` can
+// only be JSON structure, never text inside a string, so such a line is skipped without paying for JSON.parse.
+// SLIM_PERL is the same rule for the session's own Mac, so those bytes never cross the link to a linked machine.
+const SKIP_BIG = 4096;
+// Tested on the line's first 40 characters: QuickJS tries an anchored regex at every position of a 100 KB line.
+const SKIP_PI_TYPES = /^\{"type":"(?:compaction|branch_summary|custom|custom_message)"/;
+const SKIP_MARKERS = ['"role":"toolResult"', '"type":"function_call_output"', '"type":"custom_tool_call_output"'];
+export function skippableRecord(raw) {
+  if (raw.startsWith('{"type":"') && SKIP_PI_TYPES.test(raw.slice(0, 40))) return true;
+  if (raw.length < SKIP_BIG || raw.startsWith('{"oc_type"')) return false;
+  for (const m of SKIP_MARKERS) if (raw.includes(m)) return true;
+  return raw.includes('"type":"tool_result"') && raw.includes('"type":"user"');
+}
+export const SLIM_SKIP_PERL = '/^\\{"type":"(?:compaction|branch_summary|custom|custom_message)"/ || (length($_) >= 4096 && !/^\\{"oc_type"/ && (/"role":"toolResult"|"type":"function_call_output"|"type":"custom_tool_call_output"/ || (/"type":"tool_result"/ && /"type":"user"/)))';
+export const SLIM_PERL = `print unless ${SLIM_SKIP_PERL};`;
+
 // `tail` is the end of a session file (a cut first line is skipped as unparsable). Supports Pi, Antigravity CLI,
 // Claude Code, Codex, Cursor and OpenCode records. Result:
 //   roots: { [id]: { label, tag, path } }, turns: [{ id, time, label, full, ts }] oldest first, entries: [one per file per turn].
 export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns = 30 } = {}) {
+  return createParser({ cwd, home, now, branch }).feed(tail).snapshot({ now, maxTurns });
+}
+
+// The same parse, fed a session in pieces: feed() the complete lines a read brought, snapshot() whenever the view
+// needs data. A poll then parses only what the agent appended instead of the whole tail again.
+export function createParser({ cwd, home, now = 0, branch = null, keepTurns = 60 } = {}) {
   const roots = {}, turns = [], seenIds = new Set();
   let cur = null, last = now;
   const open = (ts, text) => {
@@ -895,16 +918,19 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
     }
   };
 
-  for (const raw of tail.split("\n")) {
-    if (!raw.startsWith("{")) continue;
+  const line = (raw) => {
+    if (!raw.startsWith("{") || skippableRecord(raw)) return;
     let o;
-    try { o = JSON.parse(raw); } catch { continue; }
+    try { o = JSON.parse(raw); } catch { return; }
+    record(o);
+  };
+  const record = (o) => {
 
     // ---- OpenCode (exported from opencode.db as `{ oc_type, ts, data }`) ----
     if (typeof o.oc_type === "string") {
       const ts = (last = typeof o.ts === "number" ? o.ts : last);
       const d = o.data ?? {};
-      if (o.oc_type === "user") { open(ts, d.text ?? textOf(d.content)); continue; }
+      if (o.oc_type === "user") { open(ts, d.text ?? textOf(d.content)); return; }
       if (o.oc_type === "assistant") {
         if (!cur) open(ts, null);
         for (const it of Array.isArray(d.content) ? d.content : []) {
@@ -918,7 +944,7 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
           addToolUse(d.name || d.tool, d.state?.input ?? d.input ?? d.args ?? {}, ts);
         } else if (d.type === "text") addText(d.text, ts);
       }
-      continue;
+      return;
     }
 
     // ---- Antigravity CLI (`transcript.jsonl`) ----
@@ -926,7 +952,7 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
       const ts = (last = stampOf(o, o, last));
       if (o.type === "USER_INPUT") {
         open(ts, unwrapTag(String(o.content ?? ""), "USER_REQUEST"));
-        continue;
+        return;
       }
       if (!cur) open(ts, null);
       if (Array.isArray(o.tool_calls)) {
@@ -946,7 +972,7 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
         }
       }
       addText(o.content, ts);
-      continue;
+      return;
     }
 
     // ---- Codex (`rollout-*.jsonl`) ----
@@ -956,17 +982,17 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
       if (o.type === "event_msg") {
         if (p.type === "user_message" && typeof p.message === "string") openDedup(ts, p.message);
         else if (p.type === "agent_message" && typeof p.message === "string") { if (!cur) open(ts, null); addText(p.message, ts); }
-        continue;
+        return;
       }
       if (p.type === "message" && p.role === "user") {
         const txt = textOf(p.content);
         if (!CODEX_BOILERPLATE.test(txt)) openDedup(ts, txt);
-        continue;
+        return;
       }
       if (p.type === "message" && p.role === "assistant") {
         if (!cur) open(ts, null);
         addText(textOf(p.content), ts);
-        continue;
+        return;
       }
       if (p.type === "custom_tool_call") {
         if (!cur) open(ts, null);
@@ -977,7 +1003,7 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
           for (const fp of parseApplyPatchPaths(inp)) addWrite(fp, "apply_patch", ts);
           addCommand(inp.replace(/\\n/g, "\n"), ts);
         }
-        continue;
+        return;
       }
       if (p.type === "function_call") {
         if (!cur) open(ts, null);
@@ -985,27 +1011,27 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
         try { a = typeof p.arguments === "string" ? JSON.parse(p.arguments) : (p.arguments ?? {}); } catch { /* ignore */ }
         addToolUse(p.name, a, ts);
       }
-      continue;
+      return;
     }
 
     // ---- Claude Code (`~/.claude/projects/<slug>/<id>.jsonl`) ----
     if ((o.type === "user" || o.type === "assistant") && o.message) {
-      if (o.isSidechain || o.isMeta) continue;
+      if (o.isSidechain || o.isMeta) return;
       const m = o.message;
       const ts = (last = stampOf(o, m, last));
       if (o.type === "user") {
-        if (Array.isArray(m.content) && m.content.some((x) => x && x.type === "tool_result")) continue;
+        if (Array.isArray(m.content) && m.content.some((x) => x && x.type === "tool_result")) return;
         const txt = textOf(m.content);
         if (labelOf(txt) !== "(no text)") open(ts, txt);
-        continue;
+        return;
       }
-      if (!Array.isArray(m.content)) continue;
+      if (!Array.isArray(m.content)) return;
       if (!cur) open(ts, null);
       for (const it of m.content) {
         if (it?.type === "tool_use") addToolUse(it.name, it.input ?? {}, ts);
         else if (it?.type === "text") addText(it.text, ts);
       }
-      continue;
+      return;
     }
 
     // ---- Cursor (`~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`) ----
@@ -1016,23 +1042,23 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
         const parsedTs = parseCursorTimestamp(rawTxt);
         const ts = (last = Number.isFinite(parsedTs) ? parsedTs : stampOf(o, m, last));
         open(ts, unwrapTag(rawTxt, "user_query"));
-        continue;
+        return;
       }
-      if (!Array.isArray(m.content)) continue;
+      if (!Array.isArray(m.content)) return;
       if (!cur) open(last, null);
       for (const it of m.content) {
         if (it?.type === "tool_use") addToolUse(it.name, it.input ?? {}, last);
         else if (it?.type === "text") addText(it.text, last);
       }
-      continue;
+      return;
     }
 
     // ---- Pi (`~/.pi/agent/sessions/--...--/*.jsonl`) ----
     const m = o.message;
-    if (o.type !== "message" || !m) continue;
+    if (o.type !== "message" || !m) return;
     const ts = (last = stampOf(o, m, last));
-    if (m.role === "user") { open(ts, textOf(m.content)); continue; }
-    if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+    if (m.role === "user") { open(ts, textOf(m.content)); return; }
+    if (m.role !== "assistant" || !Array.isArray(m.content)) return;
     if (!cur) open(ts, null);
     for (const it of m.content) {
       if (it.type === "toolCall") {
@@ -1042,10 +1068,20 @@ export function parseSession(tail, { cwd, home, now = 0, branch = null, maxTurns
         else if (it.name === "bash" && typeof a.command === "string") addCommand(a.command, ts);
       } else if (it.type === "text") addText(it.text, ts);
     }
-  }
-  const kept = turns.slice(-maxTurns), entries = [];
-  for (const t of kept) for (const e of t.mentions.values()) entries.push({ ...e, age: ageOf(now - e.ts) });
-  return { roots, turns: kept.map(({ mentions, ...t }) => t), entries, home, cwd, now };
+  };
+  return {
+    feed(text) {
+      for (const raw of text.split("\n")) line(raw);
+      // Only the newest turns are ever shown; a long-lived parser drops the rest in batches.
+      if (turns.length > keepTurns * 2) turns.splice(0, turns.length - keepTurns);
+      return this;
+    },
+    snapshot({ now = 0, maxTurns = 30 } = {}) {
+      const kept = turns.slice(-maxTurns), entries = [];
+      for (const t of kept) for (const e of t.mentions.values()) entries.push({ ...e, age: ageOf(now - e.ts) });
+      return { roots: { ...roots }, turns: kept.map(({ mentions, ...t }) => t), entries, home, cwd, now };
+    },
+  };
 }
 
 // Paths found by a regex only count when they are files on disk (main.js asks the shell); the rest are tool-call paths.

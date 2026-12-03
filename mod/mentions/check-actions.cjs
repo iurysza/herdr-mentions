@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
+    + "\nglobalThis.m = { SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -286,13 +286,14 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     // A session file not written yet keeps the last good list and never becomes an error; with no list yet it waits calmly.
     let synced = 0;
     mod.sync = () => { synced++; };
-    mod.sessionCache = new Map([["t1", {}]]);
+    const forgot = [];
+    mod.reader = { forget: (t) => forgot.push(t) };
     const good = { terminal: "t1", data: { roots: {}, turns: [], entries: [] } };
     mod.state = good;
     mod.refreshFailed("t1", new Error(`Session file not found: ${file}`), {});
     assert.equal(mod.state, good);
     assert.equal(synced, 0);
-    assert.equal(mod.sessionCache.has("t1"), false, "the next sync resolves the session again");
+    assert.deepEqual(forgot, ["t1"], "the next sync resolves the session again");
     mod.state = {};
     mod.refreshFailed("t1", new Error(`Session file not found: ${file}`), {});
     assert.equal(mod.state.problem.tone, "wait");

@@ -1,0 +1,22 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    # macOS: the session reader's checks run its real shell scripts (BSD stat, perl, gzip).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Mentions checks
+        run: |
+          for f in mod/mentions/check-*.cjs; do
+            echo "== $f"
+            node "$f"
+          done
