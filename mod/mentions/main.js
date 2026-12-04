@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -589,10 +589,12 @@ class SessionReader {
     let start = e.start;
     if (!Number.isFinite(start) && Number.isFinite(s.created)) start = s.created;
     if (!Number.isFinite(start) && data.turns.length) start = data.turns[0].ts;
-    const soft = softPaths(data);
-    const exists = check ? await this.existing(e, soft) : new Set(soft.filter((p) => e.seen.get(p)?.ok));
-    const unchecked = !check && soft.some((p) => !e.seen.has(p));
-    return (e.last = { session: s, data: keepExisting(data, exists), time: Number.isFinite(start) ? clock(start) : "—", partial: Boolean(e.older) || unchecked });
+    const soft = softPaths(data), hard = hardPaths(data);
+    const exists = check ? await this.existing(e, [...soft, ...hard]) : new Set([...soft, ...hard].filter((p) => e.seen.get(p)?.ok));
+    const unchecked = !check && [...soft, ...hard].some((p) => !e.seen.has(p));
+    // A tool's file folds away only once a check said it is gone; one not yet asked about stays where it is.
+    const missing = new Set(hard.filter((p) => e.seen.has(p) && !exists.has(p)));
+    return (e.last = { session: s, data: markGone(keepExisting(data, exists), missing), time: Number.isFinite(start) ? clock(start) : "—", partial: Boolean(e.older) || unchecked });
   }
 
   // Which of `paths` are files. Each is asked once (a missing one again after RECHECK_MISSING_MS), all new ones in
@@ -1088,7 +1090,7 @@ export default class Mentions extends View {
     const paths = new Map();
     if (this.previewItem?.isImg && this.previewItem?.path) paths.set(this.previewItem.path, this.previewItem.name);
     for (const r of [v.cur, ...v.rows]) {
-      if (r?.isImg && r.path) paths.set(r.path, r.name);
+      if (r?.isImg && r.path && !r.gone) paths.set(r.path, r.name);
       if (paths.size === 32) break;
     }
     this.wanted = paths;
@@ -1208,7 +1210,7 @@ export default class Mentions extends View {
     if (this.closed) return;
     const textTodo = [], qlTodo = [];
     for (const r of v.rows) {
-      if (r.previewKind === "url" && this.isExternal(r)) continue;
+      if (r.gone || (r.previewKind === "url" && this.isExternal(r))) continue;
       if (r.previewKind === "url" && /^https?:\/\//i.test(r.url ?? "") && !this.qlThumbs.has(r.url)) {
         if (qlTodo.length < 12) qlTodo.push(r);
         continue;
@@ -1889,14 +1891,14 @@ export default class Mentions extends View {
     const idx = items.findIndex((r) => r.fk === this.previewItem.fk || r.id === this.previewItem.id);
     if (idx < 0) return;
     let i = idx + delta;
-    while (items[i] && this.isExternal(items[i])) i += delta; // sign-in links have no inline preview
+    while (items[i] && (this.isExternal(items[i]) || items[i].gone)) i += delta; // sign-in links and gone files have no inline preview
     if (items[i]) this.openPreview(items[i], cx);
   }
 
   act(key, r, cx) {
     if (!r) return false;
     if (r.isHeader) {
-      if (key !== "enter") return false;
+      if (key !== "enter" && key !== "space") return false;
       this.toggle(r.gid, cx);
       return true;
     }
@@ -1933,6 +1935,7 @@ export default class Mentions extends View {
       }
       if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && !this.machine()) { this.nvim(this.previewItem); return true; }
       if (key === "y") return this.act("y", this.previewItem, cx);
+      if (key === "a" && this.previewState?.kind !== "plannotator" && this.canAnnotate(this.previewItem)) { this.openPlannotator(this.previewItem, cx); return true; }
       return false;
     }
     if (this.settingsDlg) {
@@ -2059,11 +2062,14 @@ export default class Mentions extends View {
         .when(!first && depth === 0, (el) => el.mt(6)), r, v, t);
       return guides(base, depth)
         .child(svg(`${MOD}/icons/chevron-${r.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-        .when(byTurn, (el) => el
+        .when(byTurn && r.isGone, (el) => el
+          .child(svg(`${MOD}/icons/x.svg`).size(13).flex_none().text_color(t.dim))
+          .child(label(r.title).flex_1().text_size(12).font_medium().text_color(t.muted)))
+        .when(byTurn && !r.isGone, (el) => el
           .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.title)))
           .child(label(r.sub).flex_1().text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
         .when(!byTurn, (el) => el
-          .child(svg(`${MOD}/icons/${r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(13).flex_none().text_color(t.dim))
+          .child(svg(`${MOD}/icons/${r.isGone ? "x" : r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(13).flex_none().text_color(t.dim))
           .child(label(r.title).when(Boolean(r.sub), (l) => l.max_w(220)).when(!r.sub, (l) => l.flex_1())
             .text_size(12).font_medium().text_color(alpha(t.foreground, depth === 0 ? "e6" : "d9")))
           .when(Boolean(r.sub), (e) => e.child(label(r.sub).flex_1().text_size(11).text_color(t.dim))))
@@ -2323,7 +2329,7 @@ export default class Mentions extends View {
     const selected = v.selId === r.id;
     const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
     const external = this.isExternal(r);
-    const annotatable = !external && this.canAnnotate(r);
+    const annotatable = !external && !r.gone && this.canAnnotate(r);
     const thumb = this.artifactThumb(r, t);
     const showCorner = this.hoverCard === r.id || selected;
     const face = external && showCorner
@@ -2335,14 +2341,14 @@ export default class Mentions extends View {
         ? thumb.child(h_flex().id(`m-art-ann-${r.id}`).absolute().top(6).right(6).size(22).items_center().justify_center().rounded(5)
           .bg(alpha(t.background, "eb")).border_1().border_color(alpha(t.foreground, "28")).cursor_pointer()
           .role("button").accessibility_label("Annotate in Plannotator").tooltip("Annotate in Plannotator (a)")
-          .hover((s) => s.bg(t.solid).border_color(t.solid).text_color(t.solid_foreground))
-          .text_color(t.foreground)
+          .hover((s) => s.bg(alpha(t.accent, "33")).border_color(t.accent))
           .on_click((_e, cx) => {
             cx.stop_propagation();
             this.usingKeys = false;
             this.openPlannotator(r, cx);
           })
-          .child(svg(`${MOD}/icons/plannotator.svg`).size(12)))
+          // The icon draws in currentColor: give the svg its own colour, or it comes out blank.
+          .child(svg(`${MOD}/icons/plannotator.svg`).size(12).flex_none().text_color(t.foreground)))
         : thumb;
 
     return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(8).border_1().cursor_pointer()
@@ -2374,7 +2380,20 @@ export default class Mentions extends View {
       children.push(emptyState(t, info));
     } else {
       (v.sections ?? []).forEach((sec, si) => {
-        children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
+        if (sec.gone) {
+          const selected = v.selId === GONE.id;
+          children.push(h_flex().id("m-art-gone").mt(si === 0 ? 4 : 12).mb(6).px(4).h(24).gap(6).items_center().rounded(5).cursor_pointer()
+            .border_1().border_color(selected && this.usingKeys ? t.accent : "#00000000")
+            .when(selected, (s) => s.bg(alpha(t.foreground, "10")))
+            .hover((s) => s.bg(alpha(t.foreground, "0a")))
+            .role("button").accessibility_label(`${sec.label}, ${sec.count} ${sec.count === 1 ? "file" : "files"}`)
+            .tooltip("Files the agent named that are no longer on disk")
+            .on_click((_e, cx) => { this.usingKeys = false; this.toggle(GONE.id, cx); })
+            .child(svg(`${MOD}/icons/chevron-${sec.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+            .child(div().text_size(12).font_medium().text_color(t.muted).child(sec.label))
+            .child(mono(div().text_size(11).text_color(t.dim).child(String(sec.count)))));
+          if (sec.isClosed) return;
+        } else children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
         for (let i = 0; i < sec.items.length; i += cols) {
           const slice = sec.items.slice(i, i + cols);
           children.push(h_flex().w_full().min_w(0).gap(8).mb(8).children(
@@ -2507,6 +2526,7 @@ export default class Mentions extends View {
           .on_click((_e, cx) => this.cycleBrowserZoom(cx))
           .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
+        .when(!isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
         .when(!isPlannotator && !r.isUrl && !this.machine(), (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
         .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
         .when(!isPlannotator || Boolean(plannotatorUrl), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || kind === "url" ? "external-link" : "app-window", isPlannotator || kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))

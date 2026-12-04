@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -893,6 +893,43 @@ check("Plannotator eligibility, URL extraction, and JSON result parsing", () => 
   assert.deepEqual(plain(parsePlannotatorResult('{"decision":"approved","message":""}')), { shouldSend: false, decision: "approved", message: "" });
   assert.deepEqual(plain(parsePlannotatorResult('{"decision":"annotated","message":"Fix line 4"}')), { shouldSend: true, decision: "annotated", message: "Fix line 4" });
   assert.deepEqual(plain(parsePlannotatorResult('{"decision":"approved","message":"Looks good, tighten intro"}')), { shouldSend: true, decision: "approved", message: "Looks good, tighten intro" });
+});
+
+check("a tool's file that is gone folds into a closed Not on disk group in every view; unchecked ones stay put", () => {
+  const hard = hardPaths(raw);
+  assert.ok(hard.includes("/tmp/pin-lead/after.png") && hard.includes("/Users/u/notes/plan.md"), JSON.stringify(hard));
+  assert.ok(!hard.some((p) => softPaths(raw).includes(p) && !raw.entries.some((e) => !e.soft && e.path === p)), "only tool-named paths");
+  // Nothing marked yet (first paint, not asked about): the file shows where it always did.
+  const before = buildArtifacts(data, {});
+  assert.ok(before.rows.some((r) => r.name === "plan.md" && !r.gone) && !before.rows.some((r) => r.id === "gone"));
+  const goneData = markGone(data, new Set(["/tmp/pin-lead/after.png", "/Users/u/notes/plan.md"]));
+  for (const view of ["artifacts", "turn", "files"]) {
+    const v = buildView(goneData, { view });
+    const head = v.rows.find((r) => r.id === "gone");
+    assert.ok(head && head.isHeader && head.isClosed && head.count === 2, `${view}: closed header with count`);
+    assert.equal(v.rows.at(-1).id, "gone", `${view}: header is last and folded`);
+    assert.ok(!v.rows.some((r) => !r.isHeader && (r.name === "plan.md" || r.name === "after.png")), `${view}: gone files are hidden`);
+    const open = buildView(goneData, { view, opened: { gone: true } });
+    const kids = open.rows.filter((r) => r.parentId === "gone");
+    assert.deepEqual(plain(kids.map((r) => r.name).sort()), ["after.png", "plan.md"], `${view}: opens to the gone files`);
+    assert.ok(kids.every((r) => r.gone && r.depth === 1));
+    // A filter opens it, like every other group.
+    assert.ok(buildView(goneData, { view, q: "plan" }).rows.some((r) => r.parentId === "gone" && r.name === "plan.md"), `${view}: filter reaches inside`);
+  }
+  const art = buildArtifacts(goneData, {});
+  assert.equal(art.counts.all, art.rows.filter((r) => !r.isHeader).length, "category counts leave gone files out");
+  const sec = art.sections.at(-1);
+  assert.ok(sec.gone && sec.isClosed && sec.items.length === 0 && sec.count === 2);
+  assert.ok(!buildArtifacts(goneData, { category: "documents" }).rows.some((r) => r.name === "after.png"), "category filter applies inside the group");
+  // Keys: Artifacts stays a flat list; the header folds with l/enter, and h on a child goes back to it.
+  const ids = art.rows.map((r) => r.id);
+  assert.equal(stepKey("G", art.rows, ids[0]).sel, "gone");
+  assert.deepEqual(plain(stepKey("l", art.rows, "gone", {})), { toggle: "gone" });
+  assert.equal(stepKey("l", art.rows, ids[0], {}).sel, ids[1], "l still steps in the flat grid");
+  assert.equal(stepKey("h", art.rows, ids[1], {}).sel, ids[0], "h still steps back in the flat grid");
+  const openArt = buildArtifacts(goneData, { opened: { gone: true } });
+  const child = openArt.rows.find((r) => r.parentId === "gone");
+  assert.equal(stepKey("h", openArt.rows, child.id, { gone: true }).sel, "gone");
 });
 
 console.log(`\n${passed} checks passed`);

@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -415,6 +415,99 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     await new Promise((r) => setTimeout(r, 20));
     const stopCall = launched.find((c) => c.args.includes("stop"));
     assert.ok(stopCall && stopCall.args.includes("/tmp/p1.json"), "stops Plannotator on Back/close");
+  });
+
+  await check("a markdown preview has an Annotate button and the a key; Plannotator's own view drops both and Back closes it", async () => {
+    const { mod, launched } = make({
+      result: (cmd, args) => args.includes("start")
+        ? { code: 0, stdout: JSON.stringify({ ok: true, id: "p2", pid: 1, url: "http://localhost:55124", stateFile: "/tmp/p2.json" }), stderr: "" }
+        : { code: 0, stdout: "{}", stderr: "" },
+    });
+    const t = new Proxy({}, { get: () => "#808080" });
+    Object.assign(mod, {
+      externalDomains: ["github.com"], qlThumbs: new Map(), state: { terminal: "t7", agent: "pi", title: "Pi" },
+      ui: { view: "artifacts" }, previewSeq: 0, bNav: { url: "", title: "", canBack: false, canForward: false }, bZoom: 1,
+      browserOpen() {}, browserPause() {}, browserSend() {},
+      bFrames: [], bError: "", bStatus: "", bLoading: false, bDialog: null, bIncoming: null,
+    });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const doc = { id: "d", name: "plan.md", path: "/tmp/plan.md", previewKind: "markdown" };
+    const img = { id: "i", name: "s.png", path: "/tmp/s.png", previewKind: "image", isImg: true };
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(fn(cx)); }, timer: { after() {} } };
+    mod.previewItem = doc;
+    mod.previewState = { kind: "markdown", mode: "preview", text: "# hi", loading: false };
+    const btn = find(mod.previewView(t), "m-p-annotate");
+    assert.ok(btn, "Annotate button in the preview bar");
+    assert.equal(btn.ops.tooltip, "Annotate in Plannotator (a)");
+    mod.previewState = { kind: "markdown", mode: "source", text: "# hi", loading: false, editor: {} };
+    assert.ok(find(mod.previewView(t), "m-p-annotate"), "also in source mode");
+    mod.previewItem = img;
+    mod.previewState = { kind: "image", mode: "preview", loading: false };
+    assert.ok(!find(mod.previewView(t), "m-p-annotate"), "not on an image");
+    assert.equal(mod.key("a", cx), false, "a does nothing on an image");
+
+    mod.previewItem = doc;
+    mod.previewState = { kind: "markdown", mode: "preview", text: "# hi", loading: false };
+    assert.equal(mod.key("a", cx), true, "a opens Plannotator from the preview");
+    await Promise.all(tasks.splice(0));
+    assert.equal(mod.previewState.kind, "plannotator");
+    assert.equal(mod.previewItem, doc);
+    assert.ok(launched.some((c) => c.args.includes("start") && c.args.includes("/tmp/plan.md")));
+    assert.ok(!find(mod.previewView(t), "m-p-annotate"), "no Annotate button inside Plannotator");
+    const starts = launched.filter((c) => c.args.includes("start")).length;
+    assert.equal(mod.key("a", cx), false, "a inside Plannotator does not start another");
+    assert.equal(launched.filter((c) => c.args.includes("start")).length, starts);
+
+    // Back stops Plannotator and leaves no preview behind.
+    assert.equal(mod.key("escape", cx), true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(launched.some((c) => c.args.includes("stop") && c.args.includes("/tmp/p2.json")), "Back stops it");
+    assert.equal(mod.previewItem, null);
+    assert.equal(mod.previewState, null);
+  });
+
+  await check("the grid's Annotate icon has its own colour, so it never draws blank", () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: (_o, k) => `#${String(k)}` });
+    Object.assign(mod, { externalDomains: [], excerpts: new Map(), htmlTitles: new Map(), qlThumbs: new Map(), pdfPages: new Map(), hoverCard: "d1" });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const card = mod.artifactCard({ id: "d1", name: "a.md", path: "/tmp/a.md", previewKind: "markdown", age: "1m" }, { selId: null }, t);
+    const btn = find(card, "m-art-ann-d1");
+    assert.ok(btn);
+    const icon = btn.kids.find((k) => k.ops?.text_color);
+    assert.ok(icon, "the svg sets text_color itself");
+    assert.equal(icon.ops.text_color, "#foreground");
+    // Hover keeps a tinted fill, never the solid light surface the old icon vanished on.
+    const hovered = element();
+    btn.ops.hover(hovered);
+    assert.notEqual(hovered.ops?.bg, "#solid");
+    assert.ok(!("text_color" in (hovered.ops ?? {})), "hover does not try to recolour the icon through its parent");
+    // A gone file has no Annotate button.
+    mod.hoverCard = "g1";
+    assert.ok(!find(mod.artifactCard({ id: "g1", gone: true, name: "b.md", path: "/tmp/b.md", previewKind: "markdown", age: "1m" }, { selId: null }, t), "m-art-ann-g1"));
+  });
+
+  await check("the grid shows Not on disk as a closed fold button that space and enter open", () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: () => "#808080" });
+    Object.assign(mod, { panelWidth: 700, ui: { view: "artifacts", q: "", opened: {} }, state: { data: null }, externalDomains: [], excerpts: new Map(), htmlTitles: new Map(), qlThumbs: new Map(), pdfPages: new Map() });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const item = { id: "k", name: "keep.md", path: "/k.md", previewKind: "markdown", age: "1m" };
+    const gone = { id: "gone|x", gone: true, name: "x.md", path: "/x.md", previewKind: "markdown", age: "1m" };
+    const v = (closed) => ({ empty: false, rows: [], category: "all", counts: {}, selId: null,
+      sections: [{ id: "today", label: "Today", items: [item] }, { id: "gone", label: "Not on disk", items: closed ? [] : [gone], gone: true, isClosed: closed, count: 1 }] });
+    const closed = mod.artifactsGrid(v(true), t);
+    const head = find(closed, "m-art-gone");
+    assert.ok(head && texts(head).includes("Not on disk") && texts(head).includes("1"));
+    assert.ok(!find(closed, "m-art-gone|x"), "closed by default: its cards are not drawn");
+    assert.ok(find(mod.artifactsGrid(v(false), t), "m-art-gone|x"), "open: its cards are drawn");
+    let toggled = [];
+    mod.toggle = (gid) => toggled.push(gid);
+    const header = { isHeader: true, gid: "gone" };
+    assert.equal(mod.act("space", header, {}), true);
+    assert.equal(mod.act("enter", header, {}), true);
+    assert.deepEqual(toggled, ["gone", "gone"]);
   });
 
   await check("a click anywhere gives the list the keyboard, unless a control inside kept it", () => {

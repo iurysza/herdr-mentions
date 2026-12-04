@@ -11,6 +11,7 @@ const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8")
 const source = strip("model.js") + "\n" + strip("panel-focus.js") + "\n" + strip("main.js")
   .replace("export default class Mentions", "globalThis.Mentions = class Mentions")
   + "\nglobalThis.__api = { resolveSession, load, sh, machineHome, remoteHomes, SessionReader, READ_FULL, READ_MORE, READ_RANGE, CHECK_FILES, FIRST_KEEP, load };";
+const CHECK_FILES_SRC = 'for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done; exit 0';
 
 const HOME = "/Users/u";
 const CWD = "/Users/u/dev/app";
@@ -47,6 +48,33 @@ let passed = 0;
 async function check(name, fn) { await fn(); passed++; console.log("ok  " + name); }
 
 (async () => {
+  await check("the reader marks a tool's file gone only after a check, and asks again for it later", async () => {
+    let onDisk = new Set(["/w/keep.md"]), asked = [];
+    const { SessionReader } = harness({ info: {}, onExec: (cmd, args) => {
+      if (cmd === "sh" && args[1] === CHECK_FILES_SRC) { asked.push(args.slice(3)); return { code: 0, stdout: args.slice(3).filter((p) => onDisk.has(p)).map((p) => p + "\0").join(""), stderr: "" }; }
+      return { code: 0, stdout: "", stderr: "" };
+    } });
+    const ent = (path, soft = false) => ({ fk: path, path, name: path.split("/").pop(), kind: "M", soft, isUrl: false, ts: 1, turn: "t" });
+    const reader = new SessionReader();
+    const e = reader.entry({ key: "k", file: "/s.jsonl", cwd: "/w" }, "");
+    e.parser = { snapshot: () => ({ roots: {}, turns: [{ id: "t", ts: 1 }], entries: [ent("/w/keep.md"), ent("/tmp/gone.png"), ent("/w/maybe.md", true)], now: 2 }) };
+    const first = await reader.result(e, false);
+    assert.ok(first.data.entries.every((x) => !x.gone), "first paint: nothing asked yet, nothing gone");
+    assert.ok(!first.data.entries.some((x) => x.path === "/w/maybe.md"), "unchecked text paths still wait");
+    assert.equal(first.partial, true, "first paint asks for a second, checked read");
+    assert.equal(asked.length, 0);
+    const second = await reader.result(e, true);
+    const byPath = Object.fromEntries(second.data.entries.map((x) => [x.path, x]));
+    assert.equal(byPath["/tmp/gone.png"].gone, true);
+    assert.ok(!byPath["/w/keep.md"].gone);
+    assert.ok(!byPath["/w/maybe.md"], "a missing text path still drops out as before");
+    // Back on disk later: the next check after the recheck window brings it back.
+    onDisk.add("/tmp/gone.png");
+    e.seen.set("/tmp/gone.png", { ok: false, at: 0 });
+    const third = await reader.result(e, true);
+    assert.ok(!third.data.entries.find((x) => x.path === "/tmp/gone.png").gone, "recheck restores it");
+  });
+
   await check("AGY resolves via lsof presence lock and handles empty new transcript gracefully", async () => {
     const id = "d83e9df2-97c7-4e6c-97c0-ddedfa46399c";
     const { resolveSession, load } = harness({
