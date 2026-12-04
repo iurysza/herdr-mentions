@@ -2399,6 +2399,7 @@ export default class Mentions extends View {
       .hover((s) => s.opacity(0.9)).on_click((_e, cx) => { fn(); cx.notify(); }).child(text);
     const leave = d.kind === "beforeunload";
     return div().absolute().top(0).left(0).size_full().flex().items_start().justify_center().pt(32).bg("#00000066")
+      .on_mouse_down("left", () => this.keepClickFocus())
       .child(v_flex().w(340).max_w("90%").p(14).gap(10).rounded(8).bg(t.popover).border_1().border_color(t.border)
         .child(div().text_size(12).text_color(t.foreground).whitespace_normal().child(leave ? "Leave this page?" : d.message || " "))
         .when(d.kind === "prompt", (el) => el.child(Input.new(this.dialogInput).h(26).text_size(12)))
@@ -2534,6 +2535,7 @@ export default class Mentions extends View {
         .child(TextView.markdown(`m-md-${this.previewSeq}-${r.path}`, st.text ?? "").selectable(true).scrollable(false).text_size(13));
     } else if ((kind === "text" || st.mode === "source") && st.editor) {
       body = div().id("m-preview-code").size_full().min_w(0).overflow_hidden().bg(t.background)
+        .on_mouse_down("left", () => this.keepClickFocus())
         .child(Editor.new(st.editor).size_full());
     } else {
       // video or pdf
@@ -2586,6 +2588,21 @@ export default class Mentions extends View {
           .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
   }
 
+  // A click anywhere in Mentions gives the keyboard to the list, so `mod:mentions` keys (⌃Tab, ⌃⌥H/L) fire wherever the click
+  // landed: header, inspector, footer, markdown preview. Mouse down bubbles from the deepest element, so a control that keeps its
+  // own keyboard (the source editor, the browser's dialog) marks the click on the way up, and the root leaves it alone. Those that
+  // stop the event (filter box, live page, settings dialog) never reach the root.
+  keepClickFocus() { this.ownClickFocus = true; }
+
+  rootMouseDown() {
+    const kept = this.ownClickFocus;
+    this.ownClickFocus = false;
+    if (kept) return false;
+    this.usingKeys = false;
+    this.listFocus.focus();
+    return true;
+  }
+
   render(cx) {
     const before = this.last;
     if (!checking()) {
@@ -2603,6 +2620,7 @@ export default class Mentions extends View {
     const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)
       .when(overlay, (s) => s.border_1().border_color(t.border).rounded(12))
       .overflow_hidden().track_focus(this.listFocus).tab_index(0)
+      .on_mouse_down("left", () => this.rootMouseDown())
       .on_size_change((size, cx) => {
         const z = Number(settings()?.zoom) || 1;
         const w = Math.round((size?.width ?? 420) / z);

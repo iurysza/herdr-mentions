@@ -417,5 +417,38 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.ok(stopCall && stopCall.args.includes("/tmp/p1.json"), "stops Plannotator on Back/close");
   });
 
+  await check("a click anywhere gives the list the keyboard, unless a control inside kept it", () => {
+    const { mod } = make();
+    const h = { focuses: 0, focus() { this.focuses++; } };
+    mod.listFocus = h;
+    // Header, inspector, footer, markdown preview: nothing inside claims the click, the root focuses the list.
+    mod.usingKeys = true;
+    assert.equal(mod.rootMouseDown(), true);
+    assert.equal(h.focuses, 1);
+    assert.equal(mod.usingKeys, false, "a click shows no keyboard ring");
+    // Source editor or the browser's dialog: the inner handler runs first (mouse down bubbles up), the root leaves it.
+    mod.keepClickFocus();
+    assert.equal(mod.rootMouseDown(), false);
+    assert.equal(h.focuses, 1, "the editor keeps the keyboard");
+    // The mark is for one click only.
+    assert.equal(mod.rootMouseDown(), true);
+    assert.equal(h.focuses, 2);
+  });
+
+  await check("the root, the source editor and the browser's dialog are wired for click focus", () => {
+    const src = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+    assert.match(src, /\.track_focus\(this\.listFocus\)\.tab_index\(0\)\s*\.on_mouse_down\("left", \(\) => this\.rootMouseDown\(\)\)/, "root falls back to the list");
+    assert.match(src, /id\("m-preview-code"\)[^\n]*\n\s*\.on_mouse_down\("left", \(\) => this\.keepClickFocus\(\)\)/, "source editor keeps its keyboard");
+    assert.match(src, /bg\("#00000066"\)\n\s*\.on_mouse_down\("left", \(\) => this\.keepClickFocus\(\)\)\n\s*\.child\(v_flex\(\)\.w\(340\)/, "browser dialog keeps its keyboard");
+    // Those that already stop the event never reach the root: filter box, live page, settings dialog.
+    for (const id of ["m-filter", "m-browser-view", "m-settings-backdrop"]) {
+      const at = src.indexOf(`id("${id}")`);
+      assert.ok(at > 0, `${id} drawn`);
+    }
+    assert.match(src, /on_mouse_down\("left", \(_e, cx\) => \{ this\.filterInput\.focus\(\); cx\.stop_propagation\(\); \}\)/);
+    assert.match(src, /on_mouse_down\("left", \(e, cx\) => \{ if \(this\.bDialog\) return; this\.browserFocus\.focus\(\);[^\n]*cx\.stop_propagation\(\); \}\)/);
+    assert.match(src, /id\("m-settings-backdrop"\)[^\n]*\n\s*\.on_mouse_down\("left", \(_e, cx\) => cx\.stop_propagation\(\)\)/);
+  });
+
   console.log(`\n${passed} action checks passed`);
 })().catch((e) => { console.error(e); process.exitCode = 1; });
