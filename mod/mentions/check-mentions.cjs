@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioPlayerHtml, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioPlayerHtml, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -933,24 +933,22 @@ check("a tool's file that is gone folds into a closed Not on disk group in every
   assert.equal(stepKey("h", openArt.rows, child.id, { gone: true }).sel, "gone");
 });
 
-check("audio extensions classify as audio and audioPlayerHtml embeds an escaped <audio controls> player", () => {
-  for (const [ext, label] of [["mp3", "MP3 audio"], ["wav", "WAV audio"], ["m4a", "M4A audio"], ["ogg", "OGG audio"], ["flac", "FLAC audio"], ["aac", "AAC audio"]]) {
+check("audio extensions classify as audio and audio time/progress/rate helpers work", () => {
+  for (const [ext, label] of [["mp3", "MP3 audio"], ["wav", "WAV audio"], ["m4a", "M4A audio"], ["ogg", "OGG audio"], ["flac", "FLAC audio"], ["aac", "AAC audio"], ["aiff", "AIFF audio"]]) {
     assert.equal(previewKind({ path: `/tmp/clip.${ext}` }), "audio");
     assert.equal(fileTypeLabel({ path: `/tmp/clip.${ext}` }), label);
   }
-  const html = audioPlayerHtml({
-    name: `ep <1> & "demo".mp3`,
-    src: "file:///tmp/ep%20%231.mp3",
-    typeLabel: "MP3 audio",
-    pathLabel: "~/tmp/ep <1>.mp3",
-    colors: { background: "#111214", raised: "#1a1b1e", border: "#2c2e33", foreground: "#eceff4", dim: "#8c92a4" },
-  });
-  assert.match(html, /<audio[^>]+controls[^>]+src="file:\/\/\/tmp\/ep%20%231\.mp3"/);
-  assert.ok(html.includes("ep &lt;1&gt; &amp; &quot;demo&quot;.mp3"), "name is HTML-escaped");
-  assert.ok(html.includes("--bg: #111214"), "applies theme background");
-  assert.ok(!html.includes("<1>"), "no raw angle brackets in output");
-  const safeFallback = audioPlayerHtml({ name: "a.mp3", src: "file:///a.mp3", colors: { background: "red; } body { display:none" } });
-  assert.ok(safeFallback.includes("--bg: #18181b"), "rejects unsafe CSS color values");
+  assert.equal(formatAudioTime(0), "0:00");
+  assert.equal(formatAudioTime(-5), "0:00");
+  assert.equal(formatAudioTime(NaN), "0:00");
+  assert.equal(formatAudioTime(65.9), "1:05");
+  assert.equal(formatAudioTime(3661), "1:01:01");
+  assert.equal(audioProgress(0, 0), 0);
+  assert.equal(audioProgress(30, 120), 0.25);
+  assert.equal(audioProgress(200, 120), 1);
+  assert.equal(nextAudioRate(1), 1.25);
+  assert.equal(nextAudioRate(2), 0.75);
+  assert.equal(nextAudioRate(0.75), 1);
 });
 
 console.log(`\n${passed} checks passed`);

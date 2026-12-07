@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioPlayerHtml, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -831,10 +831,11 @@ export default class Mentions extends View {
     cx.timer.every(4000, (cx) => {
       if (this.closed) return;
       if (!this.isVisible()) {
-        // Auto-pause Chromium immediately if Mentions is hidden behind Files/Chats or panel is closed.
+        // Auto-pause Chromium and audio if Mentions is hidden behind Files/Chats or panel is closed.
         if (this.previewItem && !this.bPausedForHide) {
           this.bPausedForHide = true;
           this.browserPause();
+          if (this.previewState?.kind === "audio" && this.previewState.audio?.playing) this.audioSend({ t: "pause" });
         }
         return;
       }
@@ -989,13 +990,14 @@ export default class Mentions extends View {
 
   releasePreviewState() {
     if (this.previewState?.plannotator) this.stopPlannotator(this.previewState.plannotator);
-    if (this.previewState?.audioFile) sh('rm -f "$1"', [this.previewState.audioFile]).catch(() => {});
+    if (this.previewState?.kind === "audio") this.audioStop();
     try { this.previewState?.editor?.release(); } catch { /* ignore */ }
   }
 
   async close() {
     this.closed = true;
     this.releasePreviewState();
+    this.audioClose();
     try { this.bSock?.close(); } catch { /* ignore */ }
     this.bSock = null;
     this.bOut = null;
@@ -1575,6 +1577,182 @@ export default class Mentions extends View {
     this.browserSend({ t: "pause" });
   }
 
+  // ---- native macOS audio player client (audiod.mjs) ----
+  audioSend(msg) {
+    const out = this.aOut;
+    if (!out) return;
+    const last = out.queue[out.queue.length - 1];
+    if (msg.t === "seek" && last?.t === "seek") out.queue[out.queue.length - 1] = msg;
+    else out.queue.push(msg);
+    if (!out.writing) void this.audioFlush(out);
+  }
+
+  async audioFlush(out) {
+    out.writing = true;
+    try {
+      while (this.aOut === out && out.queue.length) {
+        await out.sock.write(JSON.stringify(out.queue.shift()) + "\n");
+      }
+    } catch {
+      try { out.sock.close(); } catch { /* ignore */ }
+    } finally {
+      out.writing = false;
+    }
+  }
+
+  async ensureAudio(cx) {
+    if (this.aSock && this.aOut) return true;
+    if (this.aConnecting) return this.aConnecting;
+    this.aConnecting = (async () => {
+      const connectWith = async (port, token) => {
+        const sock = await net.connect("127.0.0.1", port);
+        if (this.closed) { try { sock.close(); } catch { /* ignore */ } return false; }
+        await sock.write(JSON.stringify({ t: "auth", token }) + "\n");
+        this.aSock = sock;
+        this.aOut = { sock, queue: [], writing: false };
+        cx.spawn(async (cx) => this.audioReadLoop(sock, cx));
+        return true;
+      };
+      try {
+        try {
+          const [rawSt, rawTok] = await Promise.all([
+            readTextFile(`${appHome()}/data/mentions-audio/state.json`).catch(() => null),
+            readTextFile(`${appHome()}/data/mentions-audio/token`).catch(() => null),
+          ]);
+          const st = rawSt ? JSON.parse(rawSt) : null;
+          const tok = (rawTok || "").trim();
+          if (st?.port && st?.version === 1 && tok && await connectWith(st.port, tok)) return true;
+        } catch { /* fall through to cold start */ }
+        const node = await resolveNodeBin();
+        const script = `${appHome()}/${MOD}/audiod.mjs`;
+        const res = await exec(node, [script, "--detach", "--app-home", appHome()], { timeout: 15000 });
+        if (this.closed) return false;
+        if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());
+        const info = JSON.parse(res.stdout.trim());
+        if (!info?.ok || !info.port || !info.token) throw new Error(info?.error || "Audio daemon did not start.");
+        return await connectWith(info.port, info.token);
+      } catch (e) {
+        this.aLastError = String(e?.message ?? e);
+        return false;
+      } finally {
+        this.aConnecting = null;
+      }
+    })();
+    return this.aConnecting;
+  }
+
+  async audioReadLoop(sock, cx) {
+    let buf = "";
+    try {
+      for (;;) {
+        const chunk = await sock.read(1 << 16).catch(() => null);
+        if (!chunk || this.closed || this.aSock !== sock) return;
+        buf += utf8(chunk);
+        let i, any = false;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (!line) continue;
+          let m;
+          try { m = JSON.parse(line); } catch { continue; }
+          if (m.t === "authed") continue;
+          any = true;
+          this.onAudioMsg(m);
+        }
+        if (any && !this.closed) cx.notify();
+      }
+    } finally {
+      if (this.aSock === sock) {
+        this.aSock = null;
+        this.aOut = null;
+        try { sock.close(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  onAudioMsg(m) {
+    if (this.previewState?.kind !== "audio") return;
+    const cur = this.previewState.audio;
+    if (!cur) return;
+    if (m.t === "error") {
+      if (m.path && m.path !== cur.path) return;
+      this.previewState = { ...this.previewState, loading: false, error: m.message || "Couldn't play this audio file." };
+      return;
+    }
+    if (m.t === "state") {
+      if (m.path && m.path !== cur.path) return;
+      const vol = Number.isFinite(Number(m.volume)) ? Number(m.volume) : cur.volume;
+      this.previewState = {
+        ...this.previewState,
+        loading: false,
+        audio: {
+          ...cur,
+          ready: true,
+          playing: Boolean(m.playing),
+          time: Number(m.time) || 0,
+          duration: Number(m.duration) || cur.duration || 0,
+          rate: Number(m.rate) || cur.rate || 1,
+          volume: vol,
+          muted: vol <= 0.001,
+          ended: Boolean(m.ended),
+        },
+      };
+    }
+  }
+
+  audioStop() {
+    this.audioSend({ t: "stop" });
+  }
+
+  audioClose() {
+    this.audioStop();
+    try { this.aSock?.close(); } catch { /* ignore */ }
+    this.aSock = null;
+    this.aOut = null;
+  }
+
+  audioToggle(cx) {
+    const a = this.previewState?.kind === "audio" ? this.previewState.audio : null;
+    if (!a) return;
+    this.audioSend({ t: "toggle" });
+    this.previewState = { ...this.previewState, audio: { ...a, playing: !a.playing, ended: false } };
+    cx?.notify?.();
+  }
+
+  audioSeek(seconds, cx) {
+    const a = this.previewState?.kind === "audio" ? this.previewState.audio : null;
+    if (!a || !(a.duration > 0)) return;
+    const t = Math.max(0, Math.min(a.duration, Number(seconds) || 0));
+    this.audioSend({ t: "seek", time: t });
+    this.previewState = { ...this.previewState, audio: { ...a, time: t, ended: false } };
+    cx?.notify?.();
+  }
+
+  audioSkip(delta, cx) {
+    const a = this.previewState?.kind === "audio" ? this.previewState.audio : null;
+    if (!a || !(a.duration > 0)) return;
+    this.audioSeek((a.time || 0) + delta, cx);
+  }
+
+  audioCycleRate(cx) {
+    const a = this.previewState?.kind === "audio" ? this.previewState.audio : null;
+    if (!a) return;
+    const rate = nextAudioRate(a.rate);
+    this.audioSend({ t: "rate", rate });
+    this.previewState = { ...this.previewState, audio: { ...a, rate } };
+    cx?.notify?.();
+  }
+
+  audioToggleMute(cx) {
+    const a = this.previewState?.kind === "audio" ? this.previewState.audio : null;
+    if (!a) return;
+    const muted = !a.muted;
+    const volume = muted ? 0 : 1;
+    this.audioSend({ t: "volume", volume });
+    this.previewState = { ...this.previewState, audio: { ...a, muted, volume } };
+    cx?.notify?.();
+  }
+
   browserPoint(e) {
     const p = e.local_position;
     if (!p) return null;
@@ -1704,9 +1882,8 @@ export default class Mentions extends View {
     this.releasePreviewState();
     this.previewItem = r;
     const liveWeb = kind === "html" || kind === "url";
-    const usesBrowser = liveWeb || kind === "audio";
-    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audioUrl: null, audioFile: null };
-    if (usesBrowser) this.browserFocus?.focus();
+    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audio: null };
+    if (liveWeb) this.browserFocus?.focus();
     else { this.browserPause(); this.listFocus?.focus(); }
     cx.notify();
     if (liveWeb) {
@@ -1736,39 +1913,24 @@ export default class Mentions extends View {
         const exists = local && (this.machine() || (await sh('[ -f "$1" ] && printf ok', [local])).stdout.trim() === "ok");
         if (this.closed || this.previewSeq !== seq) return;
         if (!exists) {
-          this.browserPause();
           this.previewState = { ...this.previewState, loading: false, error: "This file is no longer on disk." };
           cx.notify();
           return;
         }
-        const dir = `${appHome()}/${CACHE}`;
-        const playerFile = `${dir}/${this.cacheId}-audio-${++this.cacheSerial}.html`;
-        const html = audioPlayerHtml({
-          name: r.name,
-          src: fileUrl(local),
-          typeLabel: r.typeLabel || fileTypeLabel(r),
-          pathLabel: shortPath(r.path, this.state.home ?? home(), 72),
-          colors: typeof theme === "function" ? theme() : null,
-        });
-        try {
-          await writeTextFile(playerFile, html, null).catch(async () => {
-            await sh('mkdir -p "$1"', [dir]);
-            return writeTextFile(playerFile, html, null);
-          });
-        } catch (e) {
-          if (this.closed || this.previewSeq !== seq) return;
-          this.browserPause();
-          this.previewState = { ...this.previewState, loading: false, error: `Couldn't prepare audio player: ${String(e?.message ?? e)}` };
+        this.previewState = {
+          ...this.previewState,
+          loading: false,
+          audio: { path: local, ready: false, playing: false, time: 0, duration: 0, rate: 1, volume: 1, muted: false, ended: false },
+        };
+        cx.notify();
+        const ok = await this.ensureAudio(cx);
+        if (this.closed || this.previewSeq !== seq) return;
+        if (!ok) {
+          this.previewState = { ...this.previewState, loading: false, error: this.aLastError || "Couldn't start audio player." };
           cx.notify();
           return;
         }
-        if (this.closed || this.previewSeq !== seq) {
-          sh('rm -f "$1"', [playerFile]).catch(() => {});
-          return;
-        }
-        const audioUrl = fileUrl(playerFile);
-        this.previewState = { ...this.previewState, loading: false, audioUrl, audioFile: playerFile };
-        this.browserOpen(audioUrl, cx);
+        this.audioSend({ t: "load", path: local, autoplay: false });
         return;
       }
       if (kind === "image") {
@@ -1977,6 +2139,13 @@ export default class Mentions extends View {
       }
       if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && this.previewState?.kind !== "audio" && !this.machine()) { this.nvim(this.previewItem); return true; }
       if (key === "y") return this.act("y", this.previewItem, cx);
+      if (this.previewState?.kind === "audio" && !this.previewState.error) {
+        if (key === "space" || key === " ") { this.audioToggle(cx); return true; }
+        if (key === "left" || key === "h") { this.audioSkip(-5, cx); return true; }
+        if (key === "right" || key === "l") { this.audioSkip(5, cx); return true; }
+        if (key === "m") { this.audioToggleMute(cx); return true; }
+        if (key === "r") { this.audioCycleRate(cx); return true; }
+      }
       if (key === "a" && this.previewState?.kind !== "plannotator" && this.canAnnotate(this.previewItem)) { this.openPlannotator(this.previewItem, cx); return true; }
       return false;
     }
@@ -2483,7 +2652,7 @@ export default class Mentions extends View {
           .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
         .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
-          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : st.kind === "audio" ? (st.audioUrl ? this.browserOpen(st.audioUrl, cx) : this.openPreview(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
     }
     const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
@@ -2525,19 +2694,81 @@ export default class Mentions extends View {
     return area;
   }
 
+  audioPreview(t, r, st) {
+    const a = st.audio ?? { playing: false, time: 0, duration: 0, rate: 1, volume: 1, muted: false, ended: false };
+    const pct = audioProgress(a.time, a.duration);
+    const pctStr = `${(pct * 100).toFixed(2)}%`;
+    const typeLabel = r.typeLabel || fileTypeLabel(r);
+    const shownPath = shortPath(r.path ?? "", this.state.home ?? home(), 64);
+    const rateLabel = `${Number(a.rate || 1)}×`;
+    const skipBtn = (id, labelText, delta) => h_flex().id(id).h(28).px(8).items_center().justify_center().rounded(6)
+      .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.muted).cursor_pointer()
+      .role("button").accessibility_label(`Seek ${labelText}`).tooltip(`Seek ${labelText}`)
+      .hover((s) => s.bg(alpha(t.foreground, "14")).text_color(t.foreground))
+      .on_click((_e, cx) => this.audioSkip(delta, cx))
+      .child(mono(div().child(labelText)));
+
+    return v_flex().id("m-audio-player").size_full().p(20).items_center().justify_center().bg(t.background)
+      .child(v_flex().w_full().max_w(420).p(18).gap(14).rounded(12)
+        .bg(t.chrome).border_1().border_color(alpha(t.foreground, "14"))
+        .child(h_flex().gap(8).items_center().min_w(0)
+          .child(h_flex().h(20).px(7).flex_none().items_center().rounded(5)
+            .bg(alpha(t.foreground, "12")).text_size(10).font_semibold().text_color(t.muted)
+            .child(div().child(typeLabel)))
+          .child(label(r.name).flex_1().text_size(13).font_semibold().text_color(t.foreground)))
+        .child(v_flex().gap(6)
+          .child(div().id("m-audio-bar").w_full().h(18).flex().items_center().cursor_pointer()
+            .role("slider").accessibility_label("Audio timeline")
+            .on_mouse_down("left", (e, cx) => {
+              const w = e.bounds?.width || 0;
+              const x = e.local_position?.x ?? 0;
+              if (w > 0 && a.duration > 0) this.audioSeek(Math.max(0, Math.min(1, x / w)) * a.duration, cx);
+            })
+            .child(div().relative().w_full().h(6).rounded(3).bg(alpha(t.foreground, "16")).overflow_hidden()
+              .child(div().h_full().w(pctStr).rounded(3).bg(t.accent))))
+          .child(h_flex().justify_between().items_center()
+            .child(mono(div().id("m-audio-time").text_size(11).text_color(t.muted).child(formatAudioTime(a.time))))
+            .child(mono(div().id("m-audio-duration").text_size(11).text_color(t.dim).child(a.duration > 0 ? formatAudioTime(a.duration) : "–:––")))))
+        .child(h_flex().gap(8).items_center().justify_between()
+          .child(h_flex().gap(6).items_center()
+            .child(skipBtn("m-audio-back", "-10s", -10))
+            .child(h_flex().id("m-audio-play").size(36).flex_none().items_center().justify_center().rounded(18)
+              .bg(t.accent).cursor_pointer()
+              .role("button").accessibility_label(a.playing ? "Pause (Space)" : "Play (Space)").tooltip(a.playing ? "Pause (Space)" : "Play (Space)")
+              .hover((s) => s.opacity(0.9))
+              .on_click((_e, cx) => this.audioToggle(cx))
+              .child(svg(`${MOD}/icons/${a.playing ? "pause" : "play"}.svg`).size(15).flex_none().text_color(t.background)))
+            .child(skipBtn("m-audio-fwd", "+10s", 10)))
+          .child(h_flex().gap(6).items_center()
+            .child(h_flex().id("m-audio-rate").h(26).px(8).items_center().justify_center().rounded(6)
+              .bg(a.rate && Math.abs(a.rate - 1) > 0.05 ? alpha(t.accent, "1c") : alpha(t.foreground, "0a"))
+              .text_size(11).font_medium()
+              .text_color(a.rate && Math.abs(a.rate - 1) > 0.05 ? t.accent : t.muted)
+              .cursor_pointer().role("button").accessibility_label("Playback speed (r)").tooltip("Cycle speed (r)")
+              .hover((s) => s.bg(alpha(t.foreground, "14")))
+              .on_click((_e, cx) => this.audioCycleRate(cx))
+              .child(mono(div().child(rateLabel))))
+            .child(h_flex().id("m-audio-mute").size(26).items_center().justify_center().rounded(6)
+              .bg(a.muted ? alpha(t.accent, "1c") : alpha(t.foreground, "0a")).cursor_pointer()
+              .role("button").accessibility_label(a.muted ? "Unmute (m)" : "Mute (m)").tooltip(a.muted ? "Unmute (m)" : "Mute (m)")
+              .hover((s) => s.bg(alpha(t.foreground, "14")))
+              .on_click((_e, cx) => this.audioToggleMute(cx))
+              .child(svg(`${MOD}/icons/${a.muted ? "volume-x" : "volume-2"}.svg`).size(13).flex_none().text_color(a.muted ? t.accent : t.muted)))))
+        .when(Boolean(shownPath), (el) => el.child(mono(label(shownPath).text_size(10).text_color(t.dim))))
+        .child(div().text_size(10).text_color(t.dim).child("Space play/pause · ←/→ seek 5s · m mute · r speed")));
+  }
+
   previewView(t) {
     const r = this.previewItem, st = this.previewState ?? { loading: true, kind: previewKind(r), mode: "preview" };
     const kind = st.kind;
     const isPlannotator = kind === "plannotator";
     const plannotatorUrl = st.plannotator?.url || "";
-    const isAudioPlayer = kind === "audio" && Boolean(st.audioUrl);
-    const isBrowserNav = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
-    const isLiveWeb = isBrowserNav || isAudioPlayer;
+    const isLiveWeb = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
     const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
     const shownPath = isPlannotator
       ? (plannotatorUrl || (r.isUrl ? r.url : r.path ?? ""))
       : r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
-    const titleText = isPlannotator || isAudioPlayer ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
+    const titleText = isPlannotator ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
     const openExternal = () => {
       if (isPlannotator && plannotatorUrl) {
         if (st.plannotator) st.plannotator.detached = true;
@@ -2558,7 +2789,7 @@ export default class Mentions extends View {
           .on_click((_e, cx) => this.closePreview(cx))
           .child(svg(`${MOD}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
           .child(div().child("Back")))
-        .when(isBrowserNav, (el) => el
+        .when(isLiveWeb, (el) => el
           .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
           .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
             .child(iconBtn("back", "arrow-left", "Back in page (⌥←)", !this.bNav.canBack, () => this.browserSend({ t: "back" })))
@@ -2569,7 +2800,7 @@ export default class Mentions extends View {
             .child(svg(`${MOD}/icons/plannotator.svg`).size(10.5).flex_none())
             .child(div().child(st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator"))))
         .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
-        .when(isBrowserNav, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
+        .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
           .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
           .role("button").accessibility_label("Page zoom").tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")
           .hover((s) => s.bg(alpha(t.foreground, "12")))
@@ -2596,6 +2827,8 @@ export default class Mentions extends View {
           : describePreviewProblem(st.error, r.path ?? "", this.state.home ?? home()),
           !isPlannotator && !r.isUrl && !/no longer on disk/i.test(st.error)
             ? actionButton(t, { id: "p-err-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }) : null));
+    } else if (kind === "audio") {
+      body = this.audioPreview(t, r, st);
     } else if (kind === "image") {
       const cached = this.cached.get(r.path);
       body = h_flex().size_full().p(12).items_center().justify_center().bg(t.background)
@@ -2680,11 +2913,8 @@ export default class Mentions extends View {
       if (this.bPausedForHide && this.previewItem) {
         this.bPausedForHide = false;
         const kind = this.previewState?.kind ?? previewKind(this.previewItem);
-        if ((kind === "html" || kind === "url" || (kind === "audio" && this.previewState?.audioUrl)) && this.previewState?.mode === "preview") {
-          const url = kind === "audio"
-            ? this.previewState.audioUrl
-            : (this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)));
-          this.browserOpen(url, cx);
+        if ((kind === "html" || kind === "url") && this.previewState?.mode === "preview") {
+          this.browserOpen(this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)), cx);
         }
       }
       if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);

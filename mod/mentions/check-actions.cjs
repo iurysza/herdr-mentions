@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioPlayerHtml, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -543,10 +543,11 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.match(src, /id\("m-settings-backdrop"\)[^\n]*\n\s*\.on_mouse_down\("left", \(_e, cx\) => cx\.stop_propagation\(\)\)/);
   });
 
-  await check("audio preview writes an HTML <audio controls> wrapper, opens it in the embedded browser, and cleans it up", async () => {
-    const { mod, written, launched } = make({ result: { code: 0, stdout: "ok", stderr: "" } });
+  await check("audio preview uses the native GPUI player and audiod client, handles keys, and stops on close", async () => {
+    const { mod } = make({ result: { code: 0, stdout: "ok", stderr: "" } });
     const t = new Proxy({}, { get: () => "#808080" });
-    const opened = [];
+    const sent = [];
+    const openedBrowser = [];
     let paused = 0;
     const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
     Object.assign(mod, {
@@ -555,20 +556,14 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
       externalDomains: [],
       qlThumbs: new Map(),
       bNav: { url: "", title: "", canBack: false, canForward: false },
-      bFrames: [],
-      bIncoming: null,
-      bDialog: null,
-      bError: "",
-      bLoading: false,
-      bZoom: 1,
-      cacheId: "v1",
-      cacheSerial: 0,
       previewSeq: 0,
       closed: false,
       browserFocus: { focus() {} },
       listFocus: { focus() {} },
-      browserOpen: (url) => opened.push(url),
+      browserOpen: (url) => openedBrowser.push(url),
       browserPause: () => { paused++; },
+      ensureAudio: async () => true,
+      audioSend: (msg) => sent.push(msg),
     });
     const jobs = [];
     const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
@@ -576,29 +571,44 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     // Artifacts card renders a play icon + audio type label.
     const thumb = mod.artifactThumb(mp3, t);
     assert.ok(texts(thumb).includes("MP3 audio"));
-    // Opening preview writes player HTML referencing file:///Users/u/clip.mp3 and opens it in browserViewport.
+    // Opening preview loads via audiod (not headless Chromium) and renders the native player.
     mod.openPreview(mp3, cx);
     await Promise.all(jobs);
-    assert.equal(written.length, 1);
-    assert.match(written[0].path, /^\/app\/cache\/mentions\/v1-audio-1\.html$/);
-    assert.match(written[0].content, /<audio[^>]+controls[^>]+src="file:\/\/\/Users\/u\/clip\.mp3"/);
-    assert.deepEqual(opened, [`file://${written[0].path}`]);
+    assert.deepEqual(openedBrowser, [], "does not open headless browser for audio");
+    assert.deepEqual(plain(sent), [{ t: "load", path: "/Users/u/clip.mp3", autoplay: false }]);
+    // Simulate state message from audiod.
+    mod.onAudioMsg({ t: "state", path: "/Users/u/clip.mp3", playing: false, time: 12, duration: 120, rate: 1, volume: 1, ended: false });
     const tree = mod.previewView(t);
-    assert.ok(find(tree, "m-browser-view"), "renders audio player inside embedded browser viewport");
+    assert.ok(find(tree, "m-audio-player"), "renders native GPUI audio player");
+    assert.ok(find(tree, "m-audio-play"), "renders play/pause button");
+    assert.ok(find(tree, "m-audio-bar"), "renders seek timeline");
+    assert.ok(!find(tree, "m-browser-view"), "does not mount browser viewport for audio");
     assert.ok(!find(tree, "m-p-annotate"), "no Annotate button on audio");
     assert.ok(!find(tree, "m-p-nvim"), "no Neovim button on audio");
     assert.ok(!find(tree, "m-p-zoom"), "no page zoom pill on audio");
     assert.ok(find(tree, "m-p-ext"), "keeps Open in Default app button");
-    // Closing preview stops browser playback and removes the temporary HTML file.
+    assert.ok(texts(find(tree, "m-audio-time")).includes("0:12"));
+    assert.ok(texts(find(tree, "m-audio-duration")).includes("2:00"));
+    // Keyboard shortcuts: space toggles, right seeks +5s, m mutes, r cycles speed.
+    assert.equal(mod.key("space", cx), true);
+    assert.equal(mod.key("right", cx), true);
+    assert.equal(mod.key("m", cx), true);
+    assert.equal(mod.key("r", cx), true);
+    assert.deepEqual(plain(sent.slice(1)), [
+      { t: "toggle" },
+      { t: "seek", time: 17 },
+      { t: "volume", volume: 0 },
+      { t: "rate", rate: 1.25 },
+    ]);
+    // Closing preview stops audio playback cleanly.
     mod.closePreview(cx);
     assert.ok(paused >= 1);
-    assert.ok(launched.some((c) => c.command === "sh" && c.args.includes(written[0].path)), "cleans up cached audio player html");
+    assert.deepEqual(plain(sent.at(-1)), { t: "stop" });
   });
 
   await check("audio preview shows a calm missing-file state when the audio file is gone", async () => {
-    const { mod, written } = make({ result: { code: 0, stdout: "", stderr: "" } });
-    const opened = [];
-    let paused = 0;
+    const { mod } = make({ result: { code: 0, stdout: "", stderr: "" } });
+    const sent = [];
     Object.assign(mod, {
       ui: { view: "artifacts", q: "" },
       state: { data: null, machine: null, home: "/Users/u" },
@@ -608,16 +618,15 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
       closed: false,
       browserFocus: { focus() {} },
       listFocus: { focus() {} },
-      browserOpen: (url) => opened.push(url),
-      browserPause: () => { paused++; },
+      browserPause: () => {},
+      ensureAudio: async () => true,
+      audioSend: (msg) => sent.push(msg),
     });
     const jobs = [];
     const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
     mod.openPreview({ id: "a2", name: "gone.mp3", path: "/Users/u/gone.mp3", previewKind: "audio", typeLabel: "MP3 audio" }, cx);
     await Promise.all(jobs);
-    assert.equal(written.length, 0);
-    assert.deepEqual(opened, []);
-    assert.equal(paused, 1);
+    assert.deepEqual(sent, []);
     assert.match(mod.previewState.error, /no longer on disk/i);
   });
 

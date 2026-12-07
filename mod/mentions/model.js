@@ -118,7 +118,7 @@ export const URLS = { id: "urls", label: "Links", tag: "urls", path: "URLs" };
 const IMAGE = /\.(png|jpe?g|webp|gif|svg)$/i;
 const EXT_IMAGES = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "avif", "heic"]);
 const EXT_VIDEOS = new Set(["mp4", "mov", "webm", "mkv", "m4v", "avi"]);
-const EXT_AUDIO = new Set(["mp3", "wav", "m4a", "ogg", "flac", "aac"]);
+const EXT_AUDIO = new Set(["mp3", "wav", "m4a", "ogg", "flac", "aac", "aiff", "aif"]);
 const EXT_PAGES = new Set(["html", "htm"]);
 const EXT_DOCS = new Set(["md", "markdown", "mdx", "pdf", "txt", "rst", "adoc", "org", "rtf", "doc", "docx"]);
 const EXT_MARKDOWN = new Set(["md", "markdown", "mdx"]);
@@ -126,7 +126,7 @@ const EXT_BINARY = new Set([
   "pdf", "doc", "docx", "rtf", "xls", "xlsx", "ppt", "pptx",
   "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
   "dmg", "pkg", "bin", "exe", "dll", "so", "dylib", "wasm",
-  "sqlite", "sqlite3", "db", "mp3", "wav", "m4a", "ogg", "flac", "aac",
+  "sqlite", "sqlite3", "db", "mp3", "wav", "m4a", "ogg", "flac", "aac", "aiff", "aif",
 ]);
 
 const TYPE_LABELS = {
@@ -135,7 +135,7 @@ const TYPE_LABELS = {
   pdf: "PDF", txt: "Text", log: "Log", csv: "CSV table", tsv: "TSV table", xml: "XML", rtf: "RTF", doc: "Word doc", docx: "Word doc",
   png: "PNG image", jpg: "JPEG image", jpeg: "JPEG image", webp: "WebP image", gif: "GIF image", svg: "SVG image", bmp: "BMP image", ico: "Icon", avif: "AVIF image", heic: "HEIC image",
   mp4: "MP4 video", mov: "MOV video", webm: "WebM video", mkv: "MKV video", m4v: "M4V video", avi: "AVI video",
-  mp3: "MP3 audio", wav: "WAV audio", m4a: "M4A audio", ogg: "OGG audio", flac: "FLAC audio", aac: "AAC audio",
+  mp3: "MP3 audio", wav: "WAV audio", m4a: "M4A audio", ogg: "OGG audio", flac: "FLAC audio", aac: "AAC audio", aiff: "AIFF audio", aif: "AIFF audio",
   js: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", jsx: "JSX",
   ts: "TypeScript", mts: "TypeScript", cts: "TypeScript", tsx: "TSX",
   json: "JSON", jsonc: "JSON", jsonl: "JSONL", yaml: "YAML", yml: "YAML", toml: "TOML",
@@ -199,67 +199,29 @@ export function previewKind(entry) {
   return "text";
 }
 
-function escapeHtml(s) {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+export const AUDIO_RATES = [1, 1.25, 1.5, 2, 0.75];
+
+export function nextAudioRate(rate = 1) {
+  const r = Number(rate) || 1;
+  const i = AUDIO_RATES.findIndex((x) => Math.abs(x - r) < 0.05);
+  return AUDIO_RATES[(i >= 0 ? i + 1 : 1) % AUDIO_RATES.length];
 }
 
-function cssColor(v, fallback) {
-  return typeof v === "string" && /^(#[0-9a-f]{3,8}|rgba?\([^)]+\))$/i.test(v.trim()) ? v.trim() : fallback;
+export function formatAudioTime(seconds) {
+  const n = Number(seconds);
+  if (!Number.isFinite(n) || n < 0) return "0:00";
+  const whole = Math.floor(n);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const pad = (x) => String(x).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-// Self-contained HTML page hosting a native <audio controls> player for the embedded preview.
-export function audioPlayerHtml({ name = "Audio", src = "", typeLabel = "Audio", pathLabel = "", colors = null } = {}) {
-  const safeName = escapeHtml(name);
-  const safeSrc = escapeHtml(src);
-  const safeType = escapeHtml(typeLabel || "Audio");
-  const safePath = pathLabel ? escapeHtml(pathLabel) : "";
-  const themeVars = colors
-    ? `:root { --bg: ${cssColor(colors.background, "#18181b")}; --card: ${cssColor(colors.raised || colors.chrome, "#222226")}; --border: ${cssColor(colors.border, "rgba(128,128,128,0.22)")}; --fg: ${cssColor(colors.foreground, "#f4f4f5")}; --muted: ${cssColor(colors.dim || colors.muted, "#a1a1aa")}; }`
-    : `:root { --bg: #18181b; --card: #222226; --border: rgba(255,255,255,0.12); --fg: #f4f4f5; --muted: #a1a1aa; }
-  @media (prefers-color-scheme: light) { :root { --bg: #f8f8f9; --card: #ffffff; --border: rgba(0,0,0,0.12); --fg: #18181b; --muted: #71717a; } }`;
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="color-scheme" content="dark light">
-<title>${safeName}</title>
-<style>
-  ${themeVars}
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
-  body { display: flex; align-items: center; justify-content: center; padding: 20px; }
-  .card { width: 100%; max-width: 440px; padding: 18px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
-  .head { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .badge { flex: none; padding: 3px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: rgba(128,128,128,0.16); color: var(--muted); }
-  .name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .path { font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  audio { width: 100%; display: block; }
-  .err { display: none; font-size: 12px; color: #ef4444; }
-</style>
-</head>
-<body>
-  <main class="card">
-    <div class="head"><span class="badge">${safeType}</span><div class="name">${safeName}</div></div>
-    <audio id="player" controls controlsList="nodownload" preload="metadata" src="${safeSrc}"></audio>${safePath ? `\n    <div class="path">${safePath}</div>` : ""}
-    <div id="err" class="err">Couldn&#39;t load this audio file.</div>
-  </main>
-  <script>
-    const a = document.getElementById("player");
-    a.addEventListener("error", () => { document.getElementById("err").style.display = "block"; });
-    document.addEventListener("keydown", (e) => {
-      if (e.code === "Space" && document.activeElement !== a) {
-        e.preventDefault();
-        a.paused ? a.play().catch(() => {}) : a.pause();
-      }
-    });
-  </script>
-</body>
-</html>`;
+export function audioProgress(time, duration) {
+  const t = Number(time), d = Number(duration);
+  if (!Number.isFinite(t) || !Number.isFinite(d) || d <= 0) return 0;
+  return Math.max(0, Math.min(1, t / d));
 }
 
 // Whether an entry can be opened directly in `plannotator annotate`:
