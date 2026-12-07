@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioPlayerHtml, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -25,13 +25,13 @@ function element() {
 const texts = (node) => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(texts);
 
 function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false } = {}) {
-  const calls = [], launched = [], notices = [], kept = {};
+  const calls = [], launched = [], notices = [], kept = {}, written = [];
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
-    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", appHome: () => "/app", Input: { new: element }, Date,
-    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", ...model,
+    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", appHome: () => "/app", theme: () => ({ background: "#141416", raised: "#1e1e22", border: "#303036", foreground: "#f0f0f2", dim: "#888890" }), Input: { new: element }, Date,
+    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", writeTextFile: async (p, content) => { written.push({ path: p, content }); }, extractHtmlTitle: () => "T", ...model,
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
       { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
@@ -48,7 +48,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   vm.runInContext(source, ctx);
   const mod = new ctx.Mentions();
   mod.cached = new Map();
-  return { mod, calls, launched, notices, kept };
+  return { mod, calls, launched, notices, kept, written };
 }
 
 let passed = 0;
@@ -541,6 +541,84 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.match(src, /on_mouse_down\("left", \(_e, cx\) => \{ this\.filterInput\.focus\(\); cx\.stop_propagation\(\); \}\)/);
     assert.match(src, /on_mouse_down\("left", \(e, cx\) => \{ if \(this\.bDialog\) return; this\.browserFocus\.focus\(\);[^\n]*cx\.stop_propagation\(\); \}\)/);
     assert.match(src, /id\("m-settings-backdrop"\)[^\n]*\n\s*\.on_mouse_down\("left", \(_e, cx\) => cx\.stop_propagation\(\)\)/);
+  });
+
+  await check("audio preview writes an HTML <audio controls> wrapper, opens it in the embedded browser, and cleans it up", async () => {
+    const { mod, written, launched } = make({ result: { code: 0, stdout: "ok", stderr: "" } });
+    const t = new Proxy({}, { get: () => "#808080" });
+    const opened = [];
+    let paused = 0;
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    Object.assign(mod, {
+      ui: { view: "artifacts", q: "" },
+      state: { data: null, machine: null, home: "/Users/u" },
+      externalDomains: [],
+      qlThumbs: new Map(),
+      bNav: { url: "", title: "", canBack: false, canForward: false },
+      bFrames: [],
+      bIncoming: null,
+      bDialog: null,
+      bError: "",
+      bLoading: false,
+      bZoom: 1,
+      cacheId: "v1",
+      cacheSerial: 0,
+      previewSeq: 0,
+      closed: false,
+      browserFocus: { focus() {} },
+      listFocus: { focus() {} },
+      browserOpen: (url) => opened.push(url),
+      browserPause: () => { paused++; },
+    });
+    const jobs = [];
+    const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+    const mp3 = { id: "a1", name: "clip.mp3", path: "/Users/u/clip.mp3", previewKind: "audio", typeLabel: "MP3 audio", age: "1m" };
+    // Artifacts card renders a play icon + audio type label.
+    const thumb = mod.artifactThumb(mp3, t);
+    assert.ok(texts(thumb).includes("MP3 audio"));
+    // Opening preview writes player HTML referencing file:///Users/u/clip.mp3 and opens it in browserViewport.
+    mod.openPreview(mp3, cx);
+    await Promise.all(jobs);
+    assert.equal(written.length, 1);
+    assert.match(written[0].path, /^\/app\/cache\/mentions\/v1-audio-1\.html$/);
+    assert.match(written[0].content, /<audio[^>]+controls[^>]+src="file:\/\/\/Users\/u\/clip\.mp3"/);
+    assert.deepEqual(opened, [`file://${written[0].path}`]);
+    const tree = mod.previewView(t);
+    assert.ok(find(tree, "m-browser-view"), "renders audio player inside embedded browser viewport");
+    assert.ok(!find(tree, "m-p-annotate"), "no Annotate button on audio");
+    assert.ok(!find(tree, "m-p-nvim"), "no Neovim button on audio");
+    assert.ok(!find(tree, "m-p-zoom"), "no page zoom pill on audio");
+    assert.ok(find(tree, "m-p-ext"), "keeps Open in Default app button");
+    // Closing preview stops browser playback and removes the temporary HTML file.
+    mod.closePreview(cx);
+    assert.ok(paused >= 1);
+    assert.ok(launched.some((c) => c.command === "sh" && c.args.includes(written[0].path)), "cleans up cached audio player html");
+  });
+
+  await check("audio preview shows a calm missing-file state when the audio file is gone", async () => {
+    const { mod, written } = make({ result: { code: 0, stdout: "", stderr: "" } });
+    const opened = [];
+    let paused = 0;
+    Object.assign(mod, {
+      ui: { view: "artifacts", q: "" },
+      state: { data: null, machine: null, home: "/Users/u" },
+      externalDomains: [],
+      qlThumbs: new Map(),
+      previewSeq: 0,
+      closed: false,
+      browserFocus: { focus() {} },
+      listFocus: { focus() {} },
+      browserOpen: (url) => opened.push(url),
+      browserPause: () => { paused++; },
+    });
+    const jobs = [];
+    const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+    mod.openPreview({ id: "a2", name: "gone.mp3", path: "/Users/u/gone.mp3", previewKind: "audio", typeLabel: "MP3 audio" }, cx);
+    await Promise.all(jobs);
+    assert.equal(written.length, 0);
+    assert.deepEqual(opened, []);
+    assert.equal(paused, 1);
+    assert.match(mod.previewState.error, /no longer on disk/i);
   });
 
   console.log(`\n${passed} action checks passed`);

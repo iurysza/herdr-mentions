@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioPlayerHtml, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -989,6 +989,7 @@ export default class Mentions extends View {
 
   releasePreviewState() {
     if (this.previewState?.plannotator) this.stopPlannotator(this.previewState.plannotator);
+    if (this.previewState?.audioFile) sh('rm -f "$1"', [this.previewState.audioFile]).catch(() => {});
     try { this.previewState?.editor?.release(); } catch { /* ignore */ }
   }
 
@@ -1703,8 +1704,9 @@ export default class Mentions extends View {
     this.releasePreviewState();
     this.previewItem = r;
     const liveWeb = kind === "html" || kind === "url";
-    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null };
-    if (liveWeb) this.browserFocus?.focus();
+    const usesBrowser = liveWeb || kind === "audio";
+    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audioUrl: null, audioFile: null };
+    if (usesBrowser) this.browserFocus?.focus();
     else { this.browserPause(); this.listFocus?.focus(); }
     cx.notify();
     if (liveWeb) {
@@ -1729,6 +1731,46 @@ export default class Mentions extends View {
       return;
     }
     cx.spawn(async (cx) => {
+      if (kind === "audio") {
+        const local = await this.localCopy(r.path);
+        const exists = local && (this.machine() || (await sh('[ -f "$1" ] && printf ok', [local])).stdout.trim() === "ok");
+        if (this.closed || this.previewSeq !== seq) return;
+        if (!exists) {
+          this.browserPause();
+          this.previewState = { ...this.previewState, loading: false, error: "This file is no longer on disk." };
+          cx.notify();
+          return;
+        }
+        const dir = `${appHome()}/${CACHE}`;
+        const playerFile = `${dir}/${this.cacheId}-audio-${++this.cacheSerial}.html`;
+        const html = audioPlayerHtml({
+          name: r.name,
+          src: fileUrl(local),
+          typeLabel: r.typeLabel || fileTypeLabel(r),
+          pathLabel: shortPath(r.path, this.state.home ?? home(), 72),
+          colors: typeof theme === "function" ? theme() : null,
+        });
+        try {
+          await writeTextFile(playerFile, html, null).catch(async () => {
+            await sh('mkdir -p "$1"', [dir]);
+            return writeTextFile(playerFile, html, null);
+          });
+        } catch (e) {
+          if (this.closed || this.previewSeq !== seq) return;
+          this.browserPause();
+          this.previewState = { ...this.previewState, loading: false, error: `Couldn't prepare audio player: ${String(e?.message ?? e)}` };
+          cx.notify();
+          return;
+        }
+        if (this.closed || this.previewSeq !== seq) {
+          sh('rm -f "$1"', [playerFile]).catch(() => {});
+          return;
+        }
+        const audioUrl = fileUrl(playerFile);
+        this.previewState = { ...this.previewState, loading: false, audioUrl, audioFile: playerFile };
+        this.browserOpen(audioUrl, cx);
+        return;
+      }
       if (kind === "image") {
         if (!this.cached.has(r.path) && r.path) {
           const dir = `${appHome()}/${CACHE}`;
@@ -1933,7 +1975,7 @@ export default class Mentions extends View {
         else this.openDefault(this.previewItem.path);
         return true;
       }
-      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && !this.machine()) { this.nvim(this.previewItem); return true; }
+      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && this.previewState?.kind !== "audio" && !this.machine()) { this.nvim(this.previewItem); return true; }
       if (key === "y") return this.act("y", this.previewItem, cx);
       if (key === "a" && this.previewState?.kind !== "plannotator" && this.canAnnotate(this.previewItem)) { this.openPlannotator(this.previewItem, cx); return true; }
       return false;
@@ -2193,6 +2235,12 @@ export default class Mentions extends View {
         ? image(cached).size_full()
         : svg(`${MOD}/icons/image.svg`).size(22).text_color(t.dim));
     }
+    if (kind === "audio") {
+      return box.child(v_flex().items_center().gap(6)
+        .child(h_flex().size(32).items_center().justify_center().rounded(16).bg(alpha(t.foreground, "12"))
+          .child(svg(`${MOD}/icons/play.svg`).size(14).text_color(t.foreground)))
+        .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+    }
     if (kind === "html" || kind === "pdf" || kind === "video") {
       const ql = this.qlThumbs.get(r.path);
       if (ql) {
@@ -2435,7 +2483,7 @@ export default class Mentions extends View {
           .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
         .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
-          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : st.kind === "audio" ? (st.audioUrl ? this.browserOpen(st.audioUrl, cx) : this.openPreview(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
     }
     const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
@@ -2482,12 +2530,14 @@ export default class Mentions extends View {
     const kind = st.kind;
     const isPlannotator = kind === "plannotator";
     const plannotatorUrl = st.plannotator?.url || "";
-    const isLiveWeb = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
+    const isAudioPlayer = kind === "audio" && Boolean(st.audioUrl);
+    const isBrowserNav = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
+    const isLiveWeb = isBrowserNav || isAudioPlayer;
     const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
     const shownPath = isPlannotator
       ? (plannotatorUrl || (r.isUrl ? r.url : r.path ?? ""))
       : r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
-    const titleText = isPlannotator ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
+    const titleText = isPlannotator || isAudioPlayer ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
     const openExternal = () => {
       if (isPlannotator && plannotatorUrl) {
         if (st.plannotator) st.plannotator.detached = true;
@@ -2508,7 +2558,7 @@ export default class Mentions extends View {
           .on_click((_e, cx) => this.closePreview(cx))
           .child(svg(`${MOD}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
           .child(div().child("Back")))
-        .when(isLiveWeb, (el) => el
+        .when(isBrowserNav, (el) => el
           .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
           .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
             .child(iconBtn("back", "arrow-left", "Back in page (⌥←)", !this.bNav.canBack, () => this.browserSend({ t: "back" })))
@@ -2519,7 +2569,7 @@ export default class Mentions extends View {
             .child(svg(`${MOD}/icons/plannotator.svg`).size(10.5).flex_none())
             .child(div().child(st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator"))))
         .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
-        .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
+        .when(isBrowserNav, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
           .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
           .role("button").accessibility_label("Page zoom").tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")
           .hover((s) => s.bg(alpha(t.foreground, "12")))
@@ -2630,8 +2680,11 @@ export default class Mentions extends View {
       if (this.bPausedForHide && this.previewItem) {
         this.bPausedForHide = false;
         const kind = this.previewState?.kind ?? previewKind(this.previewItem);
-        if ((kind === "html" || kind === "url") && this.previewState?.mode === "preview") {
-          this.browserOpen(this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)), cx);
+        if ((kind === "html" || kind === "url" || (kind === "audio" && this.previewState?.audioUrl)) && this.previewState?.mode === "preview") {
+          const url = kind === "audio"
+            ? this.previewState.audioUrl
+            : (this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)));
+          this.browserOpen(url, cx);
         }
       }
       if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);

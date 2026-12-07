@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioPlayerHtml, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioPlayerHtml, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -882,6 +882,7 @@ check("Plannotator eligibility, URL extraction, and JSON result parsing", () => 
   assert.equal(canAnnotateInPlannotator({ path: "/tmp/demo.mp4", name: "demo.mp4", previewKind: "video" }), false, "videos hidden");
   assert.equal(canAnnotateInPlannotator({ path: "/tmp/spec.pdf", name: "spec.pdf", previewKind: "pdf" }), false, "PDFs hidden");
   assert.equal(canAnnotateInPlannotator({ path: "/tmp/doc.docx", name: "doc.docx", previewKind: "text" }), false, "binary docs hidden");
+  assert.equal(canAnnotateInPlannotator({ path: "/tmp/clip.mp3", name: "clip.mp3", previewKind: "audio" }), false, "audio hidden");
 
   assert.equal(
     extractPlannotatorUrl("Resolved: /tmp/a.md\n\n  Plannotator session ready: http://localhost:52137\n"),
@@ -930,6 +931,26 @@ check("a tool's file that is gone folds into a closed Not on disk group in every
   const openArt = buildArtifacts(goneData, { opened: { gone: true } });
   const child = openArt.rows.find((r) => r.parentId === "gone");
   assert.equal(stepKey("h", openArt.rows, child.id, { gone: true }).sel, "gone");
+});
+
+check("audio extensions classify as audio and audioPlayerHtml embeds an escaped <audio controls> player", () => {
+  for (const [ext, label] of [["mp3", "MP3 audio"], ["wav", "WAV audio"], ["m4a", "M4A audio"], ["ogg", "OGG audio"], ["flac", "FLAC audio"], ["aac", "AAC audio"]]) {
+    assert.equal(previewKind({ path: `/tmp/clip.${ext}` }), "audio");
+    assert.equal(fileTypeLabel({ path: `/tmp/clip.${ext}` }), label);
+  }
+  const html = audioPlayerHtml({
+    name: `ep <1> & "demo".mp3`,
+    src: "file:///tmp/ep%20%231.mp3",
+    typeLabel: "MP3 audio",
+    pathLabel: "~/tmp/ep <1>.mp3",
+    colors: { background: "#111214", raised: "#1a1b1e", border: "#2c2e33", foreground: "#eceff4", dim: "#8c92a4" },
+  });
+  assert.match(html, /<audio[^>]+controls[^>]+src="file:\/\/\/tmp\/ep%20%231\.mp3"/);
+  assert.ok(html.includes("ep &lt;1&gt; &amp; &quot;demo&quot;.mp3"), "name is HTML-escaped");
+  assert.ok(html.includes("--bg: #111214"), "applies theme background");
+  assert.ok(!html.includes("<1>"), "no raw angle brackets in output");
+  const safeFallback = audioPlayerHtml({ name: "a.mp3", src: "file:///a.mp3", colors: { background: "red; } body { display:none" } });
+  assert.ok(safeFallback.includes("--bg: #18181b"), "rejects unsafe CSS color values");
 });
 
 console.log(`\n${passed} checks passed`);
