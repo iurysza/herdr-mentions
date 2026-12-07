@@ -6,7 +6,7 @@ import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify,
 import net from "net";
 
 import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioPlayerHtml, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
@@ -589,10 +589,12 @@ class SessionReader {
     let start = e.start;
     if (!Number.isFinite(start) && Number.isFinite(s.created)) start = s.created;
     if (!Number.isFinite(start) && data.turns.length) start = data.turns[0].ts;
-    const soft = softPaths(data);
-    const exists = check ? await this.existing(e, soft) : new Set(soft.filter((p) => e.seen.get(p)?.ok));
-    const unchecked = !check && soft.some((p) => !e.seen.has(p));
-    return (e.last = { session: s, data: keepExisting(data, exists), time: Number.isFinite(start) ? clock(start) : "—", partial: Boolean(e.older) || unchecked });
+    const soft = softPaths(data), hard = hardPaths(data);
+    const exists = check ? await this.existing(e, [...soft, ...hard]) : new Set([...soft, ...hard].filter((p) => e.seen.get(p)?.ok));
+    const unchecked = !check && [...soft, ...hard].some((p) => !e.seen.has(p));
+    // A tool's file folds away only once a check said it is gone; one not yet asked about stays where it is.
+    const missing = new Set(hard.filter((p) => e.seen.has(p) && !exists.has(p)));
+    return (e.last = { session: s, data: markGone(keepExisting(data, exists), missing), time: Number.isFinite(start) ? clock(start) : "—", partial: Boolean(e.older) || unchecked });
   }
 
   // Which of `paths` are files. Each is asked once (a missing one again after RECHECK_MISSING_MS), all new ones in
@@ -987,6 +989,7 @@ export default class Mentions extends View {
 
   releasePreviewState() {
     if (this.previewState?.plannotator) this.stopPlannotator(this.previewState.plannotator);
+    if (this.previewState?.audioFile) sh('rm -f "$1"', [this.previewState.audioFile]).catch(() => {});
     try { this.previewState?.editor?.release(); } catch { /* ignore */ }
   }
 
@@ -1088,7 +1091,7 @@ export default class Mentions extends View {
     const paths = new Map();
     if (this.previewItem?.isImg && this.previewItem?.path) paths.set(this.previewItem.path, this.previewItem.name);
     for (const r of [v.cur, ...v.rows]) {
-      if (r?.isImg && r.path) paths.set(r.path, r.name);
+      if (r?.isImg && r.path && !r.gone) paths.set(r.path, r.name);
       if (paths.size === 32) break;
     }
     this.wanted = paths;
@@ -1208,7 +1211,7 @@ export default class Mentions extends View {
     if (this.closed) return;
     const textTodo = [], qlTodo = [];
     for (const r of v.rows) {
-      if (r.previewKind === "url" && this.isExternal(r)) continue;
+      if (r.gone || (r.previewKind === "url" && this.isExternal(r))) continue;
       if (r.previewKind === "url" && /^https?:\/\//i.test(r.url ?? "") && !this.qlThumbs.has(r.url)) {
         if (qlTodo.length < 12) qlTodo.push(r);
         continue;
@@ -1701,8 +1704,9 @@ export default class Mentions extends View {
     this.releasePreviewState();
     this.previewItem = r;
     const liveWeb = kind === "html" || kind === "url";
-    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null };
-    if (liveWeb) this.browserFocus?.focus();
+    const usesBrowser = liveWeb || kind === "audio";
+    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audioUrl: null, audioFile: null };
+    if (usesBrowser) this.browserFocus?.focus();
     else { this.browserPause(); this.listFocus?.focus(); }
     cx.notify();
     if (liveWeb) {
@@ -1727,6 +1731,46 @@ export default class Mentions extends View {
       return;
     }
     cx.spawn(async (cx) => {
+      if (kind === "audio") {
+        const local = await this.localCopy(r.path);
+        const exists = local && (this.machine() || (await sh('[ -f "$1" ] && printf ok', [local])).stdout.trim() === "ok");
+        if (this.closed || this.previewSeq !== seq) return;
+        if (!exists) {
+          this.browserPause();
+          this.previewState = { ...this.previewState, loading: false, error: "This file is no longer on disk." };
+          cx.notify();
+          return;
+        }
+        const dir = `${appHome()}/${CACHE}`;
+        const playerFile = `${dir}/${this.cacheId}-audio-${++this.cacheSerial}.html`;
+        const html = audioPlayerHtml({
+          name: r.name,
+          src: fileUrl(local),
+          typeLabel: r.typeLabel || fileTypeLabel(r),
+          pathLabel: shortPath(r.path, this.state.home ?? home(), 72),
+          colors: typeof theme === "function" ? theme() : null,
+        });
+        try {
+          await writeTextFile(playerFile, html, null).catch(async () => {
+            await sh('mkdir -p "$1"', [dir]);
+            return writeTextFile(playerFile, html, null);
+          });
+        } catch (e) {
+          if (this.closed || this.previewSeq !== seq) return;
+          this.browserPause();
+          this.previewState = { ...this.previewState, loading: false, error: `Couldn't prepare audio player: ${String(e?.message ?? e)}` };
+          cx.notify();
+          return;
+        }
+        if (this.closed || this.previewSeq !== seq) {
+          sh('rm -f "$1"', [playerFile]).catch(() => {});
+          return;
+        }
+        const audioUrl = fileUrl(playerFile);
+        this.previewState = { ...this.previewState, loading: false, audioUrl, audioFile: playerFile };
+        this.browserOpen(audioUrl, cx);
+        return;
+      }
       if (kind === "image") {
         if (!this.cached.has(r.path) && r.path) {
           const dir = `${appHome()}/${CACHE}`;
@@ -1889,14 +1933,14 @@ export default class Mentions extends View {
     const idx = items.findIndex((r) => r.fk === this.previewItem.fk || r.id === this.previewItem.id);
     if (idx < 0) return;
     let i = idx + delta;
-    while (items[i] && this.isExternal(items[i])) i += delta; // sign-in links have no inline preview
+    while (items[i] && (this.isExternal(items[i]) || items[i].gone)) i += delta; // sign-in links and gone files have no inline preview
     if (items[i]) this.openPreview(items[i], cx);
   }
 
   act(key, r, cx) {
     if (!r) return false;
     if (r.isHeader) {
-      if (key !== "enter") return false;
+      if (key !== "enter" && key !== "space") return false;
       this.toggle(r.gid, cx);
       return true;
     }
@@ -1931,8 +1975,9 @@ export default class Mentions extends View {
         else this.openDefault(this.previewItem.path);
         return true;
       }
-      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && !this.machine()) { this.nvim(this.previewItem); return true; }
+      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && this.previewState?.kind !== "audio" && !this.machine()) { this.nvim(this.previewItem); return true; }
       if (key === "y") return this.act("y", this.previewItem, cx);
+      if (key === "a" && this.previewState?.kind !== "plannotator" && this.canAnnotate(this.previewItem)) { this.openPlannotator(this.previewItem, cx); return true; }
       return false;
     }
     if (this.settingsDlg) {
@@ -2059,11 +2104,14 @@ export default class Mentions extends View {
         .when(!first && depth === 0, (el) => el.mt(6)), r, v, t);
       return guides(base, depth)
         .child(svg(`${MOD}/icons/chevron-${r.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-        .when(byTurn, (el) => el
+        .when(byTurn && r.isGone, (el) => el
+          .child(svg(`${MOD}/icons/x.svg`).size(13).flex_none().text_color(t.dim))
+          .child(label(r.title).flex_1().text_size(12).font_medium().text_color(t.muted)))
+        .when(byTurn && !r.isGone, (el) => el
           .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.title)))
           .child(label(r.sub).flex_1().text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
         .when(!byTurn, (el) => el
-          .child(svg(`${MOD}/icons/${r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(13).flex_none().text_color(t.dim))
+          .child(svg(`${MOD}/icons/${r.isGone ? "x" : r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(13).flex_none().text_color(t.dim))
           .child(label(r.title).when(Boolean(r.sub), (l) => l.max_w(220)).when(!r.sub, (l) => l.flex_1())
             .text_size(12).font_medium().text_color(alpha(t.foreground, depth === 0 ? "e6" : "d9")))
           .when(Boolean(r.sub), (e) => e.child(label(r.sub).flex_1().text_size(11).text_color(t.dim))))
@@ -2186,6 +2234,12 @@ export default class Mentions extends View {
       return box.child(cached
         ? image(cached).size_full()
         : svg(`${MOD}/icons/image.svg`).size(22).text_color(t.dim));
+    }
+    if (kind === "audio") {
+      return box.child(v_flex().items_center().gap(6)
+        .child(h_flex().size(32).items_center().justify_center().rounded(16).bg(alpha(t.foreground, "12"))
+          .child(svg(`${MOD}/icons/play.svg`).size(14).text_color(t.foreground)))
+        .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
     }
     if (kind === "html" || kind === "pdf" || kind === "video") {
       const ql = this.qlThumbs.get(r.path);
@@ -2323,7 +2377,7 @@ export default class Mentions extends View {
     const selected = v.selId === r.id;
     const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
     const external = this.isExternal(r);
-    const annotatable = !external && this.canAnnotate(r);
+    const annotatable = !external && !r.gone && this.canAnnotate(r);
     const thumb = this.artifactThumb(r, t);
     const showCorner = this.hoverCard === r.id || selected;
     const face = external && showCorner
@@ -2335,14 +2389,14 @@ export default class Mentions extends View {
         ? thumb.child(h_flex().id(`m-art-ann-${r.id}`).absolute().top(6).right(6).size(22).items_center().justify_center().rounded(5)
           .bg(alpha(t.background, "eb")).border_1().border_color(alpha(t.foreground, "28")).cursor_pointer()
           .role("button").accessibility_label("Annotate in Plannotator").tooltip("Annotate in Plannotator (a)")
-          .hover((s) => s.bg(t.solid).border_color(t.solid).text_color(t.solid_foreground))
-          .text_color(t.foreground)
+          .hover((s) => s.bg(alpha(t.accent, "33")).border_color(t.accent))
           .on_click((_e, cx) => {
             cx.stop_propagation();
             this.usingKeys = false;
             this.openPlannotator(r, cx);
           })
-          .child(svg(`${MOD}/icons/plannotator.svg`).size(12)))
+          // The icon draws in currentColor: give the svg its own colour, or it comes out blank.
+          .child(svg(`${MOD}/icons/plannotator.svg`).size(12).flex_none().text_color(t.foreground)))
         : thumb;
 
     return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(8).border_1().cursor_pointer()
@@ -2374,7 +2428,20 @@ export default class Mentions extends View {
       children.push(emptyState(t, info));
     } else {
       (v.sections ?? []).forEach((sec, si) => {
-        children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
+        if (sec.gone) {
+          const selected = v.selId === GONE.id;
+          children.push(h_flex().id("m-art-gone").mt(si === 0 ? 4 : 12).mb(6).px(4).h(24).gap(6).items_center().rounded(5).cursor_pointer()
+            .border_1().border_color(selected && this.usingKeys ? t.accent : "#00000000")
+            .when(selected, (s) => s.bg(alpha(t.foreground, "10")))
+            .hover((s) => s.bg(alpha(t.foreground, "0a")))
+            .role("button").accessibility_label(`${sec.label}, ${sec.count} ${sec.count === 1 ? "file" : "files"}`)
+            .tooltip("Files the agent named that are no longer on disk")
+            .on_click((_e, cx) => { this.usingKeys = false; this.toggle(GONE.id, cx); })
+            .child(svg(`${MOD}/icons/chevron-${sec.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+            .child(div().text_size(12).font_medium().text_color(t.muted).child(sec.label))
+            .child(mono(div().text_size(11).text_color(t.dim).child(String(sec.count)))));
+          if (sec.isClosed) return;
+        } else children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
         for (let i = 0; i < sec.items.length; i += cols) {
           const slice = sec.items.slice(i, i + cols);
           children.push(h_flex().w_full().min_w(0).gap(8).mb(8).children(
@@ -2399,6 +2466,7 @@ export default class Mentions extends View {
       .hover((s) => s.opacity(0.9)).on_click((_e, cx) => { fn(); cx.notify(); }).child(text);
     const leave = d.kind === "beforeunload";
     return div().absolute().top(0).left(0).size_full().flex().items_start().justify_center().pt(32).bg("#00000066")
+      .on_mouse_down("left", () => this.keepClickFocus())
       .child(v_flex().w(340).max_w("90%").p(14).gap(10).rounded(8).bg(t.popover).border_1().border_color(t.border)
         .child(div().text_size(12).text_color(t.foreground).whitespace_normal().child(leave ? "Leave this page?" : d.message || " "))
         .when(d.kind === "prompt", (el) => el.child(Input.new(this.dialogInput).h(26).text_size(12)))
@@ -2415,7 +2483,7 @@ export default class Mentions extends View {
           .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
         .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
-          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : st.kind === "audio" ? (st.audioUrl ? this.browserOpen(st.audioUrl, cx) : this.openPreview(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
     }
     const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
@@ -2462,12 +2530,14 @@ export default class Mentions extends View {
     const kind = st.kind;
     const isPlannotator = kind === "plannotator";
     const plannotatorUrl = st.plannotator?.url || "";
-    const isLiveWeb = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
+    const isAudioPlayer = kind === "audio" && Boolean(st.audioUrl);
+    const isBrowserNav = (kind === "html" || kind === "url" || (isPlannotator && Boolean(plannotatorUrl))) && st.mode === "preview";
+    const isLiveWeb = isBrowserNav || isAudioPlayer;
     const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
     const shownPath = isPlannotator
       ? (plannotatorUrl || (r.isUrl ? r.url : r.path ?? ""))
       : r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
-    const titleText = isPlannotator ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
+    const titleText = isPlannotator || isAudioPlayer ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
     const openExternal = () => {
       if (isPlannotator && plannotatorUrl) {
         if (st.plannotator) st.plannotator.detached = true;
@@ -2488,7 +2558,7 @@ export default class Mentions extends View {
           .on_click((_e, cx) => this.closePreview(cx))
           .child(svg(`${MOD}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
           .child(div().child("Back")))
-        .when(isLiveWeb, (el) => el
+        .when(isBrowserNav, (el) => el
           .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
           .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
             .child(iconBtn("back", "arrow-left", "Back in page (⌥←)", !this.bNav.canBack, () => this.browserSend({ t: "back" })))
@@ -2499,13 +2569,14 @@ export default class Mentions extends View {
             .child(svg(`${MOD}/icons/plannotator.svg`).size(10.5).flex_none())
             .child(div().child(st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator"))))
         .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
-        .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
+        .when(isBrowserNav, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
           .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
           .role("button").accessibility_label("Page zoom").tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")
           .hover((s) => s.bg(alpha(t.foreground, "12")))
           .on_click((_e, cx) => this.cycleBrowserZoom(cx))
           .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
+        .when(!isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
         .when(!isPlannotator && !r.isUrl && !this.machine(), (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
         .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
         .when(!isPlannotator || Boolean(plannotatorUrl), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || kind === "url" ? "external-link" : "app-window", isPlannotator || kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))
@@ -2534,6 +2605,7 @@ export default class Mentions extends View {
         .child(TextView.markdown(`m-md-${this.previewSeq}-${r.path}`, st.text ?? "").selectable(true).scrollable(false).text_size(13));
     } else if ((kind === "text" || st.mode === "source") && st.editor) {
       body = div().id("m-preview-code").size_full().min_w(0).overflow_hidden().bg(t.background)
+        .on_mouse_down("left", () => this.keepClickFocus())
         .child(Editor.new(st.editor).size_full());
     } else {
       // video or pdf
@@ -2586,6 +2658,21 @@ export default class Mentions extends View {
           .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
   }
 
+  // A click anywhere in Mentions gives the keyboard to the list, so `mod:mentions` keys (⌃Tab, ⌃⌥H/L) fire wherever the click
+  // landed: header, inspector, footer, markdown preview. Mouse down bubbles from the deepest element, so a control that keeps its
+  // own keyboard (the source editor, the browser's dialog) marks the click on the way up, and the root leaves it alone. Those that
+  // stop the event (filter box, live page, settings dialog) never reach the root.
+  keepClickFocus() { this.ownClickFocus = true; }
+
+  rootMouseDown() {
+    const kept = this.ownClickFocus;
+    this.ownClickFocus = false;
+    if (kept) return false;
+    this.usingKeys = false;
+    this.listFocus.focus();
+    return true;
+  }
+
   render(cx) {
     const before = this.last;
     if (!checking()) {
@@ -2593,8 +2680,11 @@ export default class Mentions extends View {
       if (this.bPausedForHide && this.previewItem) {
         this.bPausedForHide = false;
         const kind = this.previewState?.kind ?? previewKind(this.previewItem);
-        if ((kind === "html" || kind === "url") && this.previewState?.mode === "preview") {
-          this.browserOpen(this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)), cx);
+        if ((kind === "html" || kind === "url" || (kind === "audio" && this.previewState?.audioUrl)) && this.previewState?.mode === "preview") {
+          const url = kind === "audio"
+            ? this.previewState.audioUrl
+            : (this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)));
+          this.browserOpen(url, cx);
         }
       }
       if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);
@@ -2603,6 +2693,7 @@ export default class Mentions extends View {
     const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)
       .when(overlay, (s) => s.border_1().border_color(t.border).rounded(12))
       .overflow_hidden().track_focus(this.listFocus).tab_index(0)
+      .on_mouse_down("left", () => this.rootMouseDown())
       .on_size_change((size, cx) => {
         const z = Number(settings()?.zoom) || 1;
         const w = Math.round((size?.width ?? 420) / z);

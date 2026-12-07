@@ -11,7 +11,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioPlayerHtml, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -25,13 +25,13 @@ function element() {
 const texts = (node) => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(texts);
 
 function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false } = {}) {
-  const calls = [], launched = [], notices = [], kept = {};
+  const calls = [], launched = [], notices = [], kept = {}, written = [];
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
   const ctx = vm.createContext({
-    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", appHome: () => "/app", Input: { new: element }, Date,
-    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", extractHtmlTitle: () => "T", ...model,
+    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", appHome: () => "/app", theme: () => ({ background: "#141416", raised: "#1e1e22", border: "#303036", foreground: "#f0f0f2", dim: "#888890" }), Input: { new: element }, Date,
+    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", writeTextFile: async (p, content) => { written.push({ path: p, content }); }, extractHtmlTitle: () => "T", ...model,
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
       { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
@@ -48,7 +48,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   vm.runInContext(source, ctx);
   const mod = new ctx.Mentions();
   mod.cached = new Map();
-  return { mod, calls, launched, notices, kept };
+  return { mod, calls, launched, notices, kept, written };
 }
 
 let passed = 0;
@@ -415,6 +415,210 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     await new Promise((r) => setTimeout(r, 20));
     const stopCall = launched.find((c) => c.args.includes("stop"));
     assert.ok(stopCall && stopCall.args.includes("/tmp/p1.json"), "stops Plannotator on Back/close");
+  });
+
+  await check("a markdown preview has an Annotate button and the a key; Plannotator's own view drops both and Back closes it", async () => {
+    const { mod, launched } = make({
+      result: (cmd, args) => args.includes("start")
+        ? { code: 0, stdout: JSON.stringify({ ok: true, id: "p2", pid: 1, url: "http://localhost:55124", stateFile: "/tmp/p2.json" }), stderr: "" }
+        : { code: 0, stdout: "{}", stderr: "" },
+    });
+    const t = new Proxy({}, { get: () => "#808080" });
+    Object.assign(mod, {
+      externalDomains: ["github.com"], qlThumbs: new Map(), state: { terminal: "t7", agent: "pi", title: "Pi" },
+      ui: { view: "artifacts" }, previewSeq: 0, bNav: { url: "", title: "", canBack: false, canForward: false }, bZoom: 1,
+      browserOpen() {}, browserPause() {}, browserSend() {},
+      bFrames: [], bError: "", bStatus: "", bLoading: false, bDialog: null, bIncoming: null,
+    });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const doc = { id: "d", name: "plan.md", path: "/tmp/plan.md", previewKind: "markdown" };
+    const img = { id: "i", name: "s.png", path: "/tmp/s.png", previewKind: "image", isImg: true };
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(fn(cx)); }, timer: { after() {} } };
+    mod.previewItem = doc;
+    mod.previewState = { kind: "markdown", mode: "preview", text: "# hi", loading: false };
+    const btn = find(mod.previewView(t), "m-p-annotate");
+    assert.ok(btn, "Annotate button in the preview bar");
+    assert.equal(btn.ops.tooltip, "Annotate in Plannotator (a)");
+    mod.previewState = { kind: "markdown", mode: "source", text: "# hi", loading: false, editor: {} };
+    assert.ok(find(mod.previewView(t), "m-p-annotate"), "also in source mode");
+    mod.previewItem = img;
+    mod.previewState = { kind: "image", mode: "preview", loading: false };
+    assert.ok(!find(mod.previewView(t), "m-p-annotate"), "not on an image");
+    assert.equal(mod.key("a", cx), false, "a does nothing on an image");
+
+    mod.previewItem = doc;
+    mod.previewState = { kind: "markdown", mode: "preview", text: "# hi", loading: false };
+    assert.equal(mod.key("a", cx), true, "a opens Plannotator from the preview");
+    await Promise.all(tasks.splice(0));
+    assert.equal(mod.previewState.kind, "plannotator");
+    assert.equal(mod.previewItem, doc);
+    assert.ok(launched.some((c) => c.args.includes("start") && c.args.includes("/tmp/plan.md")));
+    assert.ok(!find(mod.previewView(t), "m-p-annotate"), "no Annotate button inside Plannotator");
+    const starts = launched.filter((c) => c.args.includes("start")).length;
+    assert.equal(mod.key("a", cx), false, "a inside Plannotator does not start another");
+    assert.equal(launched.filter((c) => c.args.includes("start")).length, starts);
+
+    // Back stops Plannotator and leaves no preview behind.
+    assert.equal(mod.key("escape", cx), true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(launched.some((c) => c.args.includes("stop") && c.args.includes("/tmp/p2.json")), "Back stops it");
+    assert.equal(mod.previewItem, null);
+    assert.equal(mod.previewState, null);
+  });
+
+  await check("the grid's Annotate icon has its own colour, so it never draws blank", () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: (_o, k) => `#${String(k)}` });
+    Object.assign(mod, { externalDomains: [], excerpts: new Map(), htmlTitles: new Map(), qlThumbs: new Map(), pdfPages: new Map(), hoverCard: "d1" });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const card = mod.artifactCard({ id: "d1", name: "a.md", path: "/tmp/a.md", previewKind: "markdown", age: "1m" }, { selId: null }, t);
+    const btn = find(card, "m-art-ann-d1");
+    assert.ok(btn);
+    const icon = btn.kids.find((k) => k.ops?.text_color);
+    assert.ok(icon, "the svg sets text_color itself");
+    assert.equal(icon.ops.text_color, "#foreground");
+    // Hover keeps a tinted fill, never the solid light surface the old icon vanished on.
+    const hovered = element();
+    btn.ops.hover(hovered);
+    assert.notEqual(hovered.ops?.bg, "#solid");
+    assert.ok(!("text_color" in (hovered.ops ?? {})), "hover does not try to recolour the icon through its parent");
+    // A gone file has no Annotate button.
+    mod.hoverCard = "g1";
+    assert.ok(!find(mod.artifactCard({ id: "g1", gone: true, name: "b.md", path: "/tmp/b.md", previewKind: "markdown", age: "1m" }, { selId: null }, t), "m-art-ann-g1"));
+  });
+
+  await check("the grid shows Not on disk as a closed fold button that space and enter open", () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: () => "#808080" });
+    Object.assign(mod, { panelWidth: 700, ui: { view: "artifacts", q: "", opened: {} }, state: { data: null }, externalDomains: [], excerpts: new Map(), htmlTitles: new Map(), qlThumbs: new Map(), pdfPages: new Map() });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const item = { id: "k", name: "keep.md", path: "/k.md", previewKind: "markdown", age: "1m" };
+    const gone = { id: "gone|x", gone: true, name: "x.md", path: "/x.md", previewKind: "markdown", age: "1m" };
+    const v = (closed) => ({ empty: false, rows: [], category: "all", counts: {}, selId: null,
+      sections: [{ id: "today", label: "Today", items: [item] }, { id: "gone", label: "Not on disk", items: closed ? [] : [gone], gone: true, isClosed: closed, count: 1 }] });
+    const closed = mod.artifactsGrid(v(true), t);
+    const head = find(closed, "m-art-gone");
+    assert.ok(head && texts(head).includes("Not on disk") && texts(head).includes("1"));
+    assert.ok(!find(closed, "m-art-gone|x"), "closed by default: its cards are not drawn");
+    assert.ok(find(mod.artifactsGrid(v(false), t), "m-art-gone|x"), "open: its cards are drawn");
+    let toggled = [];
+    mod.toggle = (gid) => toggled.push(gid);
+    const header = { isHeader: true, gid: "gone" };
+    assert.equal(mod.act("space", header, {}), true);
+    assert.equal(mod.act("enter", header, {}), true);
+    assert.deepEqual(toggled, ["gone", "gone"]);
+  });
+
+  await check("a click anywhere gives the list the keyboard, unless a control inside kept it", () => {
+    const { mod } = make();
+    const h = { focuses: 0, focus() { this.focuses++; } };
+    mod.listFocus = h;
+    // Header, inspector, footer, markdown preview: nothing inside claims the click, the root focuses the list.
+    mod.usingKeys = true;
+    assert.equal(mod.rootMouseDown(), true);
+    assert.equal(h.focuses, 1);
+    assert.equal(mod.usingKeys, false, "a click shows no keyboard ring");
+    // Source editor or the browser's dialog: the inner handler runs first (mouse down bubbles up), the root leaves it.
+    mod.keepClickFocus();
+    assert.equal(mod.rootMouseDown(), false);
+    assert.equal(h.focuses, 1, "the editor keeps the keyboard");
+    // The mark is for one click only.
+    assert.equal(mod.rootMouseDown(), true);
+    assert.equal(h.focuses, 2);
+  });
+
+  await check("the root, the source editor and the browser's dialog are wired for click focus", () => {
+    const src = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+    assert.match(src, /\.track_focus\(this\.listFocus\)\.tab_index\(0\)\s*\.on_mouse_down\("left", \(\) => this\.rootMouseDown\(\)\)/, "root falls back to the list");
+    assert.match(src, /id\("m-preview-code"\)[^\n]*\n\s*\.on_mouse_down\("left", \(\) => this\.keepClickFocus\(\)\)/, "source editor keeps its keyboard");
+    assert.match(src, /bg\("#00000066"\)\n\s*\.on_mouse_down\("left", \(\) => this\.keepClickFocus\(\)\)\n\s*\.child\(v_flex\(\)\.w\(340\)/, "browser dialog keeps its keyboard");
+    // Those that already stop the event never reach the root: filter box, live page, settings dialog.
+    for (const id of ["m-filter", "m-browser-view", "m-settings-backdrop"]) {
+      const at = src.indexOf(`id("${id}")`);
+      assert.ok(at > 0, `${id} drawn`);
+    }
+    assert.match(src, /on_mouse_down\("left", \(_e, cx\) => \{ this\.filterInput\.focus\(\); cx\.stop_propagation\(\); \}\)/);
+    assert.match(src, /on_mouse_down\("left", \(e, cx\) => \{ if \(this\.bDialog\) return; this\.browserFocus\.focus\(\);[^\n]*cx\.stop_propagation\(\); \}\)/);
+    assert.match(src, /id\("m-settings-backdrop"\)[^\n]*\n\s*\.on_mouse_down\("left", \(_e, cx\) => cx\.stop_propagation\(\)\)/);
+  });
+
+  await check("audio preview writes an HTML <audio controls> wrapper, opens it in the embedded browser, and cleans it up", async () => {
+    const { mod, written, launched } = make({ result: { code: 0, stdout: "ok", stderr: "" } });
+    const t = new Proxy({}, { get: () => "#808080" });
+    const opened = [];
+    let paused = 0;
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    Object.assign(mod, {
+      ui: { view: "artifacts", q: "" },
+      state: { data: null, machine: null, home: "/Users/u" },
+      externalDomains: [],
+      qlThumbs: new Map(),
+      bNav: { url: "", title: "", canBack: false, canForward: false },
+      bFrames: [],
+      bIncoming: null,
+      bDialog: null,
+      bError: "",
+      bLoading: false,
+      bZoom: 1,
+      cacheId: "v1",
+      cacheSerial: 0,
+      previewSeq: 0,
+      closed: false,
+      browserFocus: { focus() {} },
+      listFocus: { focus() {} },
+      browserOpen: (url) => opened.push(url),
+      browserPause: () => { paused++; },
+    });
+    const jobs = [];
+    const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+    const mp3 = { id: "a1", name: "clip.mp3", path: "/Users/u/clip.mp3", previewKind: "audio", typeLabel: "MP3 audio", age: "1m" };
+    // Artifacts card renders a play icon + audio type label.
+    const thumb = mod.artifactThumb(mp3, t);
+    assert.ok(texts(thumb).includes("MP3 audio"));
+    // Opening preview writes player HTML referencing file:///Users/u/clip.mp3 and opens it in browserViewport.
+    mod.openPreview(mp3, cx);
+    await Promise.all(jobs);
+    assert.equal(written.length, 1);
+    assert.match(written[0].path, /^\/app\/cache\/mentions\/v1-audio-1\.html$/);
+    assert.match(written[0].content, /<audio[^>]+controls[^>]+src="file:\/\/\/Users\/u\/clip\.mp3"/);
+    assert.deepEqual(opened, [`file://${written[0].path}`]);
+    const tree = mod.previewView(t);
+    assert.ok(find(tree, "m-browser-view"), "renders audio player inside embedded browser viewport");
+    assert.ok(!find(tree, "m-p-annotate"), "no Annotate button on audio");
+    assert.ok(!find(tree, "m-p-nvim"), "no Neovim button on audio");
+    assert.ok(!find(tree, "m-p-zoom"), "no page zoom pill on audio");
+    assert.ok(find(tree, "m-p-ext"), "keeps Open in Default app button");
+    // Closing preview stops browser playback and removes the temporary HTML file.
+    mod.closePreview(cx);
+    assert.ok(paused >= 1);
+    assert.ok(launched.some((c) => c.command === "sh" && c.args.includes(written[0].path)), "cleans up cached audio player html");
+  });
+
+  await check("audio preview shows a calm missing-file state when the audio file is gone", async () => {
+    const { mod, written } = make({ result: { code: 0, stdout: "", stderr: "" } });
+    const opened = [];
+    let paused = 0;
+    Object.assign(mod, {
+      ui: { view: "artifacts", q: "" },
+      state: { data: null, machine: null, home: "/Users/u" },
+      externalDomains: [],
+      qlThumbs: new Map(),
+      previewSeq: 0,
+      closed: false,
+      browserFocus: { focus() {} },
+      listFocus: { focus() {} },
+      browserOpen: (url) => opened.push(url),
+      browserPause: () => { paused++; },
+    });
+    const jobs = [];
+    const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+    mod.openPreview({ id: "a2", name: "gone.mp3", path: "/Users/u/gone.mp3", previewKind: "audio", typeLabel: "MP3 audio" }, cx);
+    await Promise.all(jobs);
+    assert.equal(written.length, 0);
+    assert.deepEqual(opened, []);
+    assert.equal(paused, 1);
+    assert.match(mod.previewState.error, /no longer on disk/i);
   });
 
   console.log(`\n${passed} action checks passed`);

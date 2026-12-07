@@ -118,6 +118,7 @@ export const URLS = { id: "urls", label: "Links", tag: "urls", path: "URLs" };
 const IMAGE = /\.(png|jpe?g|webp|gif|svg)$/i;
 const EXT_IMAGES = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "avif", "heic"]);
 const EXT_VIDEOS = new Set(["mp4", "mov", "webm", "mkv", "m4v", "avi"]);
+const EXT_AUDIO = new Set(["mp3", "wav", "m4a", "ogg", "flac", "aac"]);
 const EXT_PAGES = new Set(["html", "htm"]);
 const EXT_DOCS = new Set(["md", "markdown", "mdx", "pdf", "txt", "rst", "adoc", "org", "rtf", "doc", "docx"]);
 const EXT_MARKDOWN = new Set(["md", "markdown", "mdx"]);
@@ -134,6 +135,7 @@ const TYPE_LABELS = {
   pdf: "PDF", txt: "Text", log: "Log", csv: "CSV table", tsv: "TSV table", xml: "XML", rtf: "RTF", doc: "Word doc", docx: "Word doc",
   png: "PNG image", jpg: "JPEG image", jpeg: "JPEG image", webp: "WebP image", gif: "GIF image", svg: "SVG image", bmp: "BMP image", ico: "Icon", avif: "AVIF image", heic: "HEIC image",
   mp4: "MP4 video", mov: "MOV video", webm: "WebM video", mkv: "MKV video", m4v: "M4V video", avi: "AVI video",
+  mp3: "MP3 audio", wav: "WAV audio", m4a: "M4A audio", ogg: "OGG audio", flac: "FLAC audio", aac: "AAC audio",
   js: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", jsx: "JSX",
   ts: "TypeScript", mts: "TypeScript", cts: "TypeScript", tsx: "TSX",
   json: "JSON", jsonc: "JSON", jsonl: "JSONL", yaml: "YAML", yml: "YAML", toml: "TOML",
@@ -190,10 +192,74 @@ export function previewKind(entry) {
   const ext = extOf(entry.path || entry.name);
   if (EXT_IMAGES.has(ext)) return "image";
   if (EXT_VIDEOS.has(ext)) return "video";
+  if (EXT_AUDIO.has(ext)) return "audio";
   if (ext === "pdf") return "pdf";
   if (EXT_PAGES.has(ext)) return "html";
   if (EXT_MARKDOWN.has(ext)) return "markdown";
   return "text";
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function cssColor(v, fallback) {
+  return typeof v === "string" && /^(#[0-9a-f]{3,8}|rgba?\([^)]+\))$/i.test(v.trim()) ? v.trim() : fallback;
+}
+
+// Self-contained HTML page hosting a native <audio controls> player for the embedded preview.
+export function audioPlayerHtml({ name = "Audio", src = "", typeLabel = "Audio", pathLabel = "", colors = null } = {}) {
+  const safeName = escapeHtml(name);
+  const safeSrc = escapeHtml(src);
+  const safeType = escapeHtml(typeLabel || "Audio");
+  const safePath = pathLabel ? escapeHtml(pathLabel) : "";
+  const themeVars = colors
+    ? `:root { --bg: ${cssColor(colors.background, "#18181b")}; --card: ${cssColor(colors.raised || colors.chrome, "#222226")}; --border: ${cssColor(colors.border, "rgba(128,128,128,0.22)")}; --fg: ${cssColor(colors.foreground, "#f4f4f5")}; --muted: ${cssColor(colors.dim || colors.muted, "#a1a1aa")}; }`
+    : `:root { --bg: #18181b; --card: #222226; --border: rgba(255,255,255,0.12); --fg: #f4f4f5; --muted: #a1a1aa; }
+  @media (prefers-color-scheme: light) { :root { --bg: #f8f8f9; --card: #ffffff; --border: rgba(0,0,0,0.12); --fg: #18181b; --muted: #71717a; } }`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark light">
+<title>${safeName}</title>
+<style>
+  ${themeVars}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+  body { display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .card { width: 100%; max-width: 440px; padding: 18px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
+  .head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .badge { flex: none; padding: 3px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: rgba(128,128,128,0.16); color: var(--muted); }
+  .name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .path { font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  audio { width: 100%; display: block; }
+  .err { display: none; font-size: 12px; color: #ef4444; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="head"><span class="badge">${safeType}</span><div class="name">${safeName}</div></div>
+    <audio id="player" controls controlsList="nodownload" preload="metadata" src="${safeSrc}"></audio>${safePath ? `\n    <div class="path">${safePath}</div>` : ""}
+    <div id="err" class="err">Couldn&#39;t load this audio file.</div>
+  </main>
+  <script>
+    const a = document.getElementById("player");
+    a.addEventListener("error", () => { document.getElementById("err").style.display = "block"; });
+    document.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && document.activeElement !== a) {
+        e.preventDefault();
+        a.paused ? a.play().catch(() => {}) : a.pause();
+      }
+    });
+  </script>
+</body>
+</html>`;
 }
 
 // Whether an entry can be opened directly in `plannotator annotate`:
@@ -1087,6 +1153,13 @@ export function createParser({ cwd, home, now = 0, branch = null, keepTurns = 60
 // Paths found by a regex only count when they are files on disk (main.js asks the shell); the rest are tool-call paths.
 export const softPaths = (data) => [...new Set(data.entries.filter((e) => e.soft).map((e) => e.path))];
 export const keepExisting = (data, exists) => ({ ...data, entries: data.entries.filter((e) => !e.soft || exists.has(e.path)) });
+// Paths a tool named (read, wrote, edited): they stay listed, but one checked and missing is marked `gone`.
+export const hardPaths = (data) => [...new Set(data.entries.filter((e) => !e.soft && !e.isUrl && e.path).map((e) => e.path))];
+export const markGone = (data, missing) => missing.size
+  ? { ...data, entries: data.entries.map((e) => !e.isUrl && missing.has(e.path) ? { ...e, gone: true } : e) }
+  : data;
+// The folded group at the bottom of every view that holds files no longer on disk.
+export const GONE = { id: "gone", label: "Not on disk" };
 
 // ---- data -> rows ----
 const sortKey = (s) => s.toLowerCase().replace(/\d+/g, (d) => d.padStart(16, "0"));
@@ -1245,9 +1318,23 @@ export function buildView(data, { view = "turn", q = "", category = "all", opene
   const hit = (x) => !needle || [x.name, x.dir, x.path ? tilde(x.path, data.home) : "", roots[x.root]?.label ?? "", roots[x.root]?.tag ?? "", x.url ?? "", fileTypeLabel(x)].join(" ").toLowerCase().includes(needle);
   const rows = [];
   let sections = null, counts = null;
+  // Files a tool named that are no longer on disk: one folded group at the bottom, closed until opened.
+  const goneHead = (count) => ({ id: GONE.id, gid: GONE.id, parentId: null, depth: 0, isHeader: true, isRoot: true, isFolder: false, isFile: false, isImg: false, isGone: true, title: GONE.label, sub: "", count, isClosed: !filtering && !opened[GONE.id], path: "" });
+  const goneRow = (x) => ({
+    id: `${GONE.id}|${x.fk}`, gid: GONE.id, parentId: GONE.id, depth: 1, fk: x.fk, gone: true, isHeader: false, isRoot: false, isFolder: false, isFile: !x.img, isImg: x.img,
+    kind: x.kind, letter: KINDS[x.kind].letter, name: x.name, where: tilde(dirName(x.path), data.home),
+    meta: (total[x.fk] > 1 ? `×${total[x.fk]} · ` : "") + ageOf(now - newest[x.fk]), age: ageOf(now - newest[x.fk]), n: total[x.fk], root: x.root, dir: x.dir,
+    path: x.path, url: x.url, isUrl: x.isUrl, line: x.line, snippet: x.snippet, mentions: total[x.fk],
+  });
+  const putGone = (items) => {
+    if (!items.length) return;
+    const head = goneHead(items.length);
+    rows.push(head);
+    if (!head.isClosed) for (const x of items) rows.push(goneRow(x));
+  };
 
   if (mode === "artifacts") {
-    const seen = new Set(), allItems = [];
+    const seen = new Set(), allItems = [], goneItems = [];
     for (const x of byTime) {
       if (seen.has(x.fk) || !hit(rep[x.fk])) continue;
       seen.add(x.fk);
@@ -1255,8 +1342,8 @@ export function buildView(data, { view = "turn", q = "", category = "all", opene
       const ts = newest[x.fk] ?? best.ts;
       const cat = artifactCategory(best);
       const pkind = previewKind(best);
-      allItems.push({
-        id: x.fk, gid: "artifacts", parentId: null, depth: 0, fk: x.fk,
+      (best.gone ? goneItems : allItems).push({
+        id: x.fk, gid: best.gone ? GONE.id : "artifacts", parentId: best.gone ? GONE.id : null, depth: best.gone ? 1 : 0, fk: x.fk, gone: Boolean(best.gone),
         isHeader: false, isRoot: false, isFolder: false, isFile: !best.img, isImg: best.img,
         kind: best.kind, letter: KINDS[best.kind].letter, name: best.name,
         where: best.isUrl ? best.dir : tilde(dirName(best.path), data.home),
@@ -1281,11 +1368,18 @@ export function buildView(data, { view = "turn", q = "", category = "all", opene
       sections.push({ id: label.toLowerCase().replace(/[^a-z0-9]+/g, "-"), label, items });
       for (const it of items) rows.push(it);
     }
+    const goneShown = activeCat === "all" ? goneItems : goneItems.filter((it) => it.category === activeCat);
+    if (goneShown.length) {
+      const head = goneHead(goneShown.length);
+      sections.push({ id: GONE.id, label: GONE.label, items: head.isClosed ? [] : goneShown, gone: true, isClosed: head.isClosed, count: goneShown.length });
+      rows.push(head);
+      if (!head.isClosed) for (const it of goneShown) rows.push(it);
+    }
   } else if (mode === "turn") {
     const groups = [...data.turns].sort((a, b) => a.ts - b.ts).map((t) => ({
       id: t.id, title: t.time, sub: t.label, path: t.full,
       // Written first, then read, then the rest; the newest first inside each.
-      items: byTime.filter((x) => x.turn === t.id && hit(x)).sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank).map((x) => ({ ...x, id: `${t.id}|${x.fk}`, n: 1 })),
+      items: byTime.filter((x) => x.turn === t.id && !x.gone && hit(x)).sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank).map((x) => ({ ...x, id: `${t.id}|${x.fk}`, n: 1 })),
     })).filter((g) => g.items.length);
     groups.forEach((g) => {
       const isClosed = !filtering && !opened[g.id];
@@ -1300,12 +1394,16 @@ export function buildView(data, { view = "turn", q = "", category = "all", opene
       for (const x of g.items.filter((x) => !x.img)) put(x, false);
       for (const x of g.items.filter((x) => x.img)) put(x, true);
     });
+    const seenGone = new Set(), gone = [];
+    for (const x of byTime) if (x.gone && !seenGone.has(x.fk) && hit(rep[x.fk])) { seenGone.add(x.fk); gone.push(rep[x.fk]); }
+    putGone(gone);
   } else {
-    const seen = new Set(), items = [];
+    const seen = new Set(), items = [], gone = [];
     for (const x of byTime) {
       if (seen.has(x.fk) || !hit(rep[x.fk])) continue;
       seen.add(x.fk);
-      items.push({ ...rep[x.fk], id: x.fk, n: total[x.fk], age: ageOf(now - newest[x.fk]) });
+      if (rep[x.fk].gone) gone.push(rep[x.fk]);
+      else items.push({ ...rep[x.fk], id: x.fk, n: total[x.fk], age: ageOf(now - newest[x.fk]) });
     }
     const top = buildFileRoots(items, { cwd: data.cwd, home: data.home, roots, newest });
     const putFile = (x, parentId, depth, img) => rows.push({
@@ -1330,6 +1428,7 @@ export function buildView(data, { view = "turn", q = "", category = "all", opene
       for (const x of files.filter((x) => x.img)) putFile(x, id, depth + 1, true);
     };
     top.forEach((g) => emitNode(g.node, { id: g.id, parentId: null, depth: 0, title: g.title, sub: g.sub, path: g.path, isFolder: g.isFolder }));
+    putGone(gone);
   }
 
   let cur = rows.find((r) => r.id === sel);
@@ -1374,6 +1473,7 @@ export function stepKey(key, rows, selId, opened = {}, filtering = false) {
   rows.forEach((r, j) => { if (r.isHeader && (r.depth ?? 0) === 0) topHeads.push(j); });
   const at = (j) => ({ sel: rows[Math.max(0, Math.min(rows.length - 1, j))].id });
   const isClosed = (gid) => !filtering && !opened[gid];
+  const flat = !cur.isHeader && !cur.parentId && (cur.depth ?? 1) === 0;
   // A group's first direct child when open, else its header.
   const enter = (h) => at(rows[h + 1] && (rows[h + 1].depth ?? 1) > (rows[h].depth ?? 0) ? h + 1 : h);
   const parentOf = (idx) => {
@@ -1394,16 +1494,18 @@ export function stepKey(key, rows, selId, opened = {}, filtering = false) {
     case "next": { const h = topHeads.find((j) => j > i); return h === undefined ? at(i) : enter(h); }
     case "prev": {
       const mine = topHeads.filter((j) => j <= i).pop(), prev = topHeads.filter((j) => j < mine).pop();
+      if (mine === undefined) return at(i);
       return enter(prev !== undefined ? prev : mine);
     }
     case "left": {
-      if (!topHeads.length) return at(i - 1);
+      // A flat list (Artifacts) may end in a folded group: its own rows still step left and right.
+      if (!topHeads.length || flat) return at(i - 1);
       if (cur.isHeader && !isClosed(cur.gid)) return { toggle: cur.gid };
       const p = parentOf(i);
       return p < 0 ? at(i) : at(p);
     }
     case "right":
-      if (!topHeads.length) return at(i + 1);
+      if (!topHeads.length || flat) return at(i + 1);
       if (!cur.isHeader) return null;
       return isClosed(cur.gid) ? { toggle: cur.gid } : enter(i);
   }
