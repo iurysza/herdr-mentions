@@ -129,6 +129,6 @@ herdr-app check ~/.config/herdr-app/mods/mentions
 
 [MIT](./LICENSE)
 
-## Agents on a linked Mac
+## Agents on a linked machine
 
-Mentions follows agents on linked machines too (terminal addresses such as `work-herdr/t101`). It finds and reads the session on that machine through Herdr (`exec` and `readTextFile` with `{ on }`), using that machine's own home folder. Previews, thumbnails and Open in app use a copy pulled into `cache/mentions/<view>-remote/<machine>/` (at most 8 MB per file, once per view). Neovim and Herdr Files are hidden for remote files; Enter opens the preview instead. The header shows `remote: <machine>`. Links behave as before.
+Mentions follows agents on linked machines too (terminal addresses such as `jetson-nano/t101`). It finds and reads the session on that machine through Herdr (`exec` and `readTextFile` with `{ on }`), using that machine's own home folder. Previews, thumbnails and Open in app use a copy pulled into `cache/mentions/<view>-remote/<machine>/` (at most 8 MB per file, once per view). Neovim and Herdr Files are hidden for remote files; Enter opens the preview instead. The header shows `remote: <machine>`. Links behave as before.

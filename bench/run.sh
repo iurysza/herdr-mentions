@@ -3,8 +3,8 @@
 #
 #   bench/run.sh [--rev <git rev>] [--rounds N] [--append BYTES] [--out FILE] <terminal>:<other terminal>...
 #
-#   bench/run.sh work-herdr/t16c:t17b t17b:work-herdr/t16c
-#   bench/run.sh --rev 2529ce4 work-herdr/t16c:t17b t17b:work-herdr/t16c
+#   bench/run.sh jetson-nano/t16c:t17b t17b:jetson-nano/t16c
+#   bench/run.sh --rev 2529ce4 jetson-nano/t16c:t17b t17b:jetson-nano/t16c
 #
 # It installs the Mentions build (this checkout, or --rev) as a temporary mod `mentions-bench`, opens it as a
 # small overlay that times the panel's own load path for each terminal, then removes the mod and prints the

@@ -220,16 +220,16 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     const seen = [];
     const { sh } = harness({ info: {}, onExec: (cmd, args, opts) => { seen.push({ cmd, args, opts }); return { code: 0, stdout: "", stderr: "" }; } });
     await sh('head -c 1 "$1"', ["/a b"]);
-    await sh('head -c 1 "$1"', ["/a b"], "work-herdr");
+    await sh('head -c 1 "$1"', ["/a b"], "jetson-nano");
     assert.deepEqual(JSON.parse(JSON.stringify(seen)), [
       { cmd: "sh", args: ["-c", 'head -c 1 "$1"', "sh", "/a b"] },
-      { cmd: "sh", args: ["-c", 'head -c 1 "$1"', "sh", "/a b"], opts: { on: "work-herdr" } },
+      { cmd: "sh", args: ["-c", 'head -c 1 "$1"', "sh", "/a b"], opts: { on: "jetson-nano" } },
     ]);
   });
 
   await check("a remote Pi session resolves and loads on its machine, with that machine's home, asked once", async () => {
-    const RHOME = "/Users/iury.souza", RCWD = `${RHOME}/dev/app`;
-    const file = `${RHOME}/.pi/agent/sessions/--Users-iury.souza-dev-app--/2026-11-20T10-52-28-831Z_633f.jsonl`;
+    const RHOME = "/home/remote", RCWD = `${RHOME}/dev/app`;
+    const file = `${RHOME}/.pi/agent/sessions/--home-remote-dev-app--/2026-11-20T10-52-28-831Z_633f.jsonl`;
     const calls = [], gets = [];
     const header = JSON.stringify({ type: "session", id: "x", timestamp: "2026-11-20T10:52:28.831Z", cwd: RCWD });
     const msg = JSON.stringify({ type: "message", timestamp: "2026-11-20T10:53:00.000Z", message: { role: "assistant", content: [{ type: "text", text: `See ${RHOME}/dev/app/README.md` }] } });
@@ -247,17 +247,17 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
         return { code: 1, stdout: "", stderr: "" };
       },
     });
-    const s = await resolveSession("work-herdr/t101");
-    assert.deepEqual(gets, ["work-herdr/t101"], "hc get uses the full address");
-    assert.equal(s.on, "work-herdr");
+    const s = await resolveSession("jetson-nano/t101");
+    assert.deepEqual(gets, ["jetson-nano/t101"], "hc get uses the full address");
+    assert.equal(s.on, "jetson-nano");
     assert.equal(s.home, RHOME);
     assert.equal(s.file, file);
-    await resolveSession("work-herdr/t101");
+    await resolveSession("jetson-nano/t101");
     assert.equal(calls.filter((c) => c.script.includes('"$HOME"')).length, 1, "remote home asked once");
-    assert.equal(remoteHomes.get("work-herdr"), RHOME);
+    assert.equal(remoteHomes.get("jetson-nano"), RHOME);
     const loaded = await load(s, "main");
     assert.equal(loaded.data.home, RHOME, "paths shorten with the remote home");
-    assert.ok(calls.length > 0 && calls.every((c) => c.on === "work-herdr"), JSON.stringify(calls));
+    assert.ok(calls.length > 0 && calls.every((c) => c.on === "jetson-nano"), JSON.stringify(calls));
   });
 
   await check("a local terminal never passes { on }", async () => {
@@ -281,7 +281,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
   const piHarness = ({ created, start, files, info = {} }) => harness({
     info: { cwd: CWD, created_ms: created, status: { app: "pi" }, foreground: { pid: 69199, cwd: CWD, argv: ["pi", "", "", ""], name: "node" }, argv: ["/bin/zsh", "-lic", "pi"], ...info },
     onExec: (cmd, args) => {
-      if (cmd === "sh" && args[1].includes('"$HOME"')) return { code: 0, stdout: "/Users/iury.souza", stderr: "" };
+      if (cmd === "sh" && args[1].includes('"$HOME"')) return { code: 0, stdout: "/home/remote", stderr: "" };
       if (cmd === "sh" && args[1].includes("ps -o lstart")) {
         const st = Math.floor(start / 1000), prefixes = args.slice(5);
         for (let d = -4; d <= 4; d++) prefixes.push(new Date((st + d) * 1000).toISOString().slice(0, 19).replace(/:/g, "-"));
@@ -301,15 +301,15 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.match(s.how, /^start-time match/);
   });
 
-  await check("a Pi that quit and came back keeps the session its terminal started (work-herdr/t16c)", async () => {
+  await check("a Pi that quit and came back keeps the session its terminal started (jetson-nano/t16c)", async () => {
     // t16c: terminal and session began at 12:00:57Z; Pi was quit and restarted with the same session at 14:37:53Z,
     // and the restart left no pi.session.file label. No file is named near 14:37:53Z.
     const t0 = Date.UTC(2026, 11, 1, 12, 0, 57, 424), restart = Date.UTC(2026, 11, 1, 14, 37, 53);
     const own = piName(Date.UTC(2026, 11, 1, 12, 0, 58, 23), "01a2317a"), sibling = piName(Date.UTC(2026, 11, 1, 14, 13, 6, 28), "01a231f3");
     const { resolveSession } = piHarness({ created: t0, start: restart, files: [sibling, own] });
-    const s = await resolveSession("work-herdr/t16c");
-    assert.equal(s.home, "/Users/iury.souza");
-    assert.equal(s.file, `/Users/iury.souza/.pi/agent/sessions/--Users-u-dev-app--/${own}`);
+    const s = await resolveSession("jetson-nano/t16c");
+    assert.equal(s.home, "/home/remote");
+    assert.equal(s.file, `/home/remote/.pi/agent/sessions/--Users-u-dev-app--/${own}`);
     assert.match(s.how, /^terminal start match \(599 ms\)$/);
   });
 

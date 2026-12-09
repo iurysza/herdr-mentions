@@ -821,15 +821,15 @@ check("shortPath keeps ~ and both ends; preview problems read plainly", () => {
 });
 
 check("splitAddress reads the machine off a terminal address; remoteCachePath is stable, per machine and safe", () => {
-  assert.deepEqual(plain(splitAddress("work-herdr/t101")), { machine: "work-herdr", id: "t101" });
+  assert.deepEqual(plain(splitAddress("jetson-nano/t101")), { machine: "jetson-nano", id: "t101" });
   assert.deepEqual(plain(splitAddress("t17b")), { machine: null, id: "t17b" });
   assert.deepEqual(plain(splitAddress("m/a/b")), { machine: "m", id: "a/b" }, "only the first / splits");
   assert.deepEqual(plain(splitAddress("/t1")), { machine: null, id: "/t1" });
   assert.deepEqual(plain(splitAddress(null)), { machine: null, id: "" });
-  const a = remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/x/My Shot.png");
-  assert.match(a, /^cache\/mentions\/v1-remote\/work-herdr\/[0-9a-f]{8}-My_Shot\.png$/);
-  assert.equal(remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/x/My Shot.png"), a, "same file, same copy");
-  assert.notEqual(remoteCachePath("cache/mentions", "v1", "work-herdr", "/Users/y/My Shot.png"), a, "same name elsewhere gets its own copy");
+  const a = remoteCachePath("cache/mentions", "v1", "jetson-nano", "/Users/x/My Shot.png");
+  assert.match(a, /^cache\/mentions\/v1-remote\/jetson-nano\/[0-9a-f]{8}-My_Shot\.png$/);
+  assert.equal(remoteCachePath("cache/mentions", "v1", "jetson-nano", "/Users/x/My Shot.png"), a, "same file, same copy");
+  assert.notEqual(remoteCachePath("cache/mentions", "v1", "jetson-nano", "/Users/y/My Shot.png"), a, "same name elsewhere gets its own copy");
   assert.notEqual(remoteCachePath("cache/mentions", "v1", "other", "/Users/x/My Shot.png"), a);
   assert.ok(!remoteCachePath("c", "v", "../m", "/../../etc/passwd").includes(".."+"/"), "no path escapes the cache");
 });

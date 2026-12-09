@@ -305,18 +305,18 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(model.describePreviewProblem("This file is no longer on disk.", r.path, "/Users/u").detail, "~/gone.md");
   });
 
-  await check("remote files: previews pull a bounded copy through hc on the other Mac, and Open in app opens that copy", async () => {
+  await check("remote files: previews pull a bounded copy through hc on the linked machine, and Open in app opens that copy", async () => {
     const { mod, launched } = make({ result: { code: 0, stdout: "ok", stderr: "" } });
     mod.cacheId = "v1";
     mod.remoteCopies = new Map();
-    mod.state = { machine: "work-herdr", home: "/Users/iury.souza" };
-    const src = "/Users/iury.souza/dev/shot one.png";
+    mod.state = { machine: "jetson-nano", home: "/home/remote" };
+    const src = "/home/remote/dev/shot one.png";
     const copy = await mod.localCopy(src);
-    assert.ok(copy.endsWith("-shot_one.png") && copy.includes("/v1-remote/work-herdr/"), copy);
+    assert.ok(copy.endsWith("-shot_one.png") && copy.includes("/v1-remote/jetson-nano/"), copy);
     const pull = launched[0];
     assert.equal(pull.command, "sh");
     assert.match(pull.args[1], /exec --on "\$1" head -c "\$3" -- "\$2"/);
-    assert.deepEqual(pull.args.slice(3), ["work-herdr", src, String(8 * 1024 * 1024), copy], "literal argv, 8 MB cap");
+    assert.deepEqual(pull.args.slice(3), ["jetson-nano", src, String(8 * 1024 * 1024), copy], "literal argv, 8 MB cap");
     await mod.localCopy(src);
     assert.equal(launched.length, 1, "copied once");
     await mod.openDefault(src);
@@ -333,7 +333,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     const labels = texts(mod.inspector({ detail, cur: row }, t));
     assert.ok(labels.includes("Preview") && !labels.includes("Neovim") && !labels.includes("Herdr Files"), JSON.stringify(labels));
     // The header says where the agent runs.
-    assert.ok(texts(mod.remoteBadge(t)).includes("remote: work-herdr"));
+    assert.ok(texts(mod.remoteBadge(t)).includes("remote: jetson-nano"));
     mod.state = {};
     assert.equal(mod.remoteBadge(t), null);
     assert.equal(await mod.localCopy("/x"), "/x", "a local session uses the file itself");
@@ -341,7 +341,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
 
   await check("a failed remote pull is not cached, so the next look tries again", async () => {
     const { mod, launched } = make({ result: { code: 1, stdout: "", stderr: "" } });
-    Object.assign(mod, { cacheId: "v1", remoteCopies: new Map(), state: { machine: "work-herdr" } });
+    Object.assign(mod, { cacheId: "v1", remoteCopies: new Map(), state: { machine: "jetson-nano" } });
     assert.equal(await mod.localCopy("/gone.png"), null);
     assert.equal(await mod.localCopy("/gone.png"), null);
     assert.equal(launched.length, 2);

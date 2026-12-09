@@ -9,7 +9,7 @@ import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
-// A shell script with literal argv, here or on a linked machine (`on`, e.g. "work-herdr").
+// A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
 const sh = (script, args = [], on = null) => on ? exec("sh", ["-c", script, "sh", ...args], { on }) : exec("sh", ["-c", script, "sh", ...args]);
 const sqlQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
 const cwdVariants = (cwd) => {
@@ -327,7 +327,7 @@ async function resolveOpencode(argv, cwd, pid, m = machineHost(null, home())) {
 
 // ---- terminal -> agent session ----
 async function terminalInfo(terminal) {
-  const r = await hc(["get", terminal, "--json"]); // the full address: hc routes work-herdr/t101 to its machine
+  const r = await hc(["get", terminal, "--json"]); // the full address: hc routes jetson-nano/t101 to its machine
   if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
   return JSON.parse(r.stdout);
 }
@@ -1130,7 +1130,7 @@ export default class Mentions extends View {
     });
   }
 
-  // The linked machine the shown session runs on ("work-herdr"), or null when it is this Mac.
+  // The linked machine the shown session runs on ("jetson-nano"), or null when it is this Mac.
   machine() { return this.state?.machine ?? null; }
 
   // A mentioned file as a local path: itself here; for a remote session, a copy pulled once into the cache
@@ -1889,7 +1889,7 @@ export default class Mentions extends View {
     if (liveWeb) {
       if (r.isUrl || !this.machine()) this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
       else {
-        // A remote page shows from its local copy (its own relative files stay on the other Mac).
+        // A remote page shows from its local copy (its own relative files stay on the linked machine).
         cx.spawn(async (cx) => {
           const local = await this.localCopy(r.path);
           if (this.closed || this.previewSeq !== seq) return;
@@ -2176,7 +2176,7 @@ export default class Mentions extends View {
     else if (c.startsWith("key:")) this.key(c.slice(4), cx);
   }
 
-  // "remote: work-herdr" beside the title when the agent runs on a linked machine.
+  // "remote: jetson-nano" beside the title when the agent runs on a linked machine.
   remoteBadge(t) {
     const on = this.machine();
     if (!on) return null;

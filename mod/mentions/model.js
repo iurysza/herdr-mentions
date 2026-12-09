@@ -281,7 +281,7 @@ export function timeBucket(ts, now) {
 
 // ---- linked machines ----
 
-// A terminal address split into its machine and local id: "work-herdr/t101" -> { machine: "work-herdr", id: "t101" };
+// A terminal address split into its machine and local id: "jetson-nano/t101" -> { machine: "jetson-nano", id: "t101" };
 // a local "t17b" has machine null. Only the first "/" splits.
 export function splitAddress(address) {
   const a = String(address ?? "");
