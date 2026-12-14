@@ -1403,6 +1403,113 @@ export function buildArtifacts(data, opts = {}) {
   return buildView(data, { ...opts, view: "artifacts" });
 }
 
+// Map session-touched files and URLs into shared FileBrowser `Node[]` roots (preserving workspace/live/home/scratch/links
+// grouping, compacted folders, M/R/$ badges, ×N repeat counts, relative timestamps, and folded `Not on disk` entries).
+export function buildFileBrowserRoots(data) {
+  if (!data || !Array.isArray(data.entries) || !data.entries.length) return [];
+  const roots = data.roots ?? {}, now = data.now ?? Date.now();
+  const byTime = [...data.entries].sort((a, b) => b.ts - a.ts);
+  const total = {}, rep = {}, newest = {};
+  for (const e of byTime) {
+    total[e.fk] = (total[e.fk] ?? 0) + 1;
+    newest[e.fk] ??= e.ts;
+    const caption = rep[e.fk]?.caption || e.caption;
+    if (!rep[e.fk] || KINDS[e.kind].rank > KINDS[rep[e.fk].kind].rank) rep[e.fk] = e;
+    if (caption) rep[e.fk] = { ...rep[e.fk], caption, name: caption };
+  }
+  const seen = new Set(), items = [], gone = [];
+  for (const x of byTime) {
+    if (seen.has(x.fk)) continue;
+    seen.add(x.fk);
+    const best = rep[x.fk];
+    const age = ageOf(now - newest[x.fk]);
+    const item = { ...best, id: x.fk, n: total[x.fk], age, ts: newest[x.fk] };
+    if (best.gone) gone.push(item);
+    else items.push(item);
+  }
+
+  const badgeTone = (kind) => (kind === "M" ? "w" : kind === "R" ? "r" : kind === "S" ? "x" : "dim");
+  const toFileNode = (x, isGone = false) => {
+    const meta = (x.n > 1 ? `×${x.n} · ` : "") + x.age;
+    const subtitle = x.isUrl
+      ? (x.dir || "")
+      : isGone
+        ? tilde(dirName(x.path), data.home)
+        : (x.treeWhere ? compactLabel(x.treeWhere, 28) : "");
+    const rowData = {
+      id: isGone ? `${GONE.id}|${x.fk}` : x.id,
+      fk: x.fk,
+      gone: isGone,
+      isHeader: false,
+      isFile: !x.img,
+      isImg: Boolean(x.img),
+      kind: x.kind,
+      letter: KINDS[x.kind].letter,
+      name: x.name,
+      where: subtitle,
+      meta,
+      age: x.age,
+      n: x.n,
+      root: x.root,
+      dir: x.dir,
+      path: x.path,
+      url: x.url,
+      isUrl: Boolean(x.isUrl),
+      line: x.line,
+      snippet: x.snippet,
+      mentions: x.n,
+      previewKind: previewKind(x),
+      typeLabel: fileTypeLabel(x),
+    };
+    return {
+      id: rowData.id,
+      name: x.name,
+      path: x.isUrl ? undefined : x.path,
+      url: x.isUrl ? x.url : undefined,
+      kind: x.isUrl ? "url" : "file",
+      subtitle: subtitle || undefined,
+      badges: x.isUrl ? [] : [{ text: KINDS[x.kind].letter, tone: badgeTone(x.kind) }],
+      icon: x.isUrl ? "external-link" : undefined,
+      meta,
+      exists: !isGone,
+      line: x.line,
+      data: rowData,
+    };
+  };
+
+  const toFolderNode = (trieNode, { id, title, sub, isFolder }) => {
+    const shown = isFolder ? compactLabel(title) : title;
+    const childFolders = (trieNode.dirs ?? []).map((child) =>
+      toFolderNode(child, { id: `f:${child.fullPath}`, title: child.name, sub: "", isFolder: true })
+    );
+    const sortedFiles = isFolder
+      ? [...(trieNode.files ?? [])].sort((a, b) => KINDS[b.kind].rank - KINDS[a.kind].rank || naturalCompare(a.name, b.name))
+      : (trieNode.files ?? []);
+    const childFiles = sortedFiles.map((f) => toFileNode(f, false));
+    return {
+      id,
+      name: shown,
+      kind: "folder",
+      subtitle: sub || undefined,
+      flat: false,
+      children: [...childFolders, ...childFiles],
+    };
+  };
+
+  const top = buildFileRoots(items, { cwd: data.cwd, home: data.home, roots, newest });
+  const out = top.map((g) => toFolderNode(g.node, { id: g.id, title: g.title, sub: g.sub, isFolder: g.isFolder }));
+  if (gone.length) {
+    out.push({
+      id: GONE.id,
+      name: GONE.label,
+      kind: "folder",
+      flat: false,
+      children: gone.map((x) => toFileNode(x, true)),
+    });
+  }
+  return out;
+}
+
 // What the inspector shows for the selected row.
 export function detailOf(cur, data) {
   if (!cur) return null;

@@ -26,12 +26,12 @@ flowchart LR
   Term["Focused terminal"] -->|"metadata + argv"| Detect["Agent detector<br/>Pi, AGY, Claude, Codex, Cursor, OpenCode"]
   Detect -->|"lsof / labels / SQLite"| Session["Session transcript<br/>last 2 MB, up to 30 turns"]
   Session -->|"extract + stat on disk"| Model["Turns & Files views<br/>priority M > R > $ > text"]
-  Model -->|"Enter / e / o / y"| Actions["Herdr Files, Neovim, macOS app, clipboard"]
+  Model -->|"Enter / a / e / o / y"| Actions["Preview, Annotate, Neovim, macOS app, clipboard"]
 ```
 
 Mentions refreshes every 4 seconds and reads up to 30 recent turns from the last 2 MB of the active session transcript. It paints from the newest 128 KB of records first and fills in the rest right after. Each poll reads only the complete lines the agent appended since the last one, and returning to a terminal shows its last list at once. Tool output and Pi bookkeeping records never leave the session's Mac, and reads from a linked Mac travel gzipped:
 
-- Switch between **Turns** (`t`) and **Files** (`f` or `r`) while keeping selection on the active item.
+- Switch between **Turns** (`1` / `t`), **Files** (`2` / `f`) and **Artifacts** (`3`) while keeping selection on the active item.
 - **Turns** groups items chronologically, placing written files first and 4-up image thumbnail strips after regular files.
 - **Files** builds compacted folder trees split by root (active worktree with git branch, `~/.config/herdr-app` live setup, scratch folders and links), collapsing single-child folders and shortening UUIDs.
 - Priority ranks written (`M`), read (`R`), command (`$`) and text (`"`) mentions, deduplicating per turn and showing occurrence counts (`×N`) in **Files**.
@@ -104,13 +104,15 @@ That list is the default when the key is missing. An empty list turns it off.
 | `Home` / `G`, `End` | Jump to first or last row |
 | `]` / `[` | Jump to next or previous top-level group |
 | `h`, `Left` / `l`, `Right` | Fold or unfold a group or step through nested folders |
-| `t` / `f`, `r` | Switch between **Turns** and **Files** views |
+| `1` / `2` / `3` | Switch between **Turns**, **Files** and **Artifacts** views (`t` / `f` aliases in list mode) |
 | `/` | Focus the live filter (`Enter`, `Down` or `Esc` returns to the list) |
-| `Enter` | Fold a header, open a file in Herdr **Files** or open a URL in your browser |
+| `Enter` | Fold a folder, open an inline split/expandable preview or open a sign-in URL in your browser |
+| `a` | Annotate the selected file or URL in Plannotator |
+| `f` | Toggle expanded preview while previewing in **Files** |
 | `e` | Open a non-image file in Neovim in a right split at the captured line |
-| `o` | Open a file or image in its default macOS app |
+| `o` | Open a file, image or URL in its default macOS app |
 | `y` | Copy the absolute file path or URL to the clipboard |
-| `Esc` | Return focus to the agent terminal (or close overlay window) |
+| `Esc` | Close preview, clear filter or return focus to the agent terminal |
 
 ## Architecture
 
@@ -121,8 +123,7 @@ Start with the [Herdr Mentions knowledge base](./ai-artifacts/_index.md). It map
 Run the pure Node test suite and validate the mod with Herdr App:
 
 ```sh
-node mod/mentions/check-mentions.cjs
-herdr-app check ~/.config/herdr-app/mods/mentions
+./scripts/check.sh
 ```
 
 ## Licence

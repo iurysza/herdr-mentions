@@ -4,18 +4,27 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8").replace(/^import [^;]*;\r?\n/gm, "").replace(/^export function /gm, "function ");
+const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8")
+  .replace(/^import [^;]*;\r?\n/gm, "")
+  .replace(/^export (async function|function|const|class) /gm, "$1 ");
 const source = strip("panel-focus.js") + strip("main.js").replace("export default class Mentions", "globalThis.Mentions = class Mentions");
+const fbSource = [
+  "fb/color.js",
+  "fb/list.js",
+  "fb/fb-model.js",
+  "fb/fb-actions.js",
+  "fb/fb-view.js",
+].map(strip).join("\n") + "\nglobalThis.__fb = { FileBrowser, DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotatorSession };";
 const plain = (x) => JSON.parse(JSON.stringify(x));
 // model.js's pure helpers, as main.js imports them.
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel, buildFileBrowserRoots, buildView, stepKey, baseName, editorLanguage };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
-const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R" };
+const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R", name: "relatório's draft.txt" };
 
 function element() {
   const target = { kids: [], ops: {}, child(x) { this.kids.push(x); return el; }, children(xs) { this.kids.push(...xs); return el; }, when(on, fn) { return on ? fn(el) : el; } };
@@ -24,18 +33,34 @@ function element() {
 }
 const texts = (node) => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(texts);
 
-function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false } = {}) {
+function fakeInput() {
+  let val = "";
+  const listeners = {};
+  return {
+    value: () => val,
+    set_value(v) { val = String(v ?? ""); },
+    focus() {},
+    release() {},
+    on(ev, fn) { (listeners[ev] ||= []).push(fn); },
+    emit(ev, e, cx) { for (const fn of listeners[ev] ?? []) fn(e, cx); },
+  };
+}
+
+function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "" } = {}) {
   const calls = [], launched = [], notices = [], kept = {}, written = [];
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
   const only = (f) => (key, ...rest) => key === "t3.panelFocus" ? f(key, ...rest) : forbidden();
-  const ctx = vm.createContext({
-    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element, props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}), home: () => "/Users/u", appHome: () => "/app", theme: () => ({ background: "#141416", raised: "#1e1e22", border: "#303036", foreground: "#f0f0f2", dim: "#888890" }), Input: { new: element }, Date,
-    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element }, readTextFile: async () => "", writeTextFile: async (p, content) => { written.push({ path: p, content }); }, extractHtmlTitle: () => "T", ...model,
-    ARTIFACT_CATEGORIES: [
-      { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
-      { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
-    ],
+  const host = {
+    View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
+    props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}),
+    home: () => "/Users/u", appHome: () => "/app", checking: () => false,
+    focused: () => null, agents: () => [], nextCommand: () => new Promise(() => {}), closeOverlay: () => {},
+    theme: () => ({ background: "#141416", chrome: "#141416", raised: "#1e1e22", border: "#303036", input: "#303036", foreground: "#f0f0f2", muted: "#b0b0b8", dim: "#888890", solid: "#ffffff", solid_foreground: "#141416", accent: "#4c8dff", ansi3: "#d4a656", ansi4: "#4c8dff", ansi5: "#b37feb", working: "#4c8dff" }),
+    Input: { new: element }, InputState: { new: fakeInput }, ScrollHandle: { new: () => ({ scroll_to_item() {}, release() {} }) },
+    Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element },
+    readTextFile: readText, writeTextFile: async (p, content) => { written.push({ path: p, content }); },
+    Date, Set, Map, Math, Array, Object, String, Number, Boolean, Promise, RegExp, JSON,
     spaces: forbidden, shared: only((k) => kept[k]), setShared: only((k, v) => { kept[k] = plain(v); }),
     run: (...args) => calls.push(plain(args)),
     exec: (command, args) => {
@@ -44,6 +69,18 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
       return Promise.resolve(typeof result === "function" ? result(command, args) : result);
     },
     notify: (n) => notices.push(plain(n)),
+  };
+  const fbCtx = vm.createContext({ ...host });
+  vm.runInContext(fbSource, fbCtx);
+  const ctx = vm.createContext({
+    ...host,
+    ...fbCtx.__fb,
+    ...model,
+    extractHtmlTitle: () => "T",
+    ARTIFACT_CATEGORIES: [
+      { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
+      { id: "pages", label: "Pages" }, { id: "documents", label: "Documents" }, { id: "other", label: "Other" },
+    ],
   });
   vm.runInContext(source, ctx);
   const mod = new ctx.Mentions();
@@ -51,39 +88,40 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   return { mod, calls, launched, notices, kept, written };
 }
 
+function makeCx() {
+  const tasks = [], clipboard = [];
+  const cx = {
+    notify() {},
+    stop_propagation() {},
+    focus_handle() {
+      let focused = false;
+      return { focus() { focused = true; }, is_focused() { return focused; }, release() {} };
+    },
+    write_to_clipboard(s) { clipboard.push(s); },
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+    timer: { after() {}, every() {} },
+    bind_keys() {},
+  };
+  return { cx, tasks, clipboard };
+}
+
 let passed = 0;
 async function check(name, fn) { await fn(); passed++; console.log("ok  " + name); }
 
 (async () => {
-  await check("Herdr Files selects and shows the slot before sending the absolute path", () => {
+  await check("Herdr Files (openInFiles) is completely removed and Enter defaults to Preview", () => {
     const { mod, calls, launched } = make();
-    assert.equal(mod.act("enter", row, {}), true);
-    assert.deepEqual(calls, [
-      ["layout.select", { stack: "panel-body", child: "files" }],
-      ["layout.show", { id: "panel" }],
-      [`t3-files.open:${FILE}`],
-    ]);
-    assert.deepEqual(launched, []); // no silent default-app fallback
-  });
-
-  await check("repeated Files opens stay delegated, with no custom shared-state mutation", () => {
-    const { mod, calls } = make();
-    mod.openInFiles(FILE);
-    mod.openInFiles(FILE);
-    assert.equal(calls.length, 6);
-    assert.deepEqual(calls.slice(0, 3), calls.slice(3));
-  });
-
-  await check("Herdr Files asks for the keyboard, so Ctrl+Tab goes on from the preview; the overlay copy doesn't", () => {
-    const { mod, kept } = make();
-    mod.openInFiles(FILE);
-    assert.equal(kept["t3.panelFocus"].slot, "files");
-    const first = kept["t3.panelFocus"].n;
-    mod.openInFiles(FILE);
-    assert.ok(kept["t3.panelFocus"].n > first, "a new request each time");
-    const popup = make({ overlay: true });
-    popup.mod.openInFiles(FILE);
-    assert.deepEqual(popup.kept, {});
+    const { cx } = makeCx();
+    assert.equal(mod.openInFiles, undefined, "openInFiles method is gone");
+    const mainSrc = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+    assert.ok(!/Herdr Files|openInFiles|t3-files\.open|folder-tree/i.test(mainSrc), "main.js has no Herdr Files references");
+    let previewed = null;
+    mod.openPreview = (r) => { previewed = r; };
+    mod.ui = { view: "turn", q: "", opened: {} };
+    assert.equal(mod.act("enter", row, cx), true);
+    assert.equal(previewed, row, "Enter opens Preview by default");
+    assert.deepEqual(calls, [], "never sends t3-files.open");
+    assert.deepEqual(launched, []);
   });
 
   await check("Neovim keeps the tracked pane, safe argv and positive line number", () => {
@@ -123,27 +161,184 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     }
   });
 
-  await check("URLs retain their existing open route and reject file-only openers", () => {
+  await check("URLs preview on Enter, open in browser on o, and reject Neovim", () => {
     const { mod, calls, launched } = make();
+    const { cx } = makeCx();
     const url = { ...row, path: null, isUrl: true, url: "https://example.com/report?lang=pt#summary" };
-    assert.equal(mod.act("enter", url, {}), true);
-    assert.deepEqual(launched, [{ command: "open", args: [url.url] }]);
+    let previewed = null;
+    mod.openPreview = (r) => { previewed = r; };
+    assert.equal(mod.act("enter", url, cx), true);
+    assert.equal(previewed, url);
+    assert.equal(mod.act("o", url, cx), true);
+    assert.deepEqual(launched, [{ command: "/usr/bin/open", args: [url.url] }]);
     assert.deepEqual(calls, []);
-    assert.equal(mod.act("e", url, {}), false);
-    assert.equal(mod.act("o", url, {}), false);
-    assert.equal(mod.act("e", { ...row, isImg: true }, {}), false);
+    assert.equal(mod.act("e", url, cx), false);
+    assert.equal(mod.act("e", { ...row, isImg: true }, cx), false);
   });
 
-  await check("text files offer exactly three named openers and Copy path, with Diff removed", () => {
+  await check("inspector offers Preview, Annotate, Neovim, Default app, and Copy path — with Herdr Files and Diff removed", () => {
     const { mod } = make();
+    mod.externalDomains = model.DEFAULT_EXTERNAL_DOMAINS.slice();
     const detail = { isHeader: false, isUrl: false, isImg: false, isM: true, kind: "M", name: "draft.txt", path: FILE };
     const labels = texts(mod.inspector({ detail, cur: row }, {}));
-    assert.deepEqual(labels.filter((s) => ["Herdr Files", "Neovim", "Default app", "Open", "Reveal"].includes(s)), ["Herdr Files", "Neovim", "Default app"]);
+    assert.deepEqual(
+      labels.filter((s) => ["Herdr Files", "Preview", "Annotate", "Neovim", "Default app", "Open", "Reveal"].includes(s)),
+      ["Preview", "Annotate", "Neovim", "Default app"],
+    );
     assert.ok(labels.includes("Copy path"));
+    assert.equal(labels.includes("Herdr Files"), false);
     assert.equal(labels.includes("Diff"), false);
     assert.equal(mod.act("d", { ...row, kind: "M" }, {}), false);
-    const urlLabels = texts(mod.inspector({ detail: { ...detail, isUrl: true, isM: false }, cur: row }, {}));
-    assert.deepEqual(urlLabels.filter((s) => ["Herdr Files", "Neovim", "Default app", "Open", "Reveal"].includes(s)), ["Open"]);
+    const extUrl = { ...row, path: null, isUrl: true, url: "https://github.com/o/r" };
+    const urlLabels = texts(mod.inspector({ detail: { ...detail, isUrl: true, isM: false }, cur: extUrl }, {}));
+    assert.deepEqual(
+      urlLabels.filter((s) => ["Herdr Files", "Preview", "Annotate", "Neovim", "Default app", "Open", "Reveal"].includes(s)),
+      ["Open", "Default app"],
+    );
+  });
+
+  await check("Files view adopts shared FileBrowser: renders badges/timestamps, Preview Enter default, Annotate a, no Herdr Files, and no view-switch collision", async () => {
+    const { mod, launched } = make({
+      readText: async () => "# Spec\n\nBody text",
+      result: (_cmd, args) => args.includes("start")
+        ? { code: 0, stdout: JSON.stringify({ ok: true, id: "fb1", pid: 777, url: "http://localhost:55999", stateFile: "/tmp/fb1.json" }), stderr: "" }
+        : { code: 0, stdout: "/usr/local/bin/node", stderr: "" },
+    });
+    const { cx, tasks } = makeCx();
+    mod.init({}, cx);
+    tasks.length = 0; // ignore init's background nextCommand() loop
+    mod.browserOpen = () => {};
+    mod.browserPause = () => {};
+    const now = Date.UTC(2026, 11, 14, 15, 0, 0);
+    const cwd = "/Users/u/dev/app";
+    const data = {
+      cwd,
+      home: "/Users/u",
+      now,
+      roots: { wt: { label: "app", tag: "workspace" } },
+      turns: [{ id: "t1", ts: now - 3600000, time: "14:00", label: "edit", full: "edit" }],
+      entries: [
+        { fk: `${cwd}/src/index.js`, path: `${cwd}/src/index.js`, name: "index.js", dir: "src", root: "wt", kind: "M", isUrl: false, img: false, ts: now - 5 * 60000, turn: "t1", line: 10 },
+        { fk: `${cwd}/src/index.js`, path: `${cwd}/src/index.js`, name: "index.js", dir: "src", root: "wt", kind: "R", isUrl: false, img: false, ts: now - 10 * 60000, turn: "t1" },
+        { fk: `${cwd}/docs/plan.md`, path: `${cwd}/docs/plan.md`, name: "plan.md", dir: "docs", root: "wt", kind: "R", isUrl: false, img: false, ts: now - 60 * 60000, turn: "t1" },
+        { fk: `${cwd}/shot.png`, path: `${cwd}/shot.png`, name: "shot.png", dir: "", root: "wt", kind: "S", isUrl: false, img: true, ts: now - 2 * 60000, turn: "t1" },
+      ],
+    };
+    mod.show("t9", { session: { key: "s1", agent: "pi", title: "Pi", cwd }, data, time: "14:00" }, cx);
+    mod.setView("files", cx);
+
+    // Expand the workspace root folder via Vim `l` and move to first file via `j`.
+    assert.equal(mod.browser.key("l", cx), true, "l unfolds workspace root");
+    assert.equal(mod.browser.key("j", cx), true, "j moves to first file");
+    assert.equal(mod.browser.selectedNode()?.name, "index.js");
+
+    const rendered = mod.render(cx);
+    const words = texts(rendered);
+    // Badges, repeat counts, and relative timestamps render in Files rows.
+    assert.ok(words.includes("M"), `expected M badge in ${JSON.stringify(words)}`);
+    assert.ok(words.includes("R"), `expected R badge in ${JSON.stringify(words)}`);
+    assert.ok(words.includes("$"), `expected $ badge in ${JSON.stringify(words)}`);
+    assert.ok(words.includes("×2 · 5m"), `expected repeat count + age in ${JSON.stringify(words)}`);
+    assert.ok(words.includes("1h"), `expected relative timestamp in ${JSON.stringify(words)}`);
+    // Action bar has Preview (default), Annotate, Neovim, Default app, Copy path — NO Herdr Files.
+    assert.ok(words.includes("Preview"), "Preview action visible");
+    assert.ok(words.includes("Annotate"), "Annotate action visible");
+    assert.ok(words.includes("Neovim"), "Neovim action visible");
+    assert.ok(words.includes("Default app"), "Default app action visible");
+    assert.ok(words.includes("Copy path"), "Copy path action visible");
+    assert.equal(words.includes("Herdr Files"), false, "Herdr Files must never render");
+
+    // Enter opens split preview, f expands it, esc closes it.
+    assert.equal(mod.browser.key("enter", cx), true);
+    assert.equal(mod.browser.isPreviewOpen(), true);
+    assert.equal(mod.browser.isExpanded(), false);
+    assert.equal(mod.browser.key("f", cx), true);
+    assert.equal(mod.browser.isExpanded(), true);
+    assert.equal(mod.browser.key("escape", cx), true);
+    assert.equal(mod.browser.isPreviewOpen(), false);
+
+    // Move to shot.png (non-annotatable): pressing `a` MUST NOT switch to Artifacts!
+    mod.browser.key("j", cx); // plan.md
+    mod.browser.key("j", cx); // shot.png
+    assert.equal(mod.browser.selectedNode()?.name, "shot.png");
+    assert.equal(mod.browser.key("a", cx), false, "a on image does nothing");
+    assert.equal(mod.ui.view, "files", "a never switches to Artifacts");
+
+    // Move back to plan.md and press `a`: runs detached fb/plannotator-session.mjs and stays in Files view!
+    mod.browser.key("k", cx);
+    assert.equal(mod.browser.selectedNode()?.name, "plan.md");
+    assert.equal(mod.browser.key("a", cx), true, "a starts Plannotator on markdown");
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    assert.equal(mod.ui.view, "files", "Annotate stays in Files view");
+    assert.equal(mod.previewState?.kind, "plannotator");
+    const fbStart = launched.find((c) => c.args.includes("start"));
+    assert.ok(fbStart && fbStart.args[0].endsWith("/fb/plannotator-session.mjs"), "uses shared fb/plannotator-session.mjs");
+    mod.closePreview(cx);
+    assert.equal(mod.browser.isPreviewOpen(), false);
+
+    // 1/2/3 switches views cleanly from Files, Turns, and Artifacts without touching `a`.
+    assert.equal(mod.browser.key("3", cx), true, "3 switches to Artifacts from Files");
+    assert.equal(mod.ui.view, "artifacts");
+    assert.equal(mod.key("1", cx), true, "1 switches to Turns");
+    assert.equal(mod.ui.view, "turn");
+    // In Turns view, pressing `a` on an image row does NOT switch to Artifacts.
+    mod.ui = { ...mod.ui, opened: { t1: true }, sel: `t1|${cwd}/shot.png` };
+    assert.equal(mod.key("a", cx), false, "a on image in Turns does not switch views");
+    assert.equal(mod.ui.view, "turn");
+    assert.equal(mod.key("2", cx), true, "2 switches back to Files");
+    assert.equal(mod.ui.view, "files");
+  });
+
+  await check("Files view FileBrowser runs Neovim (e), Default app (o), Copy path (y), external URL open, filter clear + Esc to terminal", async () => {
+    const { mod, calls, launched } = make();
+    const { cx, tasks, clipboard } = makeCx();
+    mod.init({}, cx);
+    tasks.length = 0;
+    mod.lastPane = "p-agent";
+    mod.browserOpen = () => {};
+    mod.browserPause = () => {};
+    const now = Date.UTC(2026, 11, 14, 15, 0, 0);
+    const cwd = "/Users/u/dev/app";
+    const data = {
+      cwd,
+      home: "/Users/u",
+      now,
+      roots: { wt: { label: "app", tag: "workspace" } },
+      turns: [{ id: "t1", ts: now - 60000, time: "14:59", label: "work", full: "work" }],
+      entries: [
+        { fk: `${cwd}/app.js`, path: `${cwd}/app.js`, name: "app.js", dir: "", root: "wt", kind: "M", isUrl: false, img: false, ts: now - 1000, turn: "t1", line: 7 },
+        { fk: "url:https://github.com/o/r", url: "https://github.com/o/r", name: "github.com", dir: "/o/r", root: "urls", kind: "T", isUrl: true, img: false, ts: now - 2000, turn: "t1" },
+      ],
+    };
+    mod.show("t9", { session: { key: "s2", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
+    mod.setView("files", cx);
+    mod.browser.key("l", cx); // open workspace
+    mod.browser.key("j", cx); // app.js
+
+    assert.equal(mod.browser.key("e", cx), true);
+    assert.equal(mod.browser.key("o", cx), true);
+    assert.equal(mod.browser.key("y", cx), true);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    assert.deepEqual(calls[0], ["pane.split", { direction: "right", pane: "p-agent", argv: ["nvim", "+7", "--", `${cwd}/app.js`] }]);
+    assert.deepEqual(launched[0], { command: "/usr/bin/open", args: ["--", `${cwd}/app.js`] });
+    assert.deepEqual(clipboard, [`${cwd}/app.js`]);
+
+    // External sign-in URL in Links opens externally and never stays stuck in preview.
+    mod.browser.key("j", cx); // Links folder
+    mod.browser.key("l", cx); // unfold Links
+    mod.browser.key("j", cx); // github.com
+    assert.equal(mod.browser.selectedNode()?.url, "https://github.com/o/r");
+    assert.equal(mod.browser.key("enter", cx), true);
+    assert.equal(mod.browser.isPreviewOpen(), false, "external URL does not stay in preview");
+    assert.deepEqual(launched[1], { command: "/usr/bin/open", args: ["https://github.com/o/r"] });
+
+    // Esc clears filter first, then returns to tracked terminal pane.
+    mod.browser.state = { ...mod.browser.state, query: "app" };
+    mod.browser.rebuildRows();
+    assert.equal(mod.browser.key("escape", cx), true);
+    assert.equal(mod.browser.state.query, "");
+    assert.equal(mod.browser.key("escape", cx), true);
+    assert.deepEqual(calls.at(-1), ["pane.focus", { pane: "p-agent" }]);
   });
 
   await check("categoryBar keeps every category label visible regardless of active selection", () => {

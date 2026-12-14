@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
-const { parseSession, buildView, buildArtifacts, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -949,6 +949,51 @@ check("audio extensions classify as audio and audio time/progress/rate helpers w
   assert.equal(nextAudioRate(1), 1.25);
   assert.equal(nextAudioRate(2), 0.75);
   assert.equal(nextAudioRate(0.75), 1);
+});
+
+check("buildFileBrowserRoots maps workspace, URLs, M/R/$ badges, ×N repeat counts, relative timestamps, and Not on disk", () => {
+  const now = T0 + 60 * 60000;
+  const sessionData = {
+    cwd: CWD,
+    home: HOME,
+    now,
+    roots: { wt: { label: "pin", tag: "workspace" } },
+    turns: [{ id: "t1", ts: now - 3600000, time: "16:00", label: "work", full: "work" }],
+    entries: [
+      { fk: `${CWD}/src/a.js`, path: `${CWD}/src/a.js`, name: "a.js", dir: "src", root: "wt", kind: "M", isUrl: false, img: false, ts: now - 5 * 60000, turn: "t1", line: 12 },
+      { fk: `${CWD}/src/a.js`, path: `${CWD}/src/a.js`, name: "a.js", dir: "src", root: "wt", kind: "R", isUrl: false, img: false, ts: now - 10 * 60000, turn: "t1" },
+      { fk: `${CWD}/docs/spec.md`, path: `${CWD}/docs/spec.md`, name: "spec.md", dir: "docs", root: "wt", kind: "R", isUrl: false, img: false, ts: now - 60 * 60000, turn: "t1" },
+      { fk: `${CWD}/scripts/run.sh`, path: `${CWD}/scripts/run.sh`, name: "run.sh", dir: "scripts", root: "wt", kind: "S", isUrl: false, img: false, ts: now - 2 * 60000, turn: "t1" },
+      { fk: "url:https://example.com/guide", url: "https://example.com/guide", name: "example.com", dir: "/guide", root: "urls", kind: "T", isUrl: true, img: false, ts: now - 3 * 60000, turn: "t1" },
+      { fk: `${CWD}/old.txt`, path: `${CWD}/old.txt`, name: "old.txt", dir: "", root: "wt", kind: "M", isUrl: false, img: false, gone: true, ts: now - 20 * 60000, turn: "t1" },
+    ],
+  };
+  const roots = buildFileBrowserRoots(sessionData);
+  assert.deepEqual(plain(roots.map((r) => r.id)), ["r:wt", "r:urls", "gone"]);
+  assert.equal(roots[0].subtitle, "workspace");
+  assert.equal(roots[0].flat, false);
+
+  const wtFiles = roots[0].children;
+  const byName = Object.fromEntries(wtFiles.map((n) => [n.name, n]));
+  assert.deepEqual(plain(byName["a.js"].badges), [{ text: "M", tone: "w" }]);
+  assert.equal(byName["a.js"].meta, "×2 · 5m");
+  assert.equal(byName["a.js"].subtitle, "src");
+  assert.equal(byName["a.js"].line, 12);
+  assert.deepEqual(plain(byName["spec.md"].badges), [{ text: "R", tone: "r" }]);
+  assert.equal(byName["spec.md"].meta, "1h");
+  assert.deepEqual(plain(byName["run.sh"].badges), [{ text: "$", tone: "x" }]);
+  assert.equal(byName["run.sh"].meta, "2m");
+
+  const linkNode = roots[1].children[0];
+  assert.equal(linkNode.kind, "url");
+  assert.equal(linkNode.url, "https://example.com/guide");
+  assert.deepEqual(plain(linkNode.badges), []);
+  assert.equal(linkNode.icon, "external-link");
+
+  const goneNode = roots[2].children[0];
+  assert.equal(goneNode.exists, false);
+  assert.equal(goneNode.data.gone, true);
+  assert.deepEqual(plain(buildFileBrowserRoots({ entries: [] })), []);
 });
 
 console.log(`\n${passed} checks passed`);

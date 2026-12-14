@@ -5,8 +5,10 @@ import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, T
 import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile, writeTextFile } from "herdr";
 import net from "net";
 
-import { askPanelFocus, slotInFront, watchPanelFocus } from "./panel-focus.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { slotInFront, watchPanelFocus } from "./panel-focus.js";
+import { FileBrowser } from "./fb/fb-view.js";
+import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -706,15 +708,6 @@ const utf8 = (bytes) => {
 const fileUrl = (p) => "file://" + encodeURI(String(p || "")).replace(/#/g, "%23").replace(/\?/g, "%3F");
 const browserMods = (m) => (m?.alt ? 1 : 0) | (m?.control ? 2 : 0) | (m?.platform ? 4 : 0) | (m?.shift ? 8 : 0);
 
-let cachedNodeBin = null;
-async function resolveNodeBin() {
-  if (cachedNodeBin) return cachedNodeBin;
-  const r = await sh('for c in "$(command -v node 2>/dev/null)" "$HOME/.local/share/mise/shims/node" "$HOME/.volta/bin/node" /opt/homebrew/bin/node /usr/local/bin/node; do [ -x "$c" ] && printf "%s" "$c" && exit 0; done; /bin/zsh -lc "command -v node" 2>/dev/null');
-  const bin = r.stdout.trim();
-  if (bin) cachedNodeBin = bin;
-  return bin || "node";
-}
-
 // Scale a theme color's alpha (#rgb, #rrggbb, #rrggbbaa), matching herdr-t3's shared/color.js.
 function alpha(color, share) {
   const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color ?? "");
@@ -816,10 +809,17 @@ export default class Mentions extends View {
     this.settingsDlg = null;
     this.domainInput = InputState.new({ placeholder: "github.com or a pasted link" });
     this.domainInput.on("submit", (_e, cx) => this.addSettingsDomain(cx));
+    this.browser = new FileBrowser({
+      mod: MOD,
+      id: "m-fb",
+      flatten: false,
+      placeholder: "Filter files and links…",
+      adapter: this.fileBrowserAdapter(),
+    }, cx);
     if (checking()) return;
     try { cx.bind_keys(BROWSER_CLAIMED.map((k) => ({ keystroke: k, action: `mentions-browser::${k}`, context: BROWSER_CTX }))); } catch { /* ignore */ }
-    if (p?.overlay) cx.timer.after(0, () => this.listFocus.focus());
-    else watchPanelFocus(this, "mentions", cx, () => this.listFocus);
+    if (p?.overlay) cx.timer.after(0, () => this.activeFocus()?.focus());
+    else watchPanelFocus(this, "mentions", cx, () => this.activeFocus());
     this.filterInput.on("change", (_e, cx) => this.setFilter(this.filterInput.value(), cx));
     this.filterInput.on("submit", () => { this.usingKeys = true; this.listFocus.focus(); });
     this.filterInput.on("focus", (_e, cx) => { this.filterFocused = true; cx.notify(); });
@@ -861,9 +861,126 @@ export default class Mentions extends View {
     cx.notify();
   }
 
+  activeFocus() {
+    if (this.ui?.view === "files" && this.browser?.listFocus && this.browser.roots.length > 0) {
+      return this.browser.listFocus;
+    }
+    return this.listFocus;
+  }
+
+  fileBrowserAdapter() {
+    return {
+      machine: () => this.machine(),
+      terminal: () => this.state?.terminal || this.last || "",
+      pane: () => this.lastPane ?? null,
+      cwd: () => this.state?.cwd || this.state?.data?.cwd || "",
+      homeDir: () => this.state?.home ?? home(),
+      localPath: async (node) => (node?.path ? this.localCopy(node.path) : null),
+      canAct: (actionId, node) => {
+        const r = node?.data ?? node;
+        if (!r || node?.kind === "folder") return false;
+        if (actionId === "preview") return this.isExternal(r) ? false : undefined;
+        if (actionId === "annotate") return !r.gone && this.canAnnotate(r);
+        return undefined;
+      },
+      onAnnotate: (node, cx) => {
+        const r = node?.data ?? node;
+        if (!r || !this.canAnnotate(r)) return;
+        this.browser.openPreview(node, cx, { expanded: true, mode: "plannotator" });
+      },
+      onPreviewOpen: (node, preview, cx) => {
+        const r = node?.data ?? node;
+        if (!r) return;
+        if (preview?.mode === "plannotator") {
+          this.openPlannotator(r, cx);
+          return;
+        }
+        if (this.isExternal(r)) {
+          this.openExternally(r.url);
+          this.browser.closePreview(cx);
+          return;
+        }
+        const kind = r.previewKind ?? previewKind(r);
+        if (kind === "html" || kind === "url" || kind === "audio" || kind === "video" || kind === "pdf") {
+          this.openPreview(r, cx);
+          return;
+        }
+        if (this.previewItem) {
+          ++this.previewSeq;
+          this.bPausedForHide = false;
+          this.browserPause();
+          this.releasePreviewState();
+          this.previewItem = null;
+          this.previewState = null;
+        }
+      },
+      loadPreview: async (node) => {
+        const r = node?.data ?? node;
+        if (!r) return undefined;
+        if (this.browser?.state?.preview?.mode === "plannotator" || this.isExternal(r)) return {};
+        const kind = r.previewKind ?? previewKind(r);
+        if (kind === "html" || kind === "url" || kind === "audio" || kind === "video" || kind === "pdf") return {};
+        if (kind === "image" && r.path) {
+          const cached = await this.ensureCachedImage(r.path, r.name);
+          return { imagePath: cached || null, error: cached ? "" : "Image preview unavailable." };
+        }
+        return undefined;
+      },
+      renderPreview: (_node, { preview }, t) => {
+        const kind = this.previewState?.kind;
+        if (this.previewItem && (preview.mode === "plannotator" || kind === "html" || kind === "url" || kind === "audio" || kind === "video" || kind === "pdf")) {
+          return this.previewView(t, { inBrowser: true, expanded: Boolean(preview.expanded) });
+        }
+        return null;
+      },
+      onClosePreview: () => {
+        if (!this.previewItem) return;
+        ++this.previewSeq;
+        this.bPausedForHide = false;
+        this.browserPause();
+        this.releasePreviewState();
+        this.previewItem = null;
+        this.previewState = null;
+      },
+      handleKey: (e, state, cx) => {
+        if (this.settingsDlg) {
+          const k = typeof e === "string" ? e : e?.key;
+          if (k === "escape") this.closeSettings(cx);
+          return true;
+        }
+        if (this.browser?.filterFocused) return false;
+        if (typeof e !== "string" && (e?.modifiers?.platform || e?.modifiers?.control || e?.modifiers?.alt)) return false;
+        const k = typeof e === "string"
+          ? e
+          : (/^[\x21-\x7e]$/.test(e?.key_char ?? "") ? e.key_char : (e?.key === "g" && e?.modifiers?.shift ? "G" : e?.key ?? null));
+        if (!k) return false;
+        if (state.preview) {
+          if (this.previewState?.kind === "audio" && !this.previewState.error) {
+            if (k === "space" || k === " ") { this.audioToggle(cx); return true; }
+            if (k === "left" || k === "h") { this.audioSkip(-5, cx); return true; }
+            if (k === "right" || k === "l") { this.audioSkip(5, cx); return true; }
+            if (k === "m") { this.audioToggleMute(cx); return true; }
+            if (k === "r") { this.audioCycleRate(cx); return true; }
+          }
+          if (this.previewState?.kind === "html" && k === "s") {
+            this.togglePreviewSource(cx);
+            return true;
+          }
+          if (this.previewState?.kind === "plannotator" && k === "a") return true;
+          return false;
+        }
+        if (k === "1" || k === "t") { this.setView("turn", cx); return true; }
+        if (k === "2" || k === "f") { this.setView("files", cx); return true; }
+        if (k === "3") { this.setView("artifacts", cx); return true; }
+        return false;
+      },
+      onEscape: () => this.back(),
+    };
+  }
+
   closeSettings(cx) {
     this.settingsDlg = null;
-    this.listFocus.focus();
+    this.activeFocus()?.focus();
     cx.notify();
   }
 
@@ -968,12 +1085,10 @@ export default class Mentions extends View {
     if (!p || p.detached || p.stopped) return;
     p.stopped = true;
     if (!p.stateFile && !p.pid) return;
-    resolveNodeBin().then((node) => {
-      const script = `${appHome()}/${MOD}/plannotator-session.mjs`;
-      const args = [script, "stop"];
-      if (p.stateFile) args.push("--state", p.stateFile);
-      if (p.pid) args.push("--pid", String(p.pid));
-      return exec(node, args, { timeout: 5000 });
+    stopPlannotatorSession({
+      scriptPath: `${appHome()}/${MOD}/fb/plannotator-session.mjs`,
+      stateFile: p.stateFile || "",
+      pid: p.pid || 0,
     }).catch(() => {});
   }
 
@@ -1001,6 +1116,7 @@ export default class Mentions extends View {
     try { this.bSock?.close(); } catch { /* ignore */ }
     this.bSock = null;
     this.bOut = null;
+    try { this.browser?.release(); } catch { /* ignore */ }
     try { this.listFocus?.release(); } catch { /* ignore */ }
     try { this.browserFocus?.release(); } catch { /* ignore */ }
     try { this.scroll?.release(); } catch { /* ignore */ }
@@ -1055,13 +1171,14 @@ export default class Mentions extends View {
   show(terminal, { session, data, time }, cx) {
     if (this.state.key !== session.key) {
       this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q, category: this.ui.category };
+      this.browser?.closePreview(cx);
       this.browserPause();
       this.releasePreviewState();
       this.previewItem = null;
       this.previewState = null;
     }
     this.state = {
-      data, time, terminal, key: session.key, file: session.file ?? null,
+      data, time, terminal, key: session.key, file: session.file ?? null, cwd: session.cwd ?? data?.cwd ?? "",
       agent: session.agent, agentLabel: AGENTS[session.agent]?.label ?? "", sessionTitle: session.title ?? "",
       machine: session.on ?? null, home: session.home ?? home(),
     };
@@ -1083,10 +1200,22 @@ export default class Mentions extends View {
   sync(cx, reveal = false) {
     const v = this.view();
     this.ui = { ...this.ui, sel: v.selId, selFile: v.selFile };
-    if (reveal && v.selId && v.view !== "artifacts") this.scroll.scroll_to_item(listItems(v.rows).findIndex(rs => rs.some(r => r.id === v.selId)));
+    this.browser?.setRoots(buildFileBrowserRoots(this.state.data), cx);
+    if (reveal && v.selId && v.view === "turn") this.scroll.scroll_to_item(listItems(v.rows).findIndex(rs => rs.some(r => r.id === v.selId)));
     this.cacheImages(v, cx);
     if (v.view === "artifacts") this.cacheArtifacts(v, cx);
     cx.notify();
+  }
+
+  async ensureCachedImage(filePath, name) {
+    if (!filePath) return null;
+    if (this.cached.has(filePath)) return this.cached.get(filePath);
+    const dir = `${appHome()}/${CACHE}`;
+    const safeName = `${this.cacheId}-${++this.cacheSerial}-${String(name || baseName(filePath)).replace(/[^\w.-]/g, "_").slice(-80)}`;
+    const src = await this.localCopy(filePath);
+    const out = src ? await sh('mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', [dir, src, safeName]) : { stdout: "" };
+    if (out.stdout.trim() === "ok") this.cached.set(filePath, `${CACHE}/${safeName}`);
+    return this.cached.get(filePath) ?? null;
   }
 
   cacheImages(v, cx) {
@@ -1315,8 +1444,12 @@ export default class Mentions extends View {
   }
 
   setView(view, cx) {
+    if (this.ui.view === "files" && view !== "files" && this.browser?.isPreviewOpen()) {
+      this.browser.closePreview(cx);
+    }
     this.ui = { ...this.ui, view };
     this.sync(cx, true);
+    this.activeFocus()?.focus();
   }
 
   setCategory(category, cx) {
@@ -1342,14 +1475,6 @@ export default class Mentions extends View {
     const overlay = props()?.overlay;
     if (overlay) closeOverlay(overlay);
     if (this.lastPane) run("pane.focus", { pane: this.lastPane });
-  }
-
-  openInFiles(absPath) {
-    run("layout.select", { stack: "panel-body", child: "files" });
-    run("layout.show", { id: "panel" });
-    run(`t3-files.open:${absPath}`);
-    // Files comes to the front and takes the keyboard, so ⌃Tab goes on from there (as the layout's `mod:t3-files` keys).
-    if (!props()?.overlay) askPanelFocus("files");
   }
 
   openDefault(absPath) {
@@ -1884,7 +2009,7 @@ export default class Mentions extends View {
     const liveWeb = kind === "html" || kind === "url";
     this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audio: null };
     if (liveWeb) this.browserFocus?.focus();
-    else { this.browserPause(); this.listFocus?.focus(); }
+    else { this.browserPause(); this.activeFocus()?.focus(); }
     cx.notify();
     if (liveWeb) {
       if (r.isUrl || !this.machine()) this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
@@ -1934,13 +2059,7 @@ export default class Mentions extends View {
         return;
       }
       if (kind === "image") {
-        if (!this.cached.has(r.path) && r.path) {
-          const dir = `${appHome()}/${CACHE}`;
-          const name = `${this.cacheId}-${++this.cacheSerial}-${r.name.replace(/[^\w.-]/g, "_").slice(-80)}`;
-          const src = await this.localCopy(r.path);
-          const out = src ? await sh('mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', [dir, src, name]) : { stdout: "" };
-          if (out.stdout.trim() === "ok") this.cached.set(r.path, `${CACHE}/${name}`);
-        }
+        if (r.path) await this.ensureCachedImage(r.path, r.name);
         if (this.closed || this.previewSeq !== seq) return;
         this.previewState = { ...this.previewState, loading: false, error: this.cached.has(r.path) ? null : "Image preview unavailable." };
         cx.notify();
@@ -1991,21 +2110,21 @@ export default class Mentions extends View {
             return;
           }
         }
-        const node = await resolveNodeBin();
-        if (this.closed || this.previewSeq !== seq) return;
-        const script = `${appHome()}/${MOD}/plannotator-session.mjs`;
-        const cliArgs = [script, "start", "--app-home", appHome(), "--target", target, "--title", r.name];
-        if (terminal) cliArgs.push("--terminal", terminal);
-        if (!this.machine() && this.state.cwd) cliArgs.push("--cwd", this.state.cwd);
-        const res = await exec(node, cliArgs, { timeout: 15000 });
-        let data = null;
-        try { data = res.stdout.trim() ? JSON.parse(res.stdout.trim()) : null; } catch { /* handled below */ }
+        const scriptPath = `${appHome()}/${MOD}/fb/plannotator-session.mjs`;
+        const data = await startPlannotatorSession({
+          scriptPath,
+          target,
+          title: r.name,
+          terminal,
+          cwd: !this.machine() ? (this.state.cwd || this.state.data?.cwd || "") : "",
+          appHomeDir: appHome(),
+        });
         if (this.closed || this.previewSeq !== seq) {
           if (data?.stateFile || data?.pid) this.stopPlannotator({ stateFile: data.stateFile, pid: data.pid, detached: false, stopped: false });
           return;
         }
-        if (res.code !== 0 || !data?.ok || !data.url) {
-          const errMsg = data?.error || res.stderr?.trim() || `Plannotator failed (exit ${res.code}).`;
+        if (!data?.ok || !data.url) {
+          const errMsg = data?.error || "Plannotator failed.";
           this.previewState = { ...this.previewState, loading: false, error: errMsg };
           cx.notify();
           return;
@@ -2067,7 +2186,11 @@ export default class Mentions extends View {
     this.releasePreviewState();
     this.previewItem = null;
     this.previewState = null;
-    this.listFocus?.focus();
+    if (this.ui?.view === "files" && this.browser?.isPreviewOpen()) {
+      this.browser.closePreview(cx);
+      return;
+    }
+    this.activeFocus()?.focus();
     cx.notify();
   }
 
@@ -2078,7 +2201,7 @@ export default class Mentions extends View {
     if (next === "source" && !st.editor) st.editor = makeReadonlyEditor(r.name, st.text, theme());
     this.previewState = { ...st, mode: next };
     if (st.kind === "html") {
-      if (next === "source") { this.browserPause(); this.listFocus?.focus(); }
+      if (next === "source") { this.browserPause(); this.activeFocus()?.focus(); }
       else {
         this.browserFocus?.focus();
         if (!this.machine()) this.browserOpen(fileUrl(r.path), cx);
@@ -2106,17 +2229,15 @@ export default class Mentions extends View {
       this.toggle(r.gid, cx);
       return true;
     }
-    if (key === "enter") {
-      if (this.ui?.view === "artifacts") { this.openPreview(r, cx); return true; }
+    if (key === "enter" || key === "p") {
       if (this.isExternal(r)) this.openExternally(r.url);
-      else if (r.isUrl) exec("open", [r.url]);
-      else if (this.machine()) this.openPreview(r, cx); // Herdr Files shows this Mac only
-      else this.openInFiles(r.path);
-    } else if (key === "p") this.openPreview(r, cx);
-    else if (key === "a" && this.canAnnotate(r)) this.openPlannotator(r, cx);
-    else if (key === "e" && !r.isUrl && !r.isImg && !this.machine()) this.nvim(r); // Neovim opens on this Mac only
-    else if (key === "o" && !r.isUrl) this.openDefault(r.path);
-    else if (key === "y") {
+      else this.openPreview(r, cx);
+    } else if (key === "a" && this.canAnnotate(r)) this.openPlannotator(r, cx);
+    else if (key === "e" && !r.isUrl && !r.isImg && previewKind(r) !== "audio" && !this.machine()) this.nvim(r); // Neovim opens on this Mac only
+    else if (key === "o") {
+      if (r.isUrl) this.openExternally(r.url);
+      else this.openDefault(r.path);
+    } else if (key === "y") {
       cx.write_to_clipboard(r.url ?? r.path);
       const seq = ++this.copiedSeq;
       this.copied = true;
@@ -2127,6 +2248,9 @@ export default class Mentions extends View {
   }
 
   key(key, cx) {
+    if (this.ui?.view === "files" && this.browser && this.browser.roots.length > 0) {
+      return this.browser.key(key, cx);
+    }
     if (this.previewItem) {
       if (key === "escape" || key === "backspace" || key === "Backspace") { this.closePreview(cx); return true; }
       if (key === "[") { this.stepPreview(-1, cx); return true; }
@@ -2155,10 +2279,9 @@ export default class Mentions extends View {
     }
     if (key === "/") { this.filterInput.focus(); return true; }
     if (key === "escape") { this.back(); return true; }
-    if (key === "t" || key === "f" || key === "r" || key === "a") {
-      this.setView(key === "t" ? "turn" : key === "a" ? "artifacts" : "files", cx);
-      return true;
-    }
+    if (key === "1" || key === "t") { this.setView("turn", cx); return true; }
+    if (key === "2" || key === "f" || key === "r") { this.setView("files", cx); return true; }
+    if (key === "3") { this.setView("artifacts", cx); return true; }
     const v = this.view(), move = stepKey(key, v.rows, v.selId, this.ui.opened, Boolean(this.ui.q.trim()));
     if (!move) return this.act(key, v.cur, cx);
     if (move.toggle) this.toggle(move.toggle, cx);
@@ -2170,7 +2293,17 @@ export default class Mentions extends View {
   command(c, cx) {
     if (c === "view-turn" || c === "view-files" || c === "view-root" || c === "view-artifacts") {
       this.setView(c === "view-turn" ? "turn" : c === "view-artifacts" ? "artifacts" : "files", cx);
-    } else if (c.startsWith("filter:")) { this.filterInput.set_value(c.slice(7)); this.setFilter(c.slice(7), cx); }
+    } else if (c.startsWith("filter:")) {
+      const q = c.slice(7);
+      this.filterInput?.set_value(q);
+      this.setFilter(q, cx);
+      if (this.browser) {
+        this.browser.filterInput?.set_value(q);
+        this.browser.state = { ...this.browser.state, query: q };
+        this.browser.rebuildRows();
+        cx.notify();
+      }
+    }
     else if (/^select:\d+$/.test(c)) this.pick(this.view().rows[Number(c.slice(7))], cx, true);
     else if (c.startsWith("toggle:")) this.toggle(c.slice(7), cx);
     else if (c.startsWith("key:")) this.key(c.slice(4), cx);
@@ -2195,13 +2328,13 @@ export default class Mentions extends View {
     const tipText = this.last ? [title, agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : "", countText].filter(Boolean).join(" · ") : "";
     const iconEl = this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
     const switcher = h_flex().flex_none().items_center().gap(2).p(2).rounded(6).bg(alpha(t.foreground, "0a"))
-      .children([["turn", "Turns", "t"], ["files", "Files", "f"], ["artifacts", "Artifacts", "a"]].map(([view, name, k]) => {
+      .children([["turn", "Turns", "1"], ["files", "Files", "2"], ["artifacts", "Artifacts", "3"]].map(([view, name, k]) => {
         const active = v.view === view;
         return h_flex().id(`m-btn-${view}`).h(20).px(7).flex_none().items_center().rounded(4)
-          .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(`${name} (${k})`)
+          .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(`${name} (${k})`).tooltip(`${name} (${k})`)
           .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
           .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
-          .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setView(view, cx); })
+          .on_click((_e, cx) => { this.usingKeys = false; this.setView(view, cx); })
           .child(div().child(name));
       }));
     return v_flex().flex_none().px(12).pt(overlay ? 8 : 6).pb(6).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
@@ -2220,7 +2353,7 @@ export default class Mentions extends View {
         .when(overlay, (e) => e.child(h_flex().id("m-close").size(22).flex_none().items_center().justify_center().rounded(6)
           .cursor_pointer().role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
           .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim)))))
-      .child(this.toolbar(t));
+      .when(v.view !== "files", (el) => el.child(this.toolbar(t)));
   }
 
   toolbar(t) {
@@ -2758,7 +2891,8 @@ export default class Mentions extends View {
         .child(div().text_size(10).text_color(t.dim).child("Space play/pause · ←/→ seek 5s · m mute · r speed")));
   }
 
-  previewView(t) {
+  previewView(t, opts = {}) {
+    const { inBrowser = false, expanded = false } = opts;
     const r = this.previewItem, st = this.previewState ?? { loading: true, kind: previewKind(r), mode: "preview" };
     const kind = st.kind;
     const isPlannotator = kind === "plannotator";
@@ -2808,10 +2942,10 @@ export default class Mentions extends View {
           .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
         .when(!isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
-        .when(!isPlannotator && !r.isUrl && !this.machine(), (el) => el.child(iconBtn("files", "folder-tree", "Open in Herdr Files", false, () => this.openInFiles(r.path))))
         .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
         .when(!isPlannotator || Boolean(plannotatorUrl), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || kind === "url" ? "external-link" : "app-window", isPlannotator || kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))
-        .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx))))
+        .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx)))
+        .when(inBrowser, (el) => el.child(iconBtn("expand", expanded ? "minimize-2" : "maximize-2", expanded ? "Split view (f)" : "Expand preview (f)", false, (_e, cx) => this.browser?.setExpanded(!expanded, cx)))))
       .when(isLiveWeb && this.bLoading, (el) => el.child(div().absolute().bottom(0).left(0).right(0).h(2).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 700 })));
 
     let body;
@@ -2884,10 +3018,10 @@ export default class Mentions extends View {
       .child(mono(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.dim).child(d.path)))
       .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step in"]]) :
         h_flex().flex_wrap().items_center().gap(4)
-          .child(actBtn(d.isUrl ? "Open" : this.machine() ? "Preview" : "Herdr Files", "enter", d.isUrl ? "external-link" : this.machine() ? "eye" : "folder-tree", "↵"))
-          .child(actBtn("Preview", "p", "eye"))
-          .when(!d.isUrl && !d.isImg && !this.machine(), (el) => el.child(actBtn("Neovim", "e", "square-pen")))
-          .when(!d.isUrl, (el) => el.child(actBtn("Default app", "o", "app-window")))
+          .when(!r?.gone, (el) => el.child(actBtn(this.isExternal(r) ? "Open" : "Preview", "enter", this.isExternal(r) ? "external-link" : "eye", "↵")))
+          .when(!r?.gone && this.canAnnotate(r), (el) => el.child(actBtn("Annotate", "a", "plannotator")))
+          .when(!r?.gone && !d.isUrl && !d.isImg && previewKind(r) !== "audio" && !this.machine(), (el) => el.child(actBtn("Neovim", "e", "square-pen")))
+          .when(!r?.gone, (el) => el.child(actBtn("Default app", "o", "app-window")))
           .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
   }
 
@@ -2902,7 +3036,7 @@ export default class Mentions extends View {
     this.ownClickFocus = false;
     if (kept) return false;
     this.usingKeys = false;
-    this.listFocus.focus();
+    this.activeFocus()?.focus();
     return true;
   }
 
@@ -2920,6 +3054,9 @@ export default class Mentions extends View {
       if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);
     }
     const t = theme(), v = this.view(), overlay = Boolean(props()?.overlay);
+    const inFiles = v.view === "files";
+    const hasBrowser = inFiles && Boolean(this.browser?.roots?.length);
+    const browserExpanded = hasBrowser && this.browser.isExpanded();
     const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)
       .when(overlay, (s) => s.border_1().border_color(t.border).rounded(12))
       .overflow_hidden().track_focus(this.listFocus).tab_index(0)
@@ -2936,14 +3073,22 @@ export default class Mentions extends View {
         this.usingKeys = true;
         if (this.key(key, cx)) cx.stop_propagation();
       });
-    if (this.previewItem) return el.child(this.previewView(t));
+    if (!hasBrowser && this.previewItem) return el.child(this.previewView(t));
     if (this.settingsDlg) el.relative();
-    el.child(this.header(v, t));
+    if (!browserExpanded) el.child(this.header(v, t));
+    if (inFiles) {
+      return el
+        .child(hasBrowser
+          ? this.browser.render(t, cx)
+          : v_flex().id("m-list").flex_1().min_h(0).w_full().px(6).py(6)
+              .child(emptyState(t, this.emptyInfo("files", null))))
+        .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
+    }
     if (v.view === "artifacts") {
       return el.child(this.artifactsGrid(v, t))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.hints(t, [[["↵"], "preview"], [["j", "k"], "move"], [["t", "f", "a"], "view"], [["esc"], "terminal"]])))
+          .child(this.hints(t, [[["↵"], "preview"], [["j", "k"], "move"], [["1", "2", "3"], "view"], [["esc"], "terminal"]])))
         .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     el.child(this.list(v, t));
@@ -2951,7 +3096,7 @@ export default class Mentions extends View {
     if (detail) el.child(detail);
     return el.child(div().flex_none().px(12).py(7)
       .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["p"], "preview"], [["esc"], "terminal"]])))
+      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["↵"], "preview"], [["1", "2", "3"], "view"], [["esc"], "terminal"]])))
       .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
   }
 }
