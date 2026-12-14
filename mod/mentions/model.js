@@ -178,6 +178,29 @@ export function artifactCategory(entry) {
   return "other";
 }
 
+// The preview's Prev/Next list: the previous screen's visible items (its text filter and category already applied), kept
+// to the opened item's Artifacts category (images, videos, pages, documents, other), in screen order. `rows` may be
+// Mentions rows or shared file-browser rows (`{ node: { data } }`); headers, folders, gone files and `skip(item)` drop out.
+// A file listed twice (Turns) counts once. `index` is -1 when the opened item is no longer on that screen.
+export function previewSequence(rows, current, { skip = null } = {}) {
+  const none = { items: [], index: -1, total: 0, prev: null, next: null };
+  if (!current) return none;
+  const kind = artifactCategory(current);
+  const seen = new Set(), items = [];
+  for (const row of rows ?? []) {
+    const it = row?.node ? (row.isFolder || row.node.kind === "folder" ? null : (row.node.data ?? row.node)) : row;
+    if (!it || it.isHeader || it.isFolder || it.gone || artifactCategory(it) !== kind || (skip && skip(it))) continue;
+    const key = it.fk ?? it.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push(it);
+  }
+  let index = items.findIndex((it) => it.id === current.id);
+  if (index < 0 && current.fk != null) index = items.findIndex((it) => it.fk === current.fk);
+  if (index < 0) return { ...none, items, total: items.length };
+  return { items, index, total: items.length, prev: items[index - 1] ?? null, next: items[index + 1] ?? null };
+}
+
 export function fileTypeLabel(entry) {
   if (!entry) return "File";
   if (entry.isUrl) return "Web page";

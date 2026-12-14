@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
-const { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, previewSequence, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, previewSequence, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -995,5 +995,84 @@ check("buildFileBrowserRoots maps workspace, URLs, M/R/$ badges, ×N repeat coun
   assert.equal(goneNode.data.gone, true);
   assert.deepEqual(plain(buildFileBrowserRoots({ entries: [] })), []);
 });
+
+
+// ---- preview Prev/Next: the previous screen's filtered items, same kind only ----
+{
+  const now = Date.UTC(2026, 11, 14, 15, 0, 0), cwd = "/Users/u/dev/app";
+  const e = (name, min, extra = {}) => ({ fk: `${cwd}/${name}`, path: `${cwd}/${name}`, name, dir: "", root: "wt", kind: "R", isUrl: false, img: /\.(png|jpe?g)$/.test(name), ts: now - min * 60000, turn: "t1", ...extra });
+  const navData = {
+    cwd, home: "/Users/u", now, roots: { wt: { label: "app", tag: "workspace" }, urls: { label: "Links", tag: "links" } },
+    turns: [{ id: "t1", ts: now - 3600000, time: "14:00", label: "work", full: "work" }],
+    entries: [e("a.png", 1), e("notes.md", 2), e("b.jpg", 3), e("page.html", 4), e("c.png", 5), e("spec.md", 6), e("d.png", 7), e("old.png", 8, { gone: true })],
+  };
+  const names = (seq) => seq.items.map((x) => x.name);
+
+  check("previewSequence: an image opened from All steps only through images, in grid order", () => {
+    const v = buildView(navData, { view: "artifacts", category: "all" });
+    const b = v.rows.find((r) => r.name === "b.jpg");
+    const seq = previewSequence(v.rows, b);
+    assert.deepEqual(plain(names(seq)), ["a.png", "b.jpg", "c.png", "d.png"], "skips markdown, html and gone files");
+    assert.equal(seq.index, 1);
+    assert.equal(seq.total, 4);
+    assert.equal(seq.prev.name, "a.png");
+    assert.equal(seq.next.name, "c.png");
+  });
+
+  check("previewSequence: a document opened from All steps only through documents", () => {
+    const v = buildView(navData, { view: "artifacts", category: "all" });
+    const seq = previewSequence(v.rows, v.rows.find((r) => r.name === "notes.md"));
+    assert.deepEqual(plain(names(seq)), ["notes.md", "spec.md"]);
+    assert.equal(seq.prev, null, "first has no prev");
+    assert.equal(seq.next.name, "spec.md");
+  });
+
+  check("previewSequence: text filter + category narrow the list", () => {
+    for (const category of ["all", "images"]) {
+      const v = buildView(navData, { view: "artifacts", category, q: ".png" });
+      const seq = previewSequence(v.rows, v.rows.find((r) => r.name === "c.png"));
+      assert.deepEqual(plain(names(seq)), ["a.png", "c.png", "d.png"], `.png in ${category} drops b.jpg`);
+      assert.equal(seq.index, 1);
+    }
+    const docs = buildView(navData, { view: "artifacts", category: "documents", q: "spec" });
+    const one = previewSequence(docs.rows, docs.rows.find((r) => r.name === "spec.md"));
+    assert.equal(one.total, 1, "a single match leaves nothing to step to");
+    assert.equal(one.prev, null);
+    assert.equal(one.next, null);
+  });
+
+  check("previewSequence: Files tree rows (shared browser shape) keep tree order, same kind, filter applied", () => {
+    // Shared file-browser rows wrap the Mentions row in node.data; folders are skipped.
+    const roots = buildFileBrowserRoots(navData);
+    const flat = [];
+    const walk = (n) => { flat.push({ id: n.id, isFolder: n.kind === "folder", node: n }); for (const c of n.children ?? []) walk(c); };
+    roots.forEach(walk);
+    const rows = flat.filter((r) => r.isFolder || /png/.test(r.node.name)); // what a `png` filter leaves visible
+    const cur = rows.find((r) => r.node.name === "d.png").node.data;
+    const seq = previewSequence(rows, cur);
+    const treeOrder = flat.filter((r) => !r.isFolder && /png/.test(r.node.name) && !r.node.data.gone).map((r) => r.node.name);
+    assert.deepEqual(plain(names(seq)), treeOrder, "same order as the tree");
+    assert.ok(!names(seq).includes("b.jpg") && !names(seq).includes("old.png"));
+    assert.equal(seq.index, treeOrder.indexOf("d.png"));
+  });
+
+  check("previewSequence: boundaries, skip, duplicates and a missing item", () => {
+    const v = buildView(navData, { view: "artifacts" });
+    const imgs = previewSequence(v.rows, v.rows.find((r) => r.name === "a.png"));
+    assert.equal(imgs.index, 0);
+    assert.equal(imgs.prev, null, "index 0 prev is null");
+    const last = previewSequence(v.rows, imgs.items.at(-1));
+    assert.equal(last.index, last.total - 1);
+    assert.equal(last.next, null, "last next is null");
+    const skipped = previewSequence(v.rows, imgs.items[0], { skip: (x) => x.name === "b.jpg" });
+    assert.deepEqual(plain(names(skipped)), ["a.png", "c.png", "d.png"]);
+    const dup = previewSequence([...v.rows, ...v.rows], imgs.items[0]);
+    assert.equal(dup.total, 4, "a file listed twice counts once");
+    const lost = previewSequence(v.rows, { id: "nope", name: "x.png", path: "/x.png" });
+    assert.equal(lost.index, -1);
+    assert.equal(lost.next, null);
+    assert.equal(previewSequence(v.rows, null).total, 0);
+  });
+}
 
 console.log(`\n${passed} checks passed`);

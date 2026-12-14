@@ -8,7 +8,7 @@ import net from "net";
 import { slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { FileBrowser } from "./fb/fb-view.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, previewSequence, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -900,37 +900,17 @@ export default class Mentions extends View {
           this.browser.closePreview(cx);
           return;
         }
-        const kind = r.previewKind ?? previewKind(r);
-        if (kind === "html" || kind === "url" || kind === "audio" || kind === "video" || kind === "pdf") {
-          this.openPreview(r, cx);
-          return;
-        }
-        if (this.previewItem) {
-          ++this.previewSeq;
-          this.bPausedForHide = false;
-          this.browserPause();
-          this.releasePreviewState();
-          this.previewItem = null;
-          this.previewState = null;
-        }
+        // Mentions draws every kind (not only live pages and media) so the Prev/Next controls show for images and documents too.
+        this.openPreview(r, cx);
       },
       loadPreview: async (node) => {
         const r = node?.data ?? node;
         if (!r) return undefined;
-        if (this.browser?.state?.preview?.mode === "plannotator" || this.isExternal(r)) return {};
-        const kind = r.previewKind ?? previewKind(r);
-        if (kind === "html" || kind === "url" || kind === "audio" || kind === "video" || kind === "pdf") return {};
-        if (kind === "image" && r.path) {
-          const cached = await this.ensureCachedImage(r.path, r.name);
-          return { imagePath: cached || null, error: cached ? "" : "Image preview unavailable." };
-        }
-        return undefined;
+        // Mentions' openPreview (via onPreviewOpen) loads every kind itself.
+        return {};
       },
       renderPreview: (_node, { preview }, t) => {
-        const kind = this.previewState?.kind;
-        if (this.previewItem && (preview.mode === "plannotator" || kind === "html" || kind === "url" || kind === "audio" || kind === "video" || kind === "pdf")) {
-          return this.previewView(t, { inBrowser: true, expanded: Boolean(preview.expanded) });
-        }
+        if (this.previewItem) return this.previewView(t, { inBrowser: true, expanded: Boolean(preview.expanded) });
         return null;
       },
       onClosePreview: () => {
@@ -962,7 +942,10 @@ export default class Mentions extends View {
             if (k === "m") { this.audioToggleMute(cx); return true; }
             if (k === "r") { this.audioCycleRate(cx); return true; }
           }
-          if (this.previewState?.kind === "html" && k === "s") {
+          // Prev/Next through the same kind of file the tree shows (the shared browser's own step walks every file).
+          if (k === "[" || k === "left") { this.stepPreview(-1, cx); return true; }
+          if (k === "]" || k === "right") { this.stepPreview(1, cx); return true; }
+          if ((this.previewState?.kind === "html" || this.previewState?.kind === "markdown") && k === "s") {
             this.togglePreviewSource(cx);
             return true;
           }
@@ -2211,15 +2194,22 @@ export default class Mentions extends View {
     cx.notify();
   }
 
+  // Prev/Next in the preview: the screen behind it (its filter and category as they stand), only files of the opened
+  // file's kind, in screen order. Sign-in links and gone files have no inline preview, so they are skipped.
+  previewNav() {
+    const r = this.previewItem;
+    if (!r || this.previewState?.kind === "plannotator") return null;
+    const inFiles = this.ui?.view === "files" && this.browser?.isPreviewOpen();
+    return previewSequence(inFiles ? this.browser.rows : this.view().rows, r, { skip: (it) => this.isExternal(it) });
+  }
+
   stepPreview(delta, cx) {
-    const v = this.view();
-    const items = v.rows.filter((r) => !r.isHeader);
-    if (!items.length || !this.previewItem) return;
-    const idx = items.findIndex((r) => r.fk === this.previewItem.fk || r.id === this.previewItem.id);
-    if (idx < 0) return;
-    let i = idx + delta;
-    while (items[i] && (this.isExternal(items[i]) || items[i].gone)) i += delta; // sign-in links and gone files have no inline preview
-    if (items[i]) this.openPreview(items[i], cx);
+    const nav = this.previewNav();
+    const target = delta < 0 ? nav?.prev : nav?.next;
+    if (!target) return false;
+    if (this.ui?.view === "files" && this.browser?.isPreviewOpen()) this.browser.openPreview(target.id, cx);
+    else this.openPreview(target, cx);
+    return true;
   }
 
   act(key, r, cx) {
@@ -2270,6 +2260,8 @@ export default class Mentions extends View {
         if (key === "m") { this.audioToggleMute(cx); return true; }
         if (key === "r") { this.audioCycleRate(cx); return true; }
       }
+      if (key === "left") { this.stepPreview(-1, cx); return true; }
+      if (key === "right") { this.stepPreview(1, cx); return true; }
       if (key === "a" && this.previewState?.kind !== "plannotator" && this.canAnnotate(this.previewItem)) { this.openPlannotator(this.previewItem, cx); return true; }
       return false;
     }
@@ -2910,6 +2902,9 @@ export default class Mentions extends View {
       } else if (r.isUrl) exec("open", [this.bNav.url || r.url]);
       else this.openDefault(r.path);
     };
+    const nav = this.previewNav();
+    const showNav = Boolean(nav && nav.index >= 0 && nav.total > 1);
+    const navPos = showNav ? `${nav.index + 1} / ${nav.total}` : "";
     const iconBtn = (id, icon, tipText, disabled, onClick) => h_flex().id(`m-p-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
       .tooltip(tipText).role("button").accessibility_label(tipText)
       .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10"))).on_click(onClick))
@@ -2934,6 +2929,11 @@ export default class Mentions extends View {
             .child(svg(`${MOD}/icons/plannotator.svg`).size(10.5).flex_none())
             .child(div().child(st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator"))))
         .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
+        .when(showNav, (el) => el
+          .child(iconBtn("prev", "chevron-left", "Previous (← or [)", !nav.prev, (_e, cx) => this.stepPreview(-1, cx)))
+          .child(mono(div().id("m-p-pos").flex_none().px(2).text_size(11).text_color(t.muted).child(navPos)))
+          .child(iconBtn("next", "chevron-right", "Next (→ or ])", !nav.next, (_e, cx) => this.stepPreview(1, cx)))
+          .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14"))))
         .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
           .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
           .role("button").accessibility_label("Page zoom").tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")
@@ -2965,8 +2965,22 @@ export default class Mentions extends View {
       body = this.audioPreview(t, r, st);
     } else if (kind === "image") {
       const cached = this.cached.get(r.path);
-      body = h_flex().size_full().p(12).items_center().justify_center().bg(t.background)
-        .child(cached ? image(cached).max_w_full().max_h_full() : div().text_size(12).text_color(t.dim).child("Preview unavailable"));
+      const pillBtn = (id, icon, text, disabled, delta) => h_flex().id(`m-p-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(12)
+        .role("button").accessibility_label(text).text_size(11).font_medium()
+        .text_color(disabled ? alpha(t.foreground, "30") : t.muted)
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10")).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.stepPreview(delta, cx); }))
+        .when(delta < 0, (el) => el.child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? alpha(t.foreground, "30") : t.muted)))
+        .child(div().child(text))
+        .when(delta > 0, (el) => el.child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? alpha(t.foreground, "30") : t.muted)));
+      body = v_flex().size_full().p(12).gap(10).items_center().bg(t.background)
+        .child(h_flex().flex_1().min_h(0).w_full().items_center().justify_center()
+          .child(cached ? image(cached).max_w_full().max_h_full() : div().text_size(12).text_color(t.dim).child("Preview unavailable")))
+        .when(showNav, (el) => el.child(h_flex().id("m-p-pill").flex_none().h(32).px(4).gap(2).items_center().rounded(16)
+          .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "14"))
+          .child(pillBtn("prev", "chevron-left", "Prev", !nav.prev, -1))
+          .child(mono(div().px(8).text_size(11).text_color(t.foreground).child(navPos)))
+          .child(pillBtn("next", "chevron-right", "Next", !nav.next, 1))));
     } else if (kind === "markdown" && st.mode === "preview") {
       body = div().id("m-preview-md").size_full().overflow_y_scrollbar().px(14).py(12).bg(t.background)
         .child(TextView.markdown(`m-md-${this.previewSeq}-${r.path}`, st.text ?? "").selectable(true).scrollable(false).text_size(13));

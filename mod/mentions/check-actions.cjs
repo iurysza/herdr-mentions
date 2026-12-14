@@ -20,7 +20,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, fileTypeLabel, buildFileBrowserRoots, buildView, stepKey, baseName, editorLanguage };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, stepKey, baseName, editorLanguage };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -610,6 +610,75 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     await new Promise((r) => setTimeout(r, 20));
     const stopCall = launched.find((c) => c.args.includes("stop"));
     assert.ok(stopCall && stopCall.args.includes("/tmp/p1.json"), "stops Plannotator on Back/close");
+  });
+
+
+  await check("preview Prev/Next: Left/Right and [/] step same-kind items in Artifacts and Files; controls show position; Up/Down stay free", async () => {
+    const { mod } = make({ readText: async () => "# doc" });
+    const { cx, tasks } = makeCx();
+    mod.init({}, cx);
+    tasks.length = 0;
+    Object.assign(mod, { browserOpen() {}, browserPause() {}, ensureCachedImage: async (p) => { mod.cached.set(p, `/cache${p}`); return `/cache${p}`; }, generateQuickLook: async () => null });
+    const now = Date.UTC(2026, 11, 14, 15, 0, 0), cwd = "/Users/u/dev/app";
+    const e = (name, min) => ({ fk: `${cwd}/${name}`, path: `${cwd}/${name}`, name, dir: "", root: "wt", kind: "R", isUrl: false, img: name.endsWith(".png"), ts: now - min * 60000, turn: "t1" });
+    const data = {
+      cwd, home: "/Users/u", now, roots: { wt: { label: "app", tag: "workspace" } },
+      turns: [{ id: "t1", ts: now - 3600000, time: "14:00", label: "work", full: "work" }],
+      entries: [e("a.png", 1), e("notes.md", 2), e("b.png", 3), e("page.html", 4), e("c.png", 5)],
+    };
+    mod.show("t9", { session: { key: "s3", agent: "pi", title: "Pi", cwd }, data, time: "14:00" }, cx);
+    const t = new Proxy({}, { get: () => "#808080" });
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+
+    // Artifacts, All: an image steps only through images.
+    mod.setView("artifacts", cx);
+    mod.openPreview(mod.view().rows.find((r) => r.name === "a.png"), cx);
+    await Promise.all(tasks.splice(0));
+    assert.deepEqual(plain(mod.previewNav().items.map((x) => x.name)), ["a.png", "b.png", "c.png"]);
+    let tree = mod.previewView(t);
+    assert.deepEqual(texts(find(tree, "m-p-pos")), ["1 / 3"], "top bar shows position");
+    assert.ok(find(tree, "m-p-pill"), "image preview shows the bottom Prev/Next pill");
+    assert.equal(find(tree, "m-p-prev").ops.on_click, undefined, "Prev is disabled at the first item");
+    assert.equal(mod.key("left", cx), true);
+    assert.equal(mod.previewItem.name, "a.png", "left at the first item stays put");
+    assert.equal(mod.key("right", cx), true);
+    assert.equal(mod.previewItem.name, "b.png", "right skips notes.md");
+    assert.equal(mod.key("]", cx), true);
+    assert.equal(mod.previewItem.name, "c.png", "] skips page.html");
+    assert.equal(mod.ui.selFile, `${cwd}/c.png`, "Back lands on the item you stepped to");
+    assert.equal(mod.key("[", cx), true);
+    assert.equal(mod.previewItem.name, "b.png");
+    assert.equal(mod.key("up", cx), false, "up is left to scrolling");
+    assert.equal(mod.key("down", cx), false, "down is left to scrolling");
+
+    // A lone document: no controls at all.
+    mod.openPreview(mod.view().rows.find((r) => r.name === "notes.md"), cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(mod.previewNav().total, 1);
+    tree = mod.previewView(t);
+    assert.ok(!find(tree, "m-p-pos") && !find(tree, "m-p-next") && !find(tree, "m-p-pill"), "hidden with one item");
+    mod.closePreview(cx);
+
+    // Files with a `png` filter: Left/Right step the visible same-kind files in tree order.
+    mod.setView("files", cx);
+    mod.browser.state = { ...mod.browser.state, query: "png" };
+    mod.browser.rebuildRows();
+    const first = mod.browser.rows.find((r) => !r.isFolder);
+    mod.browser.openPreview(first.node, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(mod.previewItem?.name, first.node.name, "Mentions draws the Files preview");
+    const order = mod.previewNav().items.map((x) => x.name);
+    assert.equal(order.length, 3);
+    assert.equal(mod.browser.key("right", cx), true);
+    assert.equal(mod.browser.state.preview.id, mod.previewItem.id, "browser preview follows");
+    assert.equal(mod.previewItem.name, order[1]);
+    assert.equal(mod.browser.state.sel, mod.previewItem.id, "tree selection follows");
+    assert.equal(mod.browser.key("left", cx), true);
+    assert.equal(mod.previewItem.name, order[0]);
+    assert.ok(find(mod.render(cx), "m-p-pos"), "Files preview shows the position too");
+    assert.equal(mod.browser.key("escape", cx), true);
+    assert.equal(mod.browser.isPreviewOpen(), false);
+    assert.equal(mod.previewItem, null);
   });
 
   await check("a markdown preview has an Annotate button and the a key; Plannotator's own view drops both and Back closes it", async () => {
