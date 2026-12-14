@@ -1,0 +1,511 @@
+// Pure model for the shared Herdr file browser (Mentions + Project).
+// No herdr, gpui or node imports: loaded directly by Node checks and plannotator-session.mjs.
+
+/**
+ * @typedef {{ text: string, tone?: 'dim' | 'warn' | 'accent' | 'r' | 'w' | 'x' | 'inline' }} Badge
+ * @typedef {{
+ *   id: string,
+ *   name: string,
+ *   path?: string,
+ *   url?: string,
+ *   kind: 'file' | 'url' | 'folder',
+ *   subtitle?: string,
+ *   children?: Node[],
+ *   badges?: Badge[],
+ *   meta?: string,
+ *   sort?: number,
+ *   editable?: boolean,
+ *   exists?: boolean,
+ *   icon?: string,
+ *   flat?: boolean,
+ *   line?: number,
+ *   data?: any
+ * }} Node
+ * @typedef {{
+ *   id: string,
+ *   depth: number,
+ *   node: Node,
+ *   isFolder: boolean,
+ *   isOpen: boolean,
+ *   count: number,
+ *   match: boolean,
+ *   parentId: string | null,
+ *   displayName: string,
+ *   collapsedIds: string[]
+ * }} Row
+ * @typedef {{ id: string, expanded: boolean, mode: 'preview' | 'source' | 'edit' }} PreviewState
+ * @typedef {{ open: Set<string>, sel: string | null, query: string, preview: PreviewState | null }} BrowserState
+ */
+
+const EXT_MD = new Set(["md", "markdown", "mdx"]);
+const EXT_IMG = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif", "heic", "tiff"]);
+const EXT_AUDIO = new Set(["mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"]);
+const EXT_VIDEO = new Set(["mp4", "mov", "webm", "mkv", "avi", "m4v"]);
+const EXT_HTML = new Set(["html", "htm"]);
+const EXT_JSON = new Set(["json", "jsonc", "jsonl"]);
+const EXT_BINARY = new Set(["pdf", "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "dmg", "pkg", "exe", "bin", "wasm", "dylib", "so", "a", "o", "pyc", "class", "jar", "sqlite", "db", "woff", "woff2", "ttf", "otf", "eot"]);
+
+const CODE_FENCE = {
+  js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "jsx",
+  ts: "typescript", mts: "typescript", cts: "typescript", tsx: "tsx",
+  json: "json", jsonc: "json", jsonl: "json",
+  sh: "sh", bash: "sh", zsh: "sh",
+  py: "python", rb: "ruby", go: "go", rs: "rust", java: "java", kt: "kotlin", swift: "swift",
+  c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp",
+  css: "css", scss: "scss", html: "html", htm: "html", xml: "xml", svg: "xml",
+  yaml: "yaml", yml: "yaml", toml: "toml", ini: "ini", sql: "sql", diff: "diff", patch: "diff",
+  lua: "lua", luau: "lua",
+};
+
+/** Precomputed natural sort key: lowercase with digit runs zero-padded for single-pass comparison. */
+export const sortKey = (name) => String(name ?? "").toLowerCase().replace(/\d+/g, (d) => d.padStart(16, "0"));
+
+const cmpKeyed = (x, y, a, b) => (x < y ? -1 : x > y ? 1 : a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+
+/** Natural case-insensitive comparison. */
+export const naturalCompare = (a, b) => cmpKeyed(sortKey(a), sortKey(b), String(a ?? ""), String(b ?? ""));
+
+/** Lowercase extension without leading dot, or "". */
+export function extOf(nameOrPath) {
+  const base = String(nameOrPath ?? "").split("/").at(-1) ?? "";
+  const i = base.lastIndexOf(".");
+  return i > 0 ? base.slice(i + 1).toLowerCase() : "";
+}
+
+/** Code-fence language hint for syntax-highlighted source display. */
+export function codeFenceLang(nameOrPath) {
+  const base = String(nameOrPath ?? "").split("/").at(-1) ?? "";
+  if (/^(gnu)?makefile$/i.test(base)) return "makefile";
+  if (/^dockerfile$/i.test(base)) return "dockerfile";
+  return CODE_FENCE[extOf(base)] ?? "";
+}
+
+/** Classify a node for preview rendering. */
+export function previewKind(node) {
+  if (!node) return "text";
+  if (node.kind === "url" || (!node.path && node.url)) return "url";
+  const ext = extOf(node.path || node.name);
+  if (EXT_MD.has(ext)) return "markdown";
+  if (EXT_IMG.has(ext)) return "image";
+  if (EXT_AUDIO.has(ext)) return "audio";
+  if (EXT_VIDEO.has(ext)) return "video";
+  if (ext === "pdf") return "pdf";
+  if (EXT_HTML.has(ext)) return "html";
+  if (EXT_JSON.has(ext)) return "json";
+  return "text";
+}
+
+/** Whether a node can be sent to `plannotator annotate` (markdown, text/code/json, html, or URL). */
+export function canAnnotateNode(node) {
+  if (!node || node.kind === "folder") return false;
+  if (node.exists === false) return false;
+  if (node.kind === "url") return Boolean(node.url);
+  if (!node.path) return false;
+  const ext = extOf(node.path || node.name);
+  if (EXT_IMG.has(ext) || EXT_AUDIO.has(ext) || EXT_VIDEO.has(ext) || EXT_BINARY.has(ext)) return false;
+  const kind = previewKind(node);
+  return kind === "markdown" || kind === "text" || kind === "json" || kind === "html";
+}
+
+/** Extract loopback Plannotator URL from CLI stderr output. */
+export function extractPlannotatorUrl(output) {
+  if (typeof output !== "string" || !output) return null;
+  const m = /https?:\/\/(?:localhost|127\.0\.0\.1):\d+[^\s"'<>]*/i.exec(output);
+  return m ? m[0].replace(/[.,;)]+$/, "") : null;
+}
+
+/** Parse `plannotator --json` stdout into a delivery decision. */
+export function parsePlannotatorResult(stdout) {
+  const trimmed = String(stdout ?? "").trim();
+  if (!trimmed) return { shouldSend: false, decision: "dismissed", message: "" };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object") {
+      const decision = String(parsed.decision ?? "").toLowerCase();
+      const message = String(parsed.message ?? parsed.feedback ?? "").trim();
+      if (decision === "dismissed") return { shouldSend: false, decision: "dismissed", message: "" };
+      if (decision === "approved" && !message) return { shouldSend: false, decision: "approved", message: "" };
+      if (message) return { shouldSend: true, decision: decision || "annotated", message };
+      return { shouldSend: false, decision: decision || "dismissed", message: "" };
+    }
+  } catch { /* fall through to plaintext */ }
+  if (/^Review session closed without feedback\.?$/i.test(trimmed)) {
+    return { shouldSend: false, decision: "dismissed", message: "" };
+  }
+  return { shouldSend: true, decision: "annotated", message: trimmed };
+}
+
+/** Replace a leading home prefix with "~". */
+export function shortPath(p, homeDir = "") {
+  const s = String(p ?? "");
+  if (!homeDir || !s) return s;
+  const h = homeDir.replace(/\/+$/, "");
+  return s === h ? "~" : s.startsWith(h + "/") ? "~" + s.slice(h.length) : s;
+}
+
+/**
+ * Build nested folder `Node[]` trees from flat entries carrying a relative path.
+ * @param {any[]} entries
+ * @param {{
+ *   stripPrefix?: string,
+ *   idPrefix?: string,
+ *   relOf?: (e: any) => string,
+ *   toNode: (e: any, name: string, rel: string) => Node,
+ *   sortFolders?: boolean
+ * }} opts
+ * @returns {Node[]}
+ */
+export function buildTreeFromPaths(entries, { stripPrefix = "", idPrefix = "dir:", relOf = (e) => e.rel ?? e.relPath ?? e.name ?? "", toNode, sortFolders = true }) {
+  /** @type {{ node: Node | null, folders: Map<string, any>, files: Node[] }} */
+  const root = { node: null, folders: new Map(), files: [] };
+  const prefix = stripPrefix ? (stripPrefix.endsWith("/") ? stripPrefix : stripPrefix + "/") : "";
+
+  for (const entry of entries ?? []) {
+    let rel = String(relOf(entry) ?? "").replace(/^\/+/, "");
+    if (prefix && rel.startsWith(prefix)) rel = rel.slice(prefix.length);
+    const parts = rel.split("/").filter(Boolean);
+    if (!parts.length) continue;
+
+    let cur = root;
+    let accum = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      accum = accum ? `${accum}/${seg}` : seg;
+      let next = cur.folders.get(seg);
+      if (!next) {
+        next = {
+          node: { id: `${idPrefix}${accum}`, name: seg, kind: "folder", children: [] },
+          folders: new Map(),
+          files: [],
+        };
+        cur.folders.set(seg, next);
+      }
+      cur = next;
+    }
+    const leafName = parts[parts.length - 1];
+    cur.files.push(toNode(entry, leafName, rel));
+  }
+
+  const finalize = (bucket) => {
+    const folders = [...bucket.folders.values()].map((sub) => {
+      sub.node.children = finalize(sub);
+      return sub.node;
+    });
+    if (sortFolders) {
+      const keyed = folders.map((n) => ({ n, k: sortKey(n.name) }));
+      keyed.sort((a, b) => (a.n.sort ?? 0) - (b.n.sort ?? 0) || cmpKeyed(a.k, b.k, a.n.name, b.n.name));
+      folders.splice(0, folders.length, ...keyed.map((x) => x.n));
+    }
+    const files = bucket.files.slice();
+    if (sortFolders) {
+      const keyed = files.map((n) => ({ n, k: sortKey(n.name) }));
+      keyed.sort((a, b) => (a.n.sort ?? 0) - (b.n.sort ?? 0) || cmpKeyed(a.k, b.k, a.n.name, b.n.name));
+      files.splice(0, files.length, ...keyed.map((x) => x.n));
+    }
+    return [...folders, ...files];
+  };
+
+  return finalize(root);
+}
+
+function matchesQuery(node, needle) {
+  if (!needle) return true;
+  if (node.name && node.name.toLowerCase().includes(needle)) return true;
+  if (node.path && node.path.toLowerCase().includes(needle)) return true;
+  if (node.url && node.url.toLowerCase().includes(needle)) return true;
+  if (node.subtitle && node.subtitle.toLowerCase().includes(needle)) return true;
+  return false;
+}
+
+/**
+ * Flatten a forest of `Node`s into visible `Row`s, respecting fold state, single-child folder flattening,
+ * and substring filtering (which keeps ancestors of matching leaves and auto-opens them).
+ * @param {Node[]} roots
+ * @param {{ open?: Set<string>, query?: string, flatten?: boolean }} [opts]
+ * @returns {Row[]}
+ */
+export function buildRows(roots, { open = new Set(), query = "", flatten = true } = {}) {
+  const needle = String(query ?? "").trim().toLowerCase();
+  const filtering = needle.length > 0;
+
+  // Single-pass filter + leaf count annotation so rendering and flattening stay O(N).
+  const annotate = (node) => {
+    if (node.kind !== "folder") {
+      const hit = matchesQuery(node, needle);
+      return filtering && !hit ? null : { node, children: [], count: 1, match: filtering && hit };
+    }
+    const kids = [];
+    let count = 0;
+    const selfHit = filtering && matchesQuery(node, needle);
+    for (const c of node.children ?? []) {
+      const res = selfHit && c.kind !== "folder"
+        ? { node: c, children: [], count: 1, match: matchesQuery(c, needle) }
+        : annotate(c);
+      if (res) {
+        kids.push(res);
+        count += res.count;
+      }
+    }
+    if (filtering && !selfHit && kids.length === 0) return null;
+    return { node, children: kids, count, match: selfHit };
+  };
+
+  /** @type {Row[]} */
+  const rows = [];
+
+  const emit = (items, depth, parentId) => {
+    for (const item of items) {
+      if (item.node.kind !== "folder") {
+        rows.push({
+          id: item.node.id,
+          depth,
+          node: item.node,
+          isFolder: false,
+          isOpen: false,
+          count: 0,
+          match: item.match,
+          parentId,
+          displayName: item.node.name,
+          collapsedIds: [item.node.id],
+        });
+        continue;
+      }
+
+      // Collapse single-child folder chains (a / b / c) unless a folder opts out via `flat: false`.
+      let cur = item;
+      let displayName = cur.node.name;
+      const collapsedIds = [cur.node.id];
+      while (
+        flatten
+        && cur.node.flat !== false
+        && cur.children.length === 1
+        && cur.children[0].node.kind === "folder"
+        && cur.children[0].node.flat !== false
+      ) {
+        cur = cur.children[0];
+        displayName += ` / ${cur.node.name}`;
+        collapsedIds.push(cur.node.id);
+      }
+
+      const isOpen = filtering
+        ? cur.children.length > 0
+        : collapsedIds.every((id) => open.has(id));
+
+      rows.push({
+        id: cur.node.id,
+        depth,
+        node: cur.node,
+        isFolder: true,
+        isOpen,
+        count: cur.count,
+        match: item.match || cur.match,
+        parentId,
+        displayName,
+        collapsedIds,
+      });
+
+      if (isOpen && cur.children.length > 0) {
+        emit(cur.children, depth + 1, cur.node.id);
+      }
+    }
+  };
+
+  const annotated = [];
+  for (const r of roots ?? []) {
+    const a = annotate(r);
+    if (a) annotated.push(a);
+  }
+  emit(annotated, 0, null);
+  return rows;
+}
+
+/** Find a node by id anywhere in a forest (including inside collapsed folders). */
+export function findNodeById(roots, id) {
+  if (!id) return null;
+  for (const n of roots ?? []) {
+    if (n.id === id) return n;
+    if (n.children?.length) {
+      const hit = findNodeById(n.children, id);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/** Collect all non-folder nodes in depth-first tree order (for sibling stepping). */
+export function leafRows(rows) {
+  return (rows ?? []).filter((r) => !r.isFolder);
+}
+
+/** Initial browser state. */
+export function initialState(openIds = []) {
+  return {
+    open: new Set(openIds),
+    sel: null,
+    query: "",
+    preview: null,
+  };
+}
+
+/**
+ * Map a normalized key name and current row to a high-level intent.
+ * @param {string} key
+ * @param {Row | null} row
+ * @param {{ inPreview?: boolean, extraKeys?: Record<string, string> | null }} [opts]
+ */
+export function keyIntent(key, row, { inPreview = false, extraKeys = null } = {}) {
+  if (!key) return null;
+  if (inPreview) {
+    if (key === "escape" || key === "backspace") return { type: "close-preview" };
+    if (key === "[") return { type: "step", d: -1 };
+    if (key === "]") return { type: "step", d: 1 };
+    if (key === "s") return { type: "source" };
+    if (key === "f" || key === "enter") return { type: "expand" };
+    if (key === "a") return { type: "action", id: "annotate" };
+    if (key === "e") return { type: "action", id: "nvim" };
+    if (key === "o") return { type: "action", id: "open" };
+    if (key === "y") return { type: "action", id: "copy" };
+    if (extraKeys && extraKeys[key]) return { type: "action", id: extraKeys[key] };
+    return null;
+  }
+
+  if (key === "j" || key === "down" || key === "ArrowDown") return { type: "move", d: 1 };
+  if (key === "k" || key === "up" || key === "ArrowUp") return { type: "move", d: -1 };
+  if (key === "g" || key === "home") return { type: "edge", to: "first" };
+  if (key === "G" || key === "end") return { type: "edge", to: "last" };
+  if (key === "h" || key === "left" || key === "ArrowLeft") return { type: "fold" };
+  if (key === "l" || key === "right" || key === "ArrowRight") return { type: "unfold" };
+  if (key === "enter") return row?.isFolder ? { type: "toggle" } : { type: "preview" };
+  if (key === " " || key === "space") return row?.isFolder ? { type: "toggle" } : { type: "preview" };
+  if (key === "/") return { type: "filter" };
+  if (key === "escape") return { type: "escape" };
+  if (key === "a") return { type: "action", id: "annotate" };
+  if (key === "e") return { type: "action", id: "nvim" };
+  if (key === "o") return { type: "action", id: "open" };
+  if (key === "y") return { type: "action", id: "copy" };
+  if (extraKeys && extraKeys[key]) return { type: "action", id: extraKeys[key] };
+  return null;
+}
+
+/**
+ * Pure state reducer over visible `rows`.
+ * @param {BrowserState} state
+ * @param {any} intent
+ * @param {Row[]} rows
+ * @returns {BrowserState}
+ */
+export function reduce(state, intent, rows) {
+  if (!intent) return state;
+  const list = rows ?? [];
+  const idx = state.sel ? list.findIndex((r) => r.id === state.sel) : -1;
+  const cur = idx >= 0 ? list[idx] : null;
+
+  switch (intent.type) {
+    case "move": {
+      if (!list.length) return state;
+      const nextIdx = idx < 0
+        ? (intent.d > 0 ? 0 : list.length - 1)
+        : Math.max(0, Math.min(list.length - 1, idx + intent.d));
+      const nextId = list[nextIdx].id;
+      return nextId === state.sel ? state : { ...state, sel: nextId };
+    }
+    case "edge": {
+      if (!list.length) return state;
+      const nextId = intent.to === "first" ? list[0].id : list[list.length - 1].id;
+      return nextId === state.sel ? state : { ...state, sel: nextId };
+    }
+    case "select": {
+      return intent.id === state.sel ? state : { ...state, sel: intent.id ?? null };
+    }
+    case "fold": {
+      if (!cur) return state;
+      if (cur.isFolder && cur.isOpen) {
+        const open = new Set(state.open);
+        for (const id of cur.collapsedIds) open.delete(id);
+        return { ...state, open };
+      }
+      if (cur.parentId) return { ...state, sel: cur.parentId };
+      return state;
+    }
+    case "unfold": {
+      if (!cur) return state;
+      if (cur.isFolder && !cur.isOpen) {
+        const open = new Set(state.open);
+        for (const id of cur.collapsedIds) open.add(id);
+        return { ...state, open };
+      }
+      if (cur.isFolder && cur.isOpen && idx + 1 < list.length && list[idx + 1].depth > cur.depth) {
+        return { ...state, sel: list[idx + 1].id };
+      }
+      return state;
+    }
+    case "toggle": {
+      const target = intent.id ? list.find((r) => r.id === intent.id) : cur;
+      if (!target || !target.isFolder) return state;
+      const open = new Set(state.open);
+      if (target.isOpen) {
+        for (const id of target.collapsedIds) open.delete(id);
+      } else {
+        for (const id of target.collapsedIds) open.add(id);
+      }
+      return { ...state, open, sel: target.id };
+    }
+    case "preview": {
+      const target = intent.id ? list.find((r) => r.id === intent.id) : cur;
+      if (!target || target.isFolder) return state;
+      return {
+        ...state,
+        sel: target.id,
+        preview: {
+          id: target.id,
+          expanded: intent.expanded ?? state.preview?.expanded ?? false,
+          mode: intent.mode ?? "preview",
+        },
+      };
+    }
+    case "close-preview": {
+      return state.preview ? { ...state, preview: null } : state;
+    }
+    case "expand": {
+      if (!state.preview) return state;
+      return { ...state, preview: { ...state.preview, expanded: !state.preview.expanded } };
+    }
+    case "source": {
+      if (!state.preview) return state;
+      const mode = state.preview.mode === "source" ? "preview" : "source";
+      return { ...state, preview: { ...state.preview, mode } };
+    }
+    case "step": {
+      if (!state.preview) return state;
+      const files = leafRows(list);
+      if (!files.length) return state;
+      const curFileIdx = files.findIndex((r) => r.id === state.preview.id);
+      const nextFileIdx = curFileIdx < 0
+        ? 0
+        : (curFileIdx + intent.d + files.length) % files.length;
+      const next = files[nextFileIdx];
+      return {
+        ...state,
+        sel: next.id,
+        preview: { ...state.preview, id: next.id, mode: "preview" },
+      };
+    }
+    case "set-query": {
+      const query = String(intent.query ?? "");
+      return query === state.query ? state : { ...state, query };
+    }
+    case "clear-query": {
+      return state.query ? { ...state, query: "" } : state;
+    }
+    case "sync": {
+      const selOk = state.sel && list.some((r) => r.id === state.sel);
+      const sel = selOk ? state.sel : (list[0]?.id ?? null);
+      const previewOk = !state.preview || Boolean(intent.hasPreviewNode ?? list.some((r) => r.id === state.preview.id));
+      const preview = previewOk ? state.preview : null;
+      if (sel === state.sel && preview === state.preview) return state;
+      return { ...state, sel, preview };
+    }
+    default:
+      return state;
+  }
+}

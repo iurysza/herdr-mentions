@@ -15,8 +15,4 @@ jobs:
         with:
           node-version: 22
       - name: Mentions checks
-        run: |
-          for f in mod/mentions/check-*.cjs; do
-            echo "== $f"
-            node "$f"
-          done
+        run: ./scripts/check.sh
