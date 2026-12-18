@@ -15,6 +15,7 @@ mod="$repo/mod/mentions"
 mkdir -p "$mod/fb" "$mod/icons"
 for f in $FB_FILES; do git -C "$inbox" show "$sha:shared/file-browser/$f" > "$mod/fb/$f"; done
 for f in $FB_SHARED; do git -C "$inbox" show "$sha:shared/$f" > "$mod/fb/$f"; done
+for f in $FB_KIT; do git -C "$inbox" show "$sha:shared/$f" > "$mod/$f"; done
 for f in $(fb_icons "$inbox" "$sha"); do git -C "$inbox" show "$sha:shared/file-browser/icons/$f" > "$mod/icons/$f"; done
 chmod +x "$mod/fb/plannotator-session.mjs"
 printf '%s\n' "$sha" > "$mod/fb/SOURCE"

@@ -3,7 +3,7 @@
 // and split/expanded preview pane.
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { checking, settings, readTextFile, home } from "herdr";
+import { checking, settings, readTextFile, home, appHome, exec } from "herdr";
 import { alpha } from "./color.js";
 import { scrollList } from "./list.js";
 import {
@@ -13,14 +13,26 @@ import {
   keyIntent,
   reduce,
   previewKind,
+  isTextKind,
+  htmlTitle,
+  humanBytes,
   shortPath,
   codeFenceLang,
+  extOf,
+  previewSequence,
 } from "./fb-model.js";
-import { DEFAULT_ACTIONS, defaultCanAct, runDefaultAction } from "./fb-actions.js";
+import { DEFAULT_ACTIONS, defaultCanAct, runDefaultAction, openInBrowser } from "./fb-actions.js";
 
 const ROW_H = 26;
 const INDENT = 16;
 const PAD_X = 10;
+// At this width or wider an open preview sits beside the list instead of under it.
+const SIDE_SPLIT_WIDTH = 680;
+// image() loads only paths under appHome(), so a previewed image is linked (or copied) in here first.
+const IMAGE_CACHE = "cache/fb-preview";
+let cacheRun = 0;
+
+const zoom = () => Number(settings()?.zoom) || 1;
 
 const monoFont = () => /** @type {string} */ (settings()?.font_family ?? "JetBrains Mono");
 const mono = (el) => el.font_family(monoFont());
@@ -91,6 +103,10 @@ export class FileBrowser {
     // Preview payload state (loaded asynchronously when a preview opens).
     this.previewSeq = 0;
     this.previewData = null;
+    this.width = 0;
+    this.imageCache = new Map();
+    this.cacheId = `${this.id.replace(/[^\w-]/g, "_")}-${Date.now().toString(36)}-${++cacheRun}`;
+    this.cacheSerial = 0;
 
     // State buckets read/written by shared/list.js scrollList.
     this.listHeight = {};
@@ -127,6 +143,40 @@ export class FileBrowser {
     this.filterInput?.release();
     this.filterInput = null;
     this.previewSeq++;
+    if (this.imageCache.size && !checking()) {
+      exec("sh", ["-c", 'for f in "$1"/"$2"-*; do [ ! -e "$f" ] || rm -f "$f"; done', "sh", `${appHome()}/${IMAGE_CACHE}`, this.cacheId]).catch(() => {});
+    }
+    this.imageCache.clear();
+  }
+
+  /** An image file as the appHome()-relative path image() can load, linked once per file; null when that fails. */
+  async cachedImage(local, name) {
+    if (!local) return null;
+    if (this.imageCache.has(local)) return this.imageCache.get(local);
+    if (checking()) return null;
+    const safe = `${this.cacheId}-${++this.cacheSerial}-${String(name || local.split("/").at(-1)).replace(/[^\w.-]/g, "_").slice(-80)}`;
+    const out = await exec("sh", ["-c", 'mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', "sh", `${appHome()}/${IMAGE_CACHE}`, local, safe])
+      .catch(() => ({ stdout: "" }));
+    if (String(out?.stdout ?? "").trim() !== "ok") return null;
+    const rel = `${IMAGE_CACHE}/${safe}`;
+    this.imageCache.set(local, rel);
+    return rel;
+  }
+
+  /** Prev/Next over the visible files of the opened file's kind. */
+  previewNav() {
+    return previewSequence(this.rows, this.state.preview?.id ?? null);
+  }
+
+  /** Open the previous (-1) or next (1) file of the same kind; false at either end. */
+  stepPreview(d, cx) {
+    const prevId = this.state.preview?.id;
+    this.state = reduce(this.state, { type: "step", d }, this.rows);
+    if (!this.state.preview?.id || this.state.preview.id === prevId) return false;
+    const nextNode = this.previewNode();
+    if (nextNode) this.loadPreview(nextNode, cx);
+    cx.notify();
+    return true;
   }
 
   focusList() { this.listFocus?.focus(); }
@@ -250,14 +300,22 @@ export class FileBrowser {
         if (kind === "image") {
           const local = (await this.adapter.localPath?.(node)) ?? node.path;
           if (this.previewSeq !== seq) return;
+          const rel = local ? await this.cachedImage(local, node.name) : null;
+          if (this.previewSeq !== seq) return;
           this.previewData = {
             id: node.id,
             kind,
             loading: false,
             text: null,
-            imagePath: local || null,
-            error: local ? "" : "Image is not available locally.",
+            imagePath: rel,
+            error: !local ? "Image is not available locally." : rel ? "" : "Couldn't load the image.",
           };
+          cx.notify();
+          return;
+        }
+        // Video, audio, PDF and other binaries show a metadata card: their bytes are never read as text.
+        if (!isTextKind(kind)) {
+          this.previewData = { id: node.id, kind, loading: false, text: null, imagePath: null, error: "" };
           cx.notify();
           return;
         }
@@ -394,13 +452,7 @@ export class FileBrowser {
       return false;
     }
     if (intent.type === "step") {
-      const prevId = this.state.preview?.id;
-      this.state = reduce(this.state, intent, this.rows);
-      if (this.state.preview?.id && this.state.preview.id !== prevId) {
-        const nextNode = this.previewNode();
-        if (nextNode) this.loadPreview(nextNode, cx);
-      }
-      cx.notify();
+      this.stepPreview(intent.d, cx);
       return true;
     }
 
@@ -415,21 +467,28 @@ export class FileBrowser {
   render(t, cx) {
     const preview = this.state.preview;
     const pNode = preview ? this.previewNode() : null;
+    const root = v_flex().id(`${this.id}-root`).flex_1().min_h(0).w_full()
+      .on_size_change((size, cx) => { const w = size.width / zoom(); if (Math.abs(w - this.width) > 1) { this.width = w; cx.notify(); } })
+      .when(Boolean(this.listFocus), (el) => el.track_focus(this.listFocus))
+      .on_key_down((e, cx) => { if (this.key(e, cx)) cx.stop_propagation(); })
+      .when(!(preview && pNode && preview.expanded), (el) => el.on_mouse_down("left", () => { if (!this.filterFocused) this.listFocus?.focus(); }));
 
-    if (preview && pNode && preview.expanded) {
-      return v_flex().id(`${this.id}-root`).flex_1().min_h(0).w_full()
-        .when(Boolean(this.listFocus), (el) => el.track_focus(this.listFocus))
-        .on_key_down((e, cx) => { if (this.key(e, cx)) cx.stop_propagation(); })
-        .child(this.renderPreviewPane(t, pNode, preview, cx));
+    if (preview && pNode && preview.expanded) return root.child(this.renderPreviewPane(t, pNode, preview, cx));
+
+    if (preview && pNode && this.width >= SIDE_SPLIT_WIDTH) {
+      return root.child(h_flex().id(`${this.id}-side`).flex_1().min_h(0).w_full()
+        .child(v_flex().id(`${this.id}-list-col`).w("38%").min_w(220).max_w(380).h_full().min_h(0)
+          .child(this.renderFilterBar(t))
+          .child(div().id(`${this.id}-list-wrap`).flex_1().min_h(0).w_full().py(4)
+            .child(this.rows.length ? this.renderTree(t) : this.renderEmpty(t))))
+        .child(div().id(`${this.id}-split-pane`).flex_1().min_w(0).h_full().min_h(0).border_l(1).border_color(t.border)
+          .child(this.renderPreviewPane(t, pNode, preview, cx))));
     }
 
     const selRow = this.rows.find((r) => r.id === this.state.sel) ?? null;
     const selFile = selRow && !selRow.isFolder ? selRow.node : null;
 
-    return v_flex().id(`${this.id}-root`).flex_1().min_h(0).w_full()
-      .when(Boolean(this.listFocus), (el) => el.track_focus(this.listFocus))
-      .on_mouse_down("left", () => { if (!this.filterFocused) this.listFocus?.focus(); })
-      .on_key_down((e, cx) => { if (this.key(e, cx)) cx.stop_propagation(); })
+    return root
       .child(this.renderFilterBar(t))
       .child(div().id(`${this.id}-list-wrap`).flex_1().min_h(preview ? 110 : 0).w_full().py(4)
         .child(this.rows.length ? this.renderTree(t) : this.renderEmpty(t)))
@@ -596,18 +655,34 @@ export class FileBrowser {
     const shownPath = node.kind === "url" ? (node.url ?? "") : shortPath(node.path ?? "", homeDir);
     const canSource = (kind === "markdown" || kind === "html") && data?.text != null;
 
-    const iconBtn = (id, icon, tipText, act) => h_flex().id(`${this.id}-pv-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
-      .cursor_pointer().role("button").accessibility_label(tipText).tooltip(tipText)
-      .hover((s) => s.bg(alpha(t.foreground, "10")))
-      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); })
-      .child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(t.muted));
+    const off = alpha(t.foreground, "30");
+    const iconBtn = (id, icon, tipText, act, disabled = false) => h_flex().id(`${this.id}-pv-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
+      .role("button").accessibility_label(tipText).tooltip(tipText)
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10")))
+        .on_click((_e, cx) => { cx.stop_propagation(); act(cx); }))
+      .child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? off : t.muted));
+
+    const nav = this.previewNav();
+    const showNav = nav.index >= 0 && nav.total > 1;
+    const navPos = showNav ? `${nav.index + 1} / ${nav.total}` : "";
 
     const extras = (this.adapter.extraActions ?? []).filter((a) => this.canAct(a.id, node));
 
     const header = h_flex().id(`${this.id}-pv-head`).flex_none().h(34).px(8).gap(4).items_center()
       .border_b(1).border_color(t.border)
-      .child(iconBtn("back", "chevron-left", "Close preview (esc)", (cx) => this.closePreview(cx)))
-      .child(div().id(`${this.id}-pv-name`).flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath).child(node.name))
+      .child(h_flex().id(`${this.id}-pv-back`).h(24).px(6).gap(4).flex_none().items_center().rounded(5)
+        .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
+        .role("button").accessibility_label("Close preview").tooltip("Close preview (esc)")
+        .hover((s) => s.bg(alpha(t.foreground, "14")))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.closePreview(cx); })
+        .child(svg(`${this.mod}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
+        .child(div().child("Back")))
+      .child(div().id(`${this.id}-pv-name`).flex_1().min_w(0).px(4).truncate().text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath).child(node.name))
+      .when(showNav, (el) => el
+        .child(iconBtn("prev", "chevron-left", "Previous (← or [)", (cx) => this.stepPreview(-1, cx), !nav.prev))
+        .child(mono(div().id(`${this.id}-pv-pos`).flex_none().px(2).text_size(11).text_color(t.muted).child(navPos)))
+        .child(iconBtn("next", "chevron-right", "Next (→ or ])", (cx) => this.stepPreview(1, cx), !nav.next))
+        .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14"))))
       .children(extras.map((a) => h_flex().id(`${this.id}-pv-extra-${a.id}`).h(22).px(7).gap(4).flex_none().items_center().rounded(5)
         .bg(t.raised).border_1().border_color(t.input).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
         .role("button").accessibility_label(a.label).tooltip(`${a.label}${a.keyLabel ? ` (${a.keyLabel})` : ""}`)
@@ -638,8 +713,26 @@ export class FileBrowser {
         .child(div().text_size(12).font_medium().text_color(t.foreground).child("Couldn't preview file"))
         .child(div().text_size(11).text_color(t.dim).child(data.error));
     } else if (kind === "image" && data.imagePath) {
-      body = h_flex().id(`${this.id}-pv-img`).flex_1().min_h(0).p(12).items_center().justify_center()
-        .child(image(data.imagePath).max_w_full().max_h_full());
+      const pillBtn = (id, icon, text, disabled, d) => h_flex().id(`${this.id}-pv-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(12)
+        .role("button").accessibility_label(text).text_size(11).font_medium().text_color(disabled ? off : t.muted)
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10")).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.stepPreview(d, cx); }))
+        .when(d < 0, (el) => el.child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? off : t.muted)))
+        .child(div().child(text))
+        .when(d > 0, (el) => el.child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? off : t.muted)));
+      // image(), not svg(): svg() draws a theme-tinted mask, image() keeps an SVG's own colours.
+      body = v_flex().id(`${this.id}-pv-img`).flex_1().min_h(0).w_full().p(12).gap(10).items_center()
+        .child(h_flex().flex_1().min_h(0).w_full().items_center().justify_center()
+          .child(image(data.imagePath).max_w_full().max_h_full()))
+        .when(showNav, (el) => el.child(h_flex().id(`${this.id}-pv-pill`).flex_none().h(32).px(4).gap(2).items_center().rounded(16)
+          .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "14"))
+          .child(pillBtn("prev", "chevron-left", "Prev", !nav.prev, -1))
+          .child(mono(div().px(8).text_size(11).text_color(t.foreground).child(navPos)))
+          .child(pillBtn("next", "chevron-right", "Next", !nav.next, 1))));
+    } else if (kind === "html" && preview.mode === "preview") {
+      body = this.renderHtmlCard(t, node, data);
+    } else if (!isTextKind(kind)) {
+      body = this.renderMetaCard(t, node, kind, shownPath);
     } else if (kind === "markdown" && preview.mode === "preview") {
       body = div().id(`${this.id}-pv-md`).flex_1().min_h(0).overflow_y_scrollbar().px(12).py(10)
         .child(TextView.markdown(`${this.id}-md-${this.previewSeq}-${node.id}`, data.text ?? "").selectable(true).scrollable(false).text_size(13));
@@ -654,5 +747,49 @@ export class FileBrowser {
       .on_mouse_down("left", (_e, cx) => { this.listFocus?.focus(); cx.stop_propagation(); })
       .child(header)
       .child(body);
+  }
+
+  cardButton(t, id, icon, label, act, primary = false) {
+    return h_flex().id(`${this.id}-pv-card-${id}`).h(26).px(9).gap(5).flex_none().items_center().rounded(6).text_size(11).font_medium()
+      .cursor_pointer().role("button").accessibility_label(label)
+      .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+      .when(!primary, (el) => el.bg(t.raised).border_1().border_color(t.input).text_color(t.foreground))
+      .hover((s) => s.opacity(0.9))
+      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); })
+      .child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(primary ? t.solid_foreground : t.muted))
+      .child(div().child(label));
+  }
+
+  // An HTML page as a card, never its minified text: its title and size, Open in browser, Annotate, View source.
+  renderHtmlCard(t, node, data) {
+    const text = data?.text ?? "";
+    const title = htmlTitle(text) || node.name;
+    const bytes = node.data?.bytes || text.length;
+    const extra = node.data?.bundle ? ` · studio, ${node.data.childCount} files` : "";
+    const on = this.adapter.machine?.() ?? null;
+    return v_flex().id(`${this.id}-pv-html`).flex_1().min_h(0).items_center().justify_center().gap(10).px(20).text_center()
+      .child(svg(`${this.mod}/icons/app-window.svg`).size(22).text_color(t.dim))
+      .child(div().id(`${this.id}-pv-html-title`).max_w_full().text_size(14).font_semibold().text_color(t.foreground).child(title))
+      .child(mono(div().text_size(11).text_color(t.dim).child(`HTML · ${humanBytes(bytes)}${extra}`)))
+      .child(h_flex().id(`${this.id}-pv-html-acts`).flex_wrap().justify_center().gap(6)
+        .child(this.cardButton(t, "browser", "external-link", "Open in browser", () => openInBrowser(node.path, { on }), true))
+        .when(this.canAct("annotate", node), (el) => el.child(this.cardButton(t, "annotate", this.annotating ? "loader-circle" : "plannotator", "Annotate", (cx) => this.runAction("annotate", node, cx))))
+        .child(this.cardButton(t, "source", "code-xml", "View source", (cx) => {
+          this.state = reduce(this.state, { type: "source" }, this.rows);
+          cx.notify();
+        })));
+  }
+
+  // Video, audio, PDF or another binary: what it is and where, with Open; nothing read from it.
+  renderMetaCard(t, node, kind, shownPath) {
+    const what = { video: "Video", audio: "Audio", pdf: "PDF" }[kind] ?? (extOf(node.name) ? `${extOf(node.name).toUpperCase()} file` : "Binary file");
+    const bytes = node.data?.bytes;
+    return v_flex().id(`${this.id}-pv-meta`).flex_1().min_h(0).items_center().justify_center().gap(8).px(20).text_center()
+      .child(svg(`${this.mod}/icons/file-text.svg`).size(22).text_color(t.dim))
+      .child(div().text_size(13).font_semibold().text_color(t.foreground).child(node.name))
+      .child(mono(div().text_size(11).text_color(t.dim).child(bytes != null ? `${what} · ${humanBytes(bytes)}` : what)))
+      .when(Boolean(shownPath), (el) => el.child(mono(div().max_w_full().truncate().text_size(10).text_color(t.dim).tooltip(shownPath).child(shownPath))))
+      .child(div().text_size(11).text_color(t.dim).child("No preview here: open it in its app."))
+      .when(this.canAct("open", node), (el) => el.child(this.cardButton(t, "open", "app-window", "Open in default app", (cx) => this.runAction("open", node, cx), true)));
   }
 }

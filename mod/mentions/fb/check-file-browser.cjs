@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const modelSrc = fs.readFileSync(path.join(__dirname, "fb-model.js"), "utf8").replace(/^export /gm, "");
 const ctx = vm.createContext({ Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map });
 vm.runInContext(
-  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce };",
+  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
   ctx,
 );
 const fb = ctx.fb;
@@ -122,6 +122,8 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   eq(fb.keyIntent("backspace", fileRow, { inPreview: true }), { type: "close-preview" });
   eq(fb.keyIntent("[", fileRow, { inPreview: true }), { type: "step", d: -1 });
   eq(fb.keyIntent("]", fileRow, { inPreview: true }), { type: "step", d: 1 });
+  eq(fb.keyIntent("left", fileRow, { inPreview: true }), { type: "step", d: -1 });
+  eq(fb.keyIntent("ArrowRight", fileRow, { inPreview: true }), { type: "step", d: 1 });
   eq(fb.keyIntent("s", fileRow, { inPreview: true }), { type: "source" });
   eq(fb.keyIntent("f", fileRow, { inPreview: true }), { type: "expand" });
   eq(fb.keyIntent("enter", fileRow, { inPreview: true }), { type: "expand" });
@@ -182,11 +184,12 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   assert.equal(st.preview.mode, "preview", "stepping resets source mode to preview");
   assert.equal(st.sel, "f2");
 
-  // Step wraps around leaf rows: f2 -> f3 -> f1.
+  // Step stops at the ends of the same-kind list: f2 -> f3, then stays on f3.
   st = fb.reduce(st, { type: "step", d: 1 }, rows);
   assert.equal(st.preview.id, "f3");
+  const atEnd = st;
   st = fb.reduce(st, { type: "step", d: 1 }, rows);
-  assert.equal(st.preview.id, "f1");
+  assert.equal(st, atEnd, "no wrap past the last file");
 
   st = fb.reduce(st, { type: "close-preview" }, rows);
   assert.equal(st.preview, null);
@@ -228,4 +231,165 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   assert.ok(!/Herdr Files|t3-files\.open/i.test(viewSrc), "fb-view must never render a Herdr Files button");
 }
 
-console.log("ok: shared/file-browser builds nested trees, folds/flattens/filters rows, reduces Vim/preview intents, and parses Plannotator results");
+// 7. previewMode, HTML titles and sizes: a consumer's mode wins; binaries are never text.
+{
+  const k = (name, previewMode) => fb.previewKind({ name, path: `/a/${name}`, kind: "file", previewMode });
+  eq(["a.md", "a.json", "a.html", "a.png", "a.mp4", "a.mp3", "a.pdf", "a.zip", "a.txt"].map((n) => k(n)), ["markdown", "json", "html", "image", "video", "audio", "pdf", "binary", "text"]);
+  eq([["x", "markdown"], ["x", "browser"], ["x.mov", "binary"], ["x.pdf", "binary"], ["x.dat", "binary"], ["x.md", "text"], ["x.md", "bogus"]].map(([n, m]) => k(n, m)),
+    ["markdown", "html", "video", "pdf", "binary", "text", "markdown"]);
+  eq(["markdown", "json", "html", "text", "image", "video", "pdf", "binary"].map((x) => fb.isTextKind(x)), [true, true, true, true, false, false, false, false]);
+  assert.equal(fb.canAnnotateNode({ kind: "file", name: "a.zip", path: "/a.zip" }), false);
+  assert.equal(fb.htmlTitle("<html><head><title>\n Tailnet &amp; Routes </title>"), "Tailnet & Routes");
+  assert.equal(fb.htmlTitle("<p>no title</p>"), "");
+  eq([812, 4300, 1.5 * 1024 * 1024].map(fb.humanBytes), ["812 B", "4.2 KB", "1.5 MB"]);
+}
+
+// 7b. previewSequence: same-kind, visible, existing files in row order, each once; step follows it and keeps sel in sync.
+{
+  const f = (name, extra = {}) => ({ id: `n:${name}`, name, path: `/a/${name}`, kind: "file", ...extra });
+  eq(["a.png", "a.svg", "a.mp4", "a.mp3", "a.pdf", "a.html", "a.md", "a.ts", "a.json", "a.zip"].map((n) => fb.previewGroupOf(f(n))),
+    ["image", "image", "video", "audio", "pdf", "html", "document", "document", "document", "other"]);
+  assert.equal(fb.previewGroupOf({ id: "d", name: "d", kind: "folder" }), "other");
+  const roots = [
+    { id: "d1", name: "shots", kind: "folder", flat: false, children: [f("1.png"), f("notes.md"), f("2.jpg"), f("gone.png", { exists: false })] },
+    { id: "d2", name: "closed", kind: "folder", flat: false, children: [f("hidden.png")] },
+    f("3.svg"), f("readme.md"),
+  ];
+  const rows = fb.buildRows(roots, { open: new Set(["d1"]) });
+  const dup = [...rows, rows.find((r) => r.id === "n:1.png")];
+  const nav = fb.previewSequence(dup, "n:2.jpg");
+  eq(nav.items.map((n) => n.name), ["1.png", "2.jpg", "3.svg"], "images only, visible, existing, once");
+  eq([nav.index, nav.total, nav.prev.name, nav.next.name], [1, 3, "1.png", "3.svg"]);
+  const first = fb.previewSequence(rows, "n:1.png");
+  eq([first.prev, first.next.name], [null, "2.jpg"]);
+  eq(fb.previewSequence(rows, "n:notes.md").items.map((n) => n.name), ["notes.md", "readme.md"]);
+  eq(plain(fb.previewSequence(rows, "n:hidden.png")), { items: [], index: -1, total: 0, prev: null, next: null }, "opened file not visible");
+  eq(fb.previewSequence(rows, null).total, 0);
+
+  let st = { ...fb.initialState(["d1"]), sel: "n:1.png" };
+  st = fb.reduce(st, { type: "preview", id: "n:1.png" }, rows);
+  st = fb.reduce(st, { type: "step", d: 1 }, rows);
+  eq([st.preview.id, st.sel], ["n:2.jpg", "n:2.jpg"], "skips notes.md, sel follows");
+  st = fb.reduce(st, { type: "step", d: 1 }, rows);
+  eq([st.preview.id, st.sel], ["n:3.svg", "n:3.svg"], "skips the missing file");
+  st = fb.reduce(st, { type: "step", d: -1 }, rows);
+  st = fb.reduce(st, { type: "step", d: -1 }, rows);
+  assert.equal(st.preview.id, "n:1.png");
+  assert.equal(fb.reduce(st, { type: "step", d: -1 }, rows), st, "no wrap before the first");
+}
+
+const viewCheck = (() => {
+// 8. The view: a video or PDF never goes through readTextFile and shows a metadata card; HTML shows a card, not its text.
+{
+  const kit = require("../check-kit.js");
+  const element = kit.elements();
+  const reads = [], execs = [];
+  const files = { "/a/page.html": "<html><head><title>Studio v1</title></head><body>" + "x".repeat(5000) + "</body></html>" };
+  const herdr = {
+    checking: () => false, settings: () => ({ font_family: "Mono" }), home: () => "/h", appHome: () => "/app", notify: () => {}, run: () => {},
+    readTextFile: async (p) => { reads.push(p); return files[p] ?? null; },
+    exec: async (cmd, args) => { execs.push([cmd, args]); return { code: 0, stdout: cmd === "sh" && /ln -f/.test(args[1]) && !String(args[4]).includes("broken") ? "ok" : "" }; },
+  };
+  const read = (name) => {
+    const local = path.join(__dirname, name);
+    return fs.readFileSync(fs.existsSync(local) ? local : path.join(__dirname, "..", name), "utf8");
+  };
+  const src = kit.bundle(read, "fb-view.js") + "\nglobalThis.FileBrowser = FileBrowser;";
+  const vctx = vm.createContext({
+    Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map, Promise, Date, console,
+    div: () => element("div"), svg: (s) => element("svg", s), image: (s) => element("image", s),
+    v_flex: () => element("v_flex"), h_flex: () => element("h_flex"), InputState: { new: () => ({ on() {}, value: () => "" }) }, Input: { new: () => element("input") },
+    TextView: { markdown: (_id, text) => element("markdown", text) },
+    ...herdr,
+  });
+  vm.runInContext(src, vctx);
+  const t = new Proxy({}, { get: (_o, key) => key === "then" ? undefined : "#888888" });
+  const spawned = [];
+  const cx = { notify() {}, spawn(fn) { spawned.push(fn(cx)); }, timer: { after() {}, every() {} }, focus_handle: () => ({ focus() {}, is_focused: () => false }), stop_propagation() {} };
+  const node = (name, extra = {}) => ({ id: `n:${name}`, name, path: `/a/${name}`, kind: "file", exists: true, ...extra });
+  const nodes = [node("clip.mp4", { data: { bytes: 2 * 1024 * 1024 } }), node("doc.pdf"), node("raw", { previewMode: "binary" }), node("page.html", { data: { bytes: 5047 } })];
+  const browser = new vctx.FileBrowser({ mod: "mods/x", id: "fbt", adapter: { localPath: async (n) => n.path } }, cx);
+  browser.setRoots([{ id: "grp", name: "g", kind: "folder", children: nodes }], cx);
+  return (async () => {
+    for (const n of nodes.slice(0, 3)) {
+      browser.openPreview(n.id, cx);
+      await Promise.all(spawned.splice(0));
+      assert.equal(browser.previewData.loading, false);
+      const pane = browser.renderPreviewPane(t, n, browser.state.preview, cx);
+      assert.ok(kit.find(pane, "fbt-pv-meta"), `${n.name}: metadata card`);
+      assert.equal(kit.find(pane, "fbt-pv-code"), null, `${n.name}: no text body`);
+    }
+    assert.deepEqual(reads, [], "no binary went through readTextFile");
+    const mp4 = browser.renderPreviewPane(t, nodes[0], browser.state.preview, cx);
+    browser.openPreview(nodes[0].id, cx); await Promise.all(spawned.splice(0));
+    assert.ok(kit.strings(browser.renderPreviewPane(t, nodes[0], browser.state.preview, cx)).includes("Video · 2.0 MB"), "the card says what and how big");
+    assert.ok(mp4);
+
+    const html = nodes[3];
+    browser.openPreview(html.id, cx); await Promise.all(spawned.splice(0));
+    assert.deepEqual(reads, ["/a/page.html"], "HTML is read, for its title");
+    let pane = browser.renderPreviewPane(t, html, browser.state.preview, cx);
+    assert.ok(kit.find(pane, "fbt-pv-html"), "HTML shows a card");
+    assert.equal(kit.find(pane, "fbt-pv-code"), null, "not its raw text");
+    assert.ok(kit.strings(pane).includes("Studio v1"), "titled by <title>");
+    assert.ok(kit.strings(pane).includes("HTML · 4.9 KB"));
+    kit.fire(kit.find(pane, "fbt-pv-card-browser"), "on_click", {}, cx);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(kit.plain(execs.at(-1)), ["/usr/bin/open", ["-b", "app.zen-browser.zen", "/a/page.html"]], "Open in browser tries Zen first");
+    assert.ok(kit.find(pane, "fbt-pv-card-annotate"), "Annotate offered for HTML");
+    kit.fire(kit.find(pane, "fbt-pv-card-source"), "on_click", {}, cx);
+    assert.equal(browser.state.preview.mode, "source");
+    pane = browser.renderPreviewPane(t, html, browser.state.preview, cx);
+    assert.ok(kit.find(pane, "fbt-pv-code"), "View source shows the text");
+    assert.ok(kit.find(pane, "fbt-pv-back"), "Back pill closes the preview");
+    assert.equal(kit.find(pane, "fbt-pv-pos"), null, "no Prev/Next for a lone HTML file");
+
+    // 9. Images: linked under appHome() once and shown by that relative path; Prev/Next over images only.
+    const imgs = [node("a.png"), node("b.svg"), node("c.jpg"), node("broken.png")];
+    const ib = new vctx.FileBrowser({ mod: "mods/x", id: "fbi", adapter: { localPath: async (n) => n.path } }, cx);
+    ib.setRoots([{ id: "grp", name: "g", kind: "folder", flat: false, children: [imgs[0], node("x.md"), imgs[1], imgs[2]] }, imgs[3]], cx);
+    ib.state = { ...ib.state, open: new Set(["grp"]) }; ib.rebuildRows();
+    execs.length = 0;
+    ib.openPreview(imgs[0].id, cx); await Promise.all(spawned.splice(0));
+    assert.match(ib.previewData.imagePath, /^cache\/fb-preview\/fbi-[\w-]+-1-a\.png$/, "appHome-relative cache path");
+    const [cmd, args] = kit.plain(execs[0]);
+    assert.equal(cmd, "sh");
+    eq([args[3], args[4], args[5]], ["/app/cache/fb-preview", "/a/a.png", ib.previewData.imagePath.split("/").at(-1)], "links the file into appHome()/cache/fb-preview");
+    let ip = ib.renderPreviewPane(t, imgs[0], ib.state.preview, cx);
+    assert.ok(kit.walk(ip).some((n) => n.kind === "image" && n.source === ib.previewData.imagePath), "image() gets the cached path");
+    eq(kit.strings(kit.find(ip, "fbi-pv-pos")), ["1 / 4"], "header counts images only");
+    assert.ok(kit.find(ip, "fbi-pv-pill"), "floating Prev/Next pill on images");
+    assert.equal(kit.find(ip, "fbi-pv-prev").handlers.on_click, undefined, "Prev disabled at the first");
+    const firstPath = ib.previewData.imagePath;
+    kit.fire(kit.find(ip, "fbi-pv-pill-next"), "on_click", {}, cx); await Promise.all(spawned.splice(0));
+    eq([ib.state.preview.id, ib.state.sel], [imgs[1].id, imgs[1].id], "Next skips x.md, sel follows");
+    ib.key({ key: "right" }, cx); await Promise.all(spawned.splice(0));
+    assert.equal(ib.state.preview.id, imgs[2].id, "→ steps too");
+    assert.equal(ib.stepPreview(1, cx), true, "broken.png is the 4th image");
+    await Promise.all(spawned.splice(0));
+    assert.equal(ib.previewData.imagePath, null);
+    assert.equal(ib.previewData.error, "Couldn't load the image.", "a failed link says so, never a blank pane");
+    assert.equal(ib.stepPreview(1, cx), false, "no wrap");
+    const n = execs.length;
+    ib.openPreview(imgs[0].id, cx); await Promise.all(spawned.splice(0));
+    eq([ib.previewData.imagePath, execs.length], [firstPath, n], "a reopened image comes from the map, no shell call");
+
+    // 10. Layout: preview beside the list when wide, under it when narrow, alone when expanded.
+    const sized = (w) => { kit.fire(kit.find(ib.render(t, cx), "fbi-root"), "on_size_change", { width: w, height: 600 }, cx); return ib.render(t, cx); };
+    let root = sized(900);
+    assert.equal(ib.width, 900);
+    assert.ok(kit.find(root, "fbi-side"), "side by side at 900");
+    assert.ok(kit.find(kit.find(root, "fbi-list-col"), "fbi-list-wrap"), "list in the left column");
+    eq([kit.find(root, "fbi-split-pane").style.border_l, kit.find(root, "fbi-split-pane").style.h], [1, undefined]);
+    root = sized(600);
+    assert.equal(kit.find(root, "fbi-side"), null, "narrow: no side split");
+    eq(kit.find(root, "fbi-split-pane").style.h, "58%", "narrow: preview under the list");
+    root = sized(680);
+    assert.ok(kit.find(root, "fbi-side"), "680 is wide enough");
+    ib.setExpanded(true, cx);
+    root = ib.render(t, cx);
+    eq([kit.find(root, "fbi-side"), kit.find(root, "fbi-list-wrap"), Boolean(kit.find(root, "fbi-pv"))], [null, null, true], "expanded preview fills the browser");
+  })();
+}
+})();
+viewCheck.then(() => console.log("ok: shared/file-browser builds nested trees, folds/flattens/filters rows, reduces Vim/preview intents, and parses Plannotator results, classifies previewMode, and previews HTML and binaries as cards, images via the appHome cache, same-kind Prev/Next, and side-by-side when wide")).catch((e) => { console.error(e); process.exit(1); });

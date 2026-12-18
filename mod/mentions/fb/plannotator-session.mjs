@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Detached Plannotator annotate runner shared by Mentions and Project.
 //   start: spawns a detached watcher, waits for Plannotator's loopback URL, prints JSON `{ ok, id, pid, runnerPid, url, stateFile }`
-//   run:   background worker: runs `plannotator --browser none annotate <target> --json`, records ready/done state,
+//   run:   background worker: runs `plannotator --browser none annotate <target> --json` (or, with --mode review,
+//          `review --patch-file -` fed one commit's diff from `git show`), records ready/done state,
 //          and delivers non-empty annotations to the focused agent terminal via `hc send`.
 //   stop:  terminates a running Plannotator session and removes its state file.
 
@@ -90,11 +91,15 @@ function sleep(ms) {
 
 async function cmdStart(args) {
   const appHome = args["app-home"] || join(homedir(), ".config", "herdr-app");
-  const target = args.target || "";
-  if (!target) {
-    process.stdout.write(JSON.stringify({ ok: false, error: "Missing --target" }));
-    process.exit(1);
-  }
+  const mode = args.mode || "annotate";
+  const target = typeof args.target === "string" ? args.target : "";
+  const commit = typeof args.commit === "string" ? args.commit : "";
+  const cwd = typeof args.cwd === "string" ? args.cwd : "";
+  const fail = (error) => { process.stdout.write(JSON.stringify({ ok: false, error })); process.exit(1); };
+  if (mode !== "annotate" && mode !== "review") fail(`Unknown --mode ${mode}`);
+  if (mode === "annotate" && !target) fail("Missing --target");
+  if (mode === "review" && !/^[0-9a-f]{7,40}$/i.test(commit)) fail("Missing or invalid --commit (7-40 hex characters)");
+  if (mode === "review" && !cwd) fail("Missing --cwd for --mode review");
   const id = `${Date.now()}-${randomBytes(4).toString("hex")}`;
   const stateDir = args["state-dir"] || join(appHome, "data", "fb-plannotator");
   mkdirSync(stateDir, { recursive: true });
@@ -102,13 +107,19 @@ async function cmdStart(args) {
   writeJsonAtomic(stateFile, {
     id,
     status: "starting",
-    target,
+    target: mode === "review" ? commit : target,
     terminal: args.terminal || "",
     startedAt: Date.now(),
   });
 
   const self = fileURLToPath(import.meta.url);
-  const runArgs = [self, "run", "--id", id, "--state", stateFile, "--target", target];
+  const runArgs = [self, "run", "--id", id, "--state", stateFile];
+  if (mode === "review") {
+    runArgs.push("--mode", "review", "--commit", commit);
+    if (typeof args.machine === "string" && args.machine) runArgs.push("--machine", args.machine);
+  } else {
+    runArgs.push("--target", target);
+  }
   if (args.terminal) runArgs.push("--terminal", args.terminal);
   if (args.title) runArgs.push("--title", args.title);
   if (args.cwd) runArgs.push("--cwd", args.cwd);
@@ -151,10 +162,31 @@ function cmdRun(args) {
   const target = args.target || "";
   const terminal = args.terminal || "";
   const title = args.title || "";
-  const cwd = args.cwd && existsSync(args.cwd) ? args.cwd : homedir();
+  const mode = args.mode === "review" ? "review" : "annotate";
+  const commit = typeof args.commit === "string" ? args.commit : "";
+  const machine = typeof args.machine === "string" ? args.machine : "";
   const env = enrichedEnv();
+  // A remote repo's path need not exist here: git runs there through hc exec.
+  const gitCwd = typeof args.cwd === "string" ? args.cwd : "";
+  const cwd = gitCwd && existsSync(gitCwd) ? gitCwd : homedir();
 
-  const cliArgs = ["--browser", "none", "annotate", target, "--json"];
+  let patch = "";
+  if (mode === "review") {
+    const gitArgs = ["--no-optional-locks", "show", "--patch", "-m", "--first-parent", "--format=fuller", commit];
+    const r = machine
+      ? spawnSync("hc", ["exec", "--on", machine, "--cwd", gitCwd, "--", "git", ...gitArgs], { encoding: "utf8", env, maxBuffer: 32 * 1024 * 1024 })
+      : spawnSync("git", gitArgs, { cwd: gitCwd, encoding: "utf8", env, maxBuffer: 32 * 1024 * 1024 });
+    patch = r.status === 0 ? String(r.stdout ?? "") : "";
+    if (!patch.trim()) {
+      const why = r.error?.message || String(r.stderr ?? "").trim().split("\n").filter(Boolean)[0] || `No diff for ${commit}.`;
+      writeJsonAtomic(stateFile, { id, status: "error", error: `git show ${commit.slice(0, 12)} failed: ${why}` });
+      process.exit(1);
+    }
+  }
+
+  const cliArgs = mode === "review"
+    ? ["--browser", "none", "review", "--patch-file", "-", "--no-git-remote-check", "--json"]
+    : ["--browser", "none", "annotate", target, "--json"];
   if (title) cliArgs.push("--title", title);
 
   let child;
@@ -162,11 +194,16 @@ function cmdRun(args) {
     child = spawn("plannotator", cliArgs, {
       cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [mode === "review" ? "pipe" : "ignore", "pipe", "pipe"],
     });
   } catch (err) {
     writeJsonAtomic(stateFile, { id, status: "error", error: err instanceof Error ? err.message : String(err) });
     process.exit(1);
+  }
+  if (mode === "review") {
+    child.stdin.on("error", () => { /* plannotator exited early; close handler reports it */ });
+    child.stdin.write(patch);
+    child.stdin.end();
   }
 
   let stdout = "";
@@ -198,7 +235,7 @@ function cmdRun(args) {
           runnerPid: process.pid,
           url,
           terminal,
-          target,
+          target: mode === "review" ? commit : target,
           startedAt: Date.now(),
         });
       }

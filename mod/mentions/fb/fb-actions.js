@@ -1,6 +1,6 @@
 // Side effects for the shared Herdr file browser: Preview, Annotate, Neovim, Default app, Copy path.
 import { exec, run, notify, appHome } from "herdr";
-import { canAnnotateNode, previewKind } from "./fb-model.js";
+import { canAnnotateNode, previewKind, isTextKind } from "./fb-model.js";
 
 /** @type {Array<{ id: string, label: string, key: string, keyLabel: string, icon: string, primary?: boolean, run?: (node: any, ctx: any) => any }>} */
 export const DEFAULT_ACTIONS = [
@@ -36,8 +36,7 @@ export function defaultCanAct(actionId, node, { machine = null } = {}) {
       return canAnnotateNode(node);
     case "nvim": {
       if (isUrl || !node.path || !exists || machine) return false;
-      const k = previewKind(node);
-      return k === "markdown" || k === "text" || k === "json" || k === "html";
+      return isTextKind(previewKind(node));
     }
     case "open":
       return isUrl ? Boolean(node.url) : Boolean(node.path) && exists;
@@ -73,10 +72,31 @@ export async function openDefaultApp(target, { on = null } = {}) {
   }
 }
 
-/** Start a detached Plannotator annotate session via `plannotator-session.mjs`. Never blocks the mod. */
-export async function startPlannotatorSession({ scriptPath, target, title, terminal = "", cwd = "", appHomeDir = appHome(), stateDir = "" }) {
+/** Open a page in Zen Browser on macOS, else the default browser. A local file opens on the space's machine. */
+export async function openInBrowser(target, { on = null } = {}) {
+  if (!target) return false;
+  const isUrl = /^https?:\/\//i.test(target);
+  for (const args of [["-b", "app.zen-browser.zen", target], [target]]) {
+    const r = await exec("/usr/bin/open", args, { on: isUrl ? null : on }).catch(() => null);
+    if (r?.code === 0) return true;
+  }
+  notify({ title: "Couldn't open it", body: target, level: "warning" });
+  return false;
+}
+
+/**
+ * Start a detached Plannotator session via `plannotator-session.mjs`: annotate `target`, or with mode "review"
+ * a code review of `commit` read in `cwd` (on `machine` when set). Never blocks the mod.
+ */
+export async function startPlannotatorSession({ scriptPath, target = "", title, terminal = "", cwd = "", appHomeDir = appHome(), stateDir = "", mode = "annotate", commit = "", machine = "" }) {
   const node = await resolveNodeBin();
-  const cliArgs = [scriptPath, "start", "--app-home", appHomeDir, "--target", target];
+  const cliArgs = [scriptPath, "start", "--app-home", appHomeDir];
+  if (mode === "review") {
+    cliArgs.push("--mode", "review", "--commit", commit);
+    if (machine) cliArgs.push("--machine", machine);
+  } else {
+    cliArgs.push("--target", target);
+  }
   if (title) cliArgs.push("--title", title);
   if (terminal) cliArgs.push("--terminal", terminal);
   if (cwd) cliArgs.push("--cwd", cwd);

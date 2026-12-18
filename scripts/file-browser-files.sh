@@ -1,6 +1,8 @@
 # Sourced by vendor-file-browser.sh and check.sh: which herdr-inbox files Mentions vendors, and where the inbox is.
 FB_FILES="fb-model.js fb-actions.js fb-view.js plannotator-session.mjs check-file-browser.cjs"
 FB_SHARED="color.js list.js"
+# Shared check helpers the vendored check-file-browser.cjs requires as ../check-kit.js (lands in mod/mentions/).
+FB_KIT="check-kit.js"
 
 find_inbox() {
   for c in "${HERDR_INBOX:-}" "$1/../inbox" "$HOME/dev/personal/tools/herdr/inbox"; do

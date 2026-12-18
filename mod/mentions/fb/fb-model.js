@@ -80,19 +80,39 @@ export function codeFenceLang(nameOrPath) {
   return CODE_FENCE[extOf(base)] ?? "";
 }
 
-/** Classify a node for preview rendering. */
+// A consumer's `previewMode` (proj's names) as a preview kind; "binary" is refined by extension below.
+const MODE_KIND = { markdown: "markdown", json: "json", image: "image", browser: "html", text: "text" };
+
+/** Kinds read as text: shown, sourced and edited as text. Everything else never goes through readTextFile. */
+export const TEXT_KINDS = new Set(["markdown", "json", "html", "text"]);
+export const isTextKind = (kind) => TEXT_KINDS.has(kind);
+
+/** Classify a node for preview rendering: its `previewMode` when the consumer gives one, else its extension. */
 export function previewKind(node) {
   if (!node) return "text";
   if (node.kind === "url" || (!node.path && node.url)) return "url";
   const ext = extOf(node.path || node.name);
+  const byExt = EXT_AUDIO.has(ext) ? "audio" : EXT_VIDEO.has(ext) ? "video" : ext === "pdf" ? "pdf" : "binary";
+  if (node.previewMode === "binary") return byExt;
+  if (MODE_KIND[node.previewMode]) return MODE_KIND[node.previewMode];
   if (EXT_MD.has(ext)) return "markdown";
   if (EXT_IMG.has(ext)) return "image";
-  if (EXT_AUDIO.has(ext)) return "audio";
-  if (EXT_VIDEO.has(ext)) return "video";
-  if (ext === "pdf") return "pdf";
+  if (EXT_AUDIO.has(ext) || EXT_VIDEO.has(ext) || EXT_BINARY.has(ext)) return byExt;
   if (EXT_HTML.has(ext)) return "html";
   if (EXT_JSON.has(ext)) return "json";
   return "text";
+}
+
+/** The `<title>` of an HTML page, else "". */
+export function htmlTitle(text) {
+  const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(String(text ?? ""));
+  return m ? m[1].replace(/\s+/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").trim() : "";
+}
+
+/** "812 B", "4.2 KB", "1.3 MB". */
+export function humanBytes(n) {
+  const b = Number(n) || 0;
+  return b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`;
 }
 
 /** Whether a node can be sent to `plannotator annotate` (markdown, text/code/json, html, or URL). */
@@ -103,8 +123,7 @@ export function canAnnotateNode(node) {
   if (!node.path) return false;
   const ext = extOf(node.path || node.name);
   if (EXT_IMG.has(ext) || EXT_AUDIO.has(ext) || EXT_VIDEO.has(ext) || EXT_BINARY.has(ext)) return false;
-  const kind = previewKind(node);
-  return kind === "markdown" || kind === "text" || kind === "json" || kind === "html";
+  return isTextKind(previewKind(node));
 }
 
 /** Extract loopback Plannotator URL from CLI stderr output. */
@@ -337,6 +356,39 @@ export function leafRows(rows) {
   return (rows ?? []).filter((r) => !r.isFolder);
 }
 
+const KIND_GROUP = { image: "image", video: "video", audio: "audio", pdf: "pdf", html: "html", markdown: "document", json: "document", text: "document" };
+
+/** A file's preview category for Prev/Next: image, video, audio, pdf, html, document (markdown, text, code) or other. */
+export function previewGroupOf(node) {
+  if (!node || node.kind === "folder") return "other";
+  return KIND_GROUP[previewKind(node)] ?? "other";
+}
+
+/**
+ * The preview's Prev/Next list: visible, existing files in `rows` that share the opened file's preview group, in row order,
+ * each id once. `index` is -1 when the opened file isn't among them; there is no wrap at either end.
+ * @param {Row[]} rows
+ * @param {string | null} currentId
+ */
+export function previewSequence(rows, currentId) {
+  const none = { items: [], index: -1, total: 0, prev: null, next: null };
+  if (!currentId) return none;
+  const cur = (rows ?? []).find((r) => r.id === currentId && !r.isFolder);
+  if (!cur) return none;
+  const group = previewGroupOf(cur.node);
+  const seen = new Set();
+  const items = [];
+  for (const r of rows ?? []) {
+    if (r.isFolder || r.node.kind === "folder" || r.node.exists === false || seen.has(r.id)) continue;
+    if (previewGroupOf(r.node) !== group) continue;
+    seen.add(r.id);
+    items.push(r.node);
+  }
+  const index = items.findIndex((n) => n.id === currentId);
+  if (index < 0) return { ...none, items, total: items.length };
+  return { items, index, total: items.length, prev: items[index - 1] ?? null, next: items[index + 1] ?? null };
+}
+
 /** Initial browser state. */
 export function initialState(openIds = []) {
   return {
@@ -357,8 +409,8 @@ export function keyIntent(key, row, { inPreview = false, extraKeys = null } = {}
   if (!key) return null;
   if (inPreview) {
     if (key === "escape" || key === "backspace") return { type: "close-preview" };
-    if (key === "[") return { type: "step", d: -1 };
-    if (key === "]") return { type: "step", d: 1 };
+    if (key === "[" || key === "left" || key === "ArrowLeft") return { type: "step", d: -1 };
+    if (key === "]" || key === "right" || key === "ArrowRight") return { type: "step", d: 1 };
     if (key === "s") return { type: "source" };
     if (key === "f" || key === "enter") return { type: "expand" };
     if (key === "a") return { type: "action", id: "annotate" };
@@ -477,13 +529,9 @@ export function reduce(state, intent, rows) {
     }
     case "step": {
       if (!state.preview) return state;
-      const files = leafRows(list);
-      if (!files.length) return state;
-      const curFileIdx = files.findIndex((r) => r.id === state.preview.id);
-      const nextFileIdx = curFileIdx < 0
-        ? 0
-        : (curFileIdx + intent.d + files.length) % files.length;
-      const next = files[nextFileIdx];
+      const nav = previewSequence(list, state.preview.id);
+      const next = intent.d < 0 ? nav.prev : nav.next;
+      if (!next) return state;
       return {
         ...state,
         sel: next.id,
