@@ -630,7 +630,7 @@ const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
 const CACHE = "cache/mentions";
 // A remote file's local copy (for Quick Look, sips, the image view and Open in app) reads at most this much.
 const REMOTE_COPY_MAX = 8 * 1024 * 1024;
-const freshUI = () => ({ view: "turn", q: "", category: "all", opened: {}, sel: null, selFile: null });
+const freshUI = () => ({ view: "artifacts", q: "", category: "all", opened: {}, sel: null, selFile: null });
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
 const label = (s) => div().min_w(0).truncate().child(s);

@@ -289,6 +289,36 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.ui.view, "files");
   });
 
+  await check("a fresh terminal opens on the Artifacts tab and caches its cards on first show", async () => {
+    const { mod, launched } = make();
+    const { cx, tasks } = makeCx();
+    mod.init({}, cx);
+    assert.equal(mod.ui.view, "artifacts", "freshUI defaults to Artifacts");
+    assert.equal(model.buildView({ turns: [], entries: [] }).view, "artifacts", "buildView defaults to Artifacts");
+    const now = Date.UTC(2026, 11, 14, 15, 0, 0);
+    const cwd = "/Users/u/dev/app";
+    const data = {
+      cwd, home: "/Users/u", now,
+      roots: { wt: { label: "app", tag: "workspace" } },
+      turns: [{ id: "t1", ts: now - 60000, time: "14:59", label: "work", full: "work" }],
+      entries: [{ fk: `${cwd}/notes.md`, path: `${cwd}/notes.md`, name: "notes.md", dir: "", root: "wt", kind: "M", isUrl: false, img: false, ts: now - 1000, turn: "t1", line: 1 }],
+    };
+    let cachedViews = 0;
+    const cache = mod.cacheArtifacts.bind(mod);
+    mod.cacheArtifacts = (v, c) => { cachedViews++; assert.equal(v.view, "artifacts"); return cache(v, c); };
+    mod.show("t1", { session: { key: "s1", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    assert.equal(mod.view().view, "artifacts");
+    assert.ok(cachedViews >= 1, "cacheArtifacts runs on the first show");
+    assert.ok(launched.some((l) => l.command === "sh" && l.args.includes(`${cwd}/notes.md`)), "first show reads the card excerpt");
+    // A new session in the same panel keeps the tab the user picked; switching still works by key.
+    mod.setView("turn", cx);
+    mod.show("t1", { session: { key: "s2", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
+    assert.equal(mod.ui.view, "turn", "a session change keeps the chosen tab");
+    mod.setView("artifacts", cx);
+    assert.equal(mod.ui.view, "artifacts");
+  });
+
   await check("Files view FileBrowser runs Neovim (e), Default app (o), Copy path (y), external URL open, filter clear + Esc to terminal", async () => {
     const { mod, calls, launched } = make();
     const { cx, tasks, clipboard } = makeCx();
@@ -320,7 +350,8 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.browser.key("y", cx), true);
     for (let i = 0; i < tasks.length; i++) await tasks[i];
     assert.deepEqual(calls[0], ["pane.split", { direction: "right", pane: "p-agent", argv: ["nvim", "+7", "--", `${cwd}/app.js`] }]);
-    assert.deepEqual(launched[0], { command: "/usr/bin/open", args: ["--", `${cwd}/app.js`] });
+    // A fresh terminal opens on Artifacts, so its excerpt reads (sh -c head) come before the Default app launch.
+    assert.deepEqual(launched.find((l) => l.command === "/usr/bin/open"), { command: "/usr/bin/open", args: ["--", `${cwd}/app.js`] });
     assert.deepEqual(clipboard, [`${cwd}/app.js`]);
 
     // External sign-in URL in Links opens externally and never stays stuck in preview.
