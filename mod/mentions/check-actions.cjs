@@ -276,23 +276,51 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     mod.closePreview(cx);
     assert.equal(mod.browser.isPreviewOpen(), false);
 
-    // 1/2/3 switches views cleanly from Files, Turns, and Artifacts without touching `a`.
-    assert.equal(mod.browser.key("3", cx), true, "3 switches to Artifacts from Files");
+    // Header view switcher puts Artifacts first (1), Turns second (2), Files third (3).
+    const collectIds = (node, out = []) => {
+      if (!node || typeof node !== "object") return out;
+      if (node.ops?.id && /^m-btn-(artifacts|turn|files)$/.test(node.ops.id)) {
+        out.push({ id: node.ops.id, label: node.ops.accessibility_label, text: texts(node).join("") });
+      }
+      for (const c of node.kids ?? []) collectIds(c, out);
+      return out;
+    };
+    assert.deepEqual(collectIds(rendered), [
+      { id: "m-btn-artifacts", label: "Artifacts (1)", text: "Artifacts" },
+      { id: "m-btn-turn", label: "Turns (2)", text: "Turns" },
+      { id: "m-btn-files", label: "Files (3)", text: "Files" },
+    ], "header switcher order is Artifacts (1), Turns (2), Files (3)");
+
+    // 1/2/3 (plus t/f/r) switch views cleanly from Files, Turns, and Artifacts without colliding with `a` (Annotate).
+    assert.equal(mod.browser.key("1", cx), true, "1 switches to Artifacts from Files");
     assert.equal(mod.ui.view, "artifacts");
-    assert.equal(mod.key("1", cx), true, "1 switches to Turns");
+    assert.equal(mod.key("2", cx), true, "2 switches to Turns");
     assert.equal(mod.ui.view, "turn");
     // In Turns view, pressing `a` on an image row does NOT switch to Artifacts.
     mod.ui = { ...mod.ui, opened: { t1: true }, sel: `t1|${cwd}/shot.png` };
     assert.equal(mod.key("a", cx), false, "a on image in Turns does not switch views");
     assert.equal(mod.ui.view, "turn");
-    assert.equal(mod.key("2", cx), true, "2 switches back to Files");
+    assert.equal(mod.key("3", cx), true, "3 switches back to Files");
+    assert.equal(mod.ui.view, "files");
+    assert.equal(mod.browser.key("t", cx), true, "t switches to Turns from Files");
+    assert.equal(mod.ui.view, "turn");
+    assert.equal(mod.key("r", cx), true, "r switches to Files");
+    assert.equal(mod.ui.view, "files");
+    assert.equal(mod.browser.key("r", cx), true, "r works in Files browser handler too");
+    assert.equal(mod.ui.view, "files");
+    assert.equal(mod.browser.key("f", cx), true, "f stays Files in browser handler");
+    assert.equal(mod.ui.view, "files");
+    assert.equal(mod.browser.key("2", cx), true, "2 switches to Turns from Files");
+    assert.equal(mod.ui.view, "turn");
+    assert.equal(mod.key("f", cx), true, "f switches to Files from Turns");
     assert.equal(mod.ui.view, "files");
   });
 
-  await check("a fresh terminal opens on the Artifacts tab and caches its cards on first show", async () => {
+  await check("a fresh terminal opens on the Artifacts tab, refreshes keep the chosen tab, and switching sessions resets to Artifacts", async () => {
     const { mod, launched } = make();
     const { cx, tasks } = makeCx();
     mod.init({}, cx);
+    tasks.length = 0; // ignore init's background nextCommand() loop
     assert.equal(mod.ui.view, "artifacts", "freshUI defaults to Artifacts");
     assert.equal(model.buildView({ turns: [], entries: [] }).view, "artifacts", "buildView defaults to Artifacts");
     const now = Date.UTC(2026, 11, 14, 15, 0, 0);
@@ -311,12 +339,19 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.view().view, "artifacts");
     assert.ok(cachedViews >= 1, "cacheArtifacts runs on the first show");
     assert.ok(launched.some((l) => l.command === "sh" && l.args.includes(`${cwd}/notes.md`)), "first show reads the card excerpt");
-    // A new session in the same panel keeps the tab the user picked; switching still works by key.
+    // Refreshing the same session keeps the tab the user picked.
     mod.setView("turn", cx);
-    mod.show("t1", { session: { key: "s2", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
-    assert.equal(mod.ui.view, "turn", "a session change keeps the chosen tab");
-    mod.setView("artifacts", cx);
-    assert.equal(mod.ui.view, "artifacts");
+    mod.setFilter("notes", cx);
+    mod.show("t1", { session: { key: "s1", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
+    assert.equal(mod.ui.view, "turn", "same-session refresh keeps the chosen tab");
+    assert.equal(mod.ui.q, "notes", "same-session refresh keeps the filter");
+    // Switching to a different terminal/session resets to freshUI() (Artifacts) instead of carrying over Turns/Files.
+    mod.show("t2", { session: { key: "s2", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
+    assert.equal(mod.ui.view, "artifacts", "different terminal/session starts on Artifacts");
+    assert.equal(mod.ui.q, "", "different terminal/session clears the filter");
+    mod.setView("files", cx);
+    mod.show("t3", { session: { key: "s3", agent: "pi", title: "Pi", cwd }, data, time: "14:59" }, cx);
+    assert.equal(mod.ui.view, "artifacts", "switching from Files to another terminal resets to Artifacts");
   });
 
   await check("Files view FileBrowser runs Neovim (e), Default app (o), Copy path (y), external URL open, filter clear + Esc to terminal", async () => {
@@ -361,7 +396,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.browser.selectedNode()?.url, "https://github.com/o/r");
     assert.equal(mod.browser.key("enter", cx), true);
     assert.equal(mod.browser.isPreviewOpen(), false, "external URL does not stay in preview");
-    assert.deepEqual(launched[1], { command: "/usr/bin/open", args: ["https://github.com/o/r"] });
+    assert.deepEqual(launched.at(-1), { command: "/usr/bin/open", args: ["https://github.com/o/r"] });
 
     // Esc clears filter first, then returns to tracked terminal pane.
     mod.browser.state = { ...mod.browser.state, query: "app" };

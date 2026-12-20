@@ -952,9 +952,9 @@ export default class Mentions extends View {
           if (this.previewState?.kind === "plannotator" && k === "a") return true;
           return false;
         }
-        if (k === "1" || k === "t") { this.setView("turn", cx); return true; }
-        if (k === "2" || k === "f") { this.setView("files", cx); return true; }
-        if (k === "3") { this.setView("artifacts", cx); return true; }
+        if (k === "1") { this.setView("artifacts", cx); return true; }
+        if (k === "2" || k === "t") { this.setView("turn", cx); return true; }
+        if (k === "3" || k === "f" || k === "r") { this.setView("files", cx); return true; }
         return false;
       },
       onEscape: () => this.back(),
@@ -1153,7 +1153,12 @@ export default class Mentions extends View {
   // A session read (or its cached copy) becomes the view's state; a different session starts a fresh UI.
   show(terminal, { session, data, time }, cx) {
     if (this.state.key !== session.key) {
-      this.ui = { ...freshUI(), view: this.ui.view, q: this.ui.q, category: this.ui.category };
+      this.ui = freshUI();
+      this.filterInput?.set_value("");
+      if (this.browser) {
+        this.browser.filterInput?.set_value("");
+        this.browser.state = { ...this.browser.state, query: "" };
+      }
       this.browser?.closePreview(cx);
       this.browserPause();
       this.releasePreviewState();
@@ -2271,9 +2276,9 @@ export default class Mentions extends View {
     }
     if (key === "/") { this.filterInput.focus(); return true; }
     if (key === "escape") { this.back(); return true; }
-    if (key === "1" || key === "t") { this.setView("turn", cx); return true; }
-    if (key === "2" || key === "f" || key === "r") { this.setView("files", cx); return true; }
-    if (key === "3") { this.setView("artifacts", cx); return true; }
+    if (key === "1") { this.setView("artifacts", cx); return true; }
+    if (key === "2" || key === "t") { this.setView("turn", cx); return true; }
+    if (key === "3" || key === "f" || key === "r") { this.setView("files", cx); return true; }
     const v = this.view(), move = stepKey(key, v.rows, v.selId, this.ui.opened, Boolean(this.ui.q.trim()));
     if (!move) return this.act(key, v.cur, cx);
     if (move.toggle) this.toggle(move.toggle, cx);
@@ -2320,7 +2325,7 @@ export default class Mentions extends View {
     const tipText = this.last ? [title, agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : "", countText].filter(Boolean).join(" · ") : "";
     const iconEl = this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
     const switcher = h_flex().flex_none().items_center().gap(2).p(2).rounded(6).bg(alpha(t.foreground, "0a"))
-      .children([["turn", "Turns", "1"], ["files", "Files", "2"], ["artifacts", "Artifacts", "3"]].map(([view, name, k]) => {
+      .children([["artifacts", "Artifacts", "1"], ["turn", "Turns", "2"], ["files", "Files", "3"]].map(([view, name, k]) => {
         const active = v.view === view;
         return h_flex().id(`m-btn-${view}`).h(20).px(7).flex_none().items_center().rounded(4)
           .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(`${name} (${k})`).tooltip(`${name} (${k})`)
