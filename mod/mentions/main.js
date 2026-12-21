@@ -8,7 +8,7 @@ import net from "net";
 import { slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { FileBrowser } from "./fb/fb-view.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildView, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, previewSequence, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, previewSequence, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -656,6 +656,22 @@ const programIcon = (p, size, color) => {
 const THUMB_BOX_H = 112;
 // Card-face line metrics: text size and a fixed line height, in px.
 const DOC_LINE = { h1: { size: 11, lh: 15 }, h2: { size: 9, lh: 13 }, li: { size: 8, lh: 12 }, p: { size: 8, lh: 12 } };
+// The Artifacts grid builds this many rows of cards at first, and grows by as many when scrolled near its end.
+const ART_PAGE_ROWS = 12;
+// Card pictures shared by every view and kept across restarts, named by what they show (see lookupThumbs).
+const THUMBS = "cache/mentions/thumbs";
+// $1 the cache folder, then kind path pairs. One line per pair: "hit|miss<TAB>name", or "miss<TAB>" when it is gone.
+const THUMB_LOOKUP = `# THUMB_LOOKUP
+d=$1; shift; mkdir -p "$d" || exit 1
+while [ $# -ge 2 ]; do
+  k=$1; p=$2; shift 2
+  m=$(stat -f '%m-%z' "$p" 2>/dev/null) || { printf 'miss\\t\\n'; continue; }
+  n=$(printf '%s|%s|%s' "$k" "$p" "$m" | md5 -q).png
+  if [ -s "$d/$n" ]; then touch "$d/$n"; printf 'hit\\t%s\\n' "$n"; else printf 'miss\\t%s\\n' "$n"; fi
+done`;
+// Size path pairs: each readable file's first bytes after a \\036<index>\\037 mark.
+const READ_HEADS = `# EXCERPTS
+i=0; while [ $# -ge 2 ]; do [ -r "$2" ] && [ -f "$2" ] && { printf '\\036%s\\037' "$i"; head -c "$1" "$2" 2>/dev/null; }; i=$((i+1)); shift 2; done; true`;
 const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|tsv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org)$/i;
 
 function makeReadonlyEditor(name, text, t) {
@@ -802,6 +818,8 @@ export default class Mentions extends View {
     this.listFocus = cx.focus_handle();
     this.browserFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
+    this.artScroll = ScrollHandle.new();
+    this.artRows = ART_PAGE_ROWS;
     this.filterInput = InputState.new({ placeholder: "Filter files and links…" });
     this.dialogInput = InputState.new({ placeholder: "" });
     this.dialogInput.on("submit", () => this.answerBrowserDialog(true));
@@ -817,6 +835,10 @@ export default class Mentions extends View {
       adapter: this.fileBrowserAdapter(),
     }, cx);
     if (checking()) return;
+    // Bound the shared caches: card pictures nobody looked up for 30 days, and QuickLook scratch folders a crashed
+    // view left behind. Per-view files stay: a live view may still draw them, and close() removes its own.
+    sh('d="$1"; [ -d "$d" ] || exit 0; find "$d/thumbs" -type f -name "*.png" -mtime +30 -delete 2>/dev/null; find "$d" -maxdepth 1 -type d -name "*-ql" -mtime +1 -exec rm -rf {} + 2>/dev/null; true',
+      [`${appHome()}/${CACHE}`]).catch(() => null);
     try { cx.bind_keys(BROWSER_CLAIMED.map((k) => ({ keystroke: k, action: `mentions-browser::${k}`, context: BROWSER_CTX }))); } catch { /* ignore */ }
     if (p?.overlay) cx.timer.after(0, () => this.activeFocus()?.focus());
     else watchPanelFocus(this, "mentions", cx, () => this.activeFocus());
@@ -1103,6 +1125,7 @@ export default class Mentions extends View {
     try { this.listFocus?.release(); } catch { /* ignore */ }
     try { this.browserFocus?.release(); } catch { /* ignore */ }
     try { this.scroll?.release(); } catch { /* ignore */ }
+    try { this.artScroll?.release(); } catch { /* ignore */ }
     try { this.filterInput?.release(); } catch { /* ignore */ }
     try { this.dialogInput?.release(); } catch { /* ignore */ }
     try { this.domainInput?.release(); } catch { /* ignore */ }
@@ -1154,6 +1177,7 @@ export default class Mentions extends View {
   show(terminal, { session, data, time }, cx) {
     if (this.state.key !== session.key) {
       this.ui = freshUI();
+      this.artRows = ART_PAGE_ROWS;
       this.filterInput?.set_value("");
       if (this.browser) {
         this.browser.filterInput?.set_value("");
@@ -1183,16 +1207,50 @@ export default class Mentions extends View {
     this.sync(cx);
   }
 
-  view() { return buildView(this.state.data ?? EMPTY, this.ui); }
+  // The rows on screen, derived from the session data and the UI state. Both are replaced, never changed in place, so
+  // one build serves every render, key and hover until either is replaced (a frame used to rebuild it 1-3 times).
+  // Two levels: the rows (rebuilt when the data, view, filter, category or folds change) and the selection in them
+  // (a key press or a click only re-selects).
+  view() {
+    const data = this.state.data ?? EMPTY, ui = this.ui, m = this.viewMemo;
+    if (m && m.data === data && m.ui === ui) return m.v;
+    const r = this.rowsMemo;
+    const base = r && r.data === data && r.view === ui.view && r.q === ui.q && r.category === ui.category && r.opened === ui.opened
+      ? r.base : buildRows(data, ui);
+    if (base !== r?.base) this.rowsMemo = { data, view: ui.view, q: ui.q, category: ui.category, opened: ui.opened, base };
+    const v = selectIn(base, data, ui);
+    this.viewMemo = { data, ui, v };
+    return v;
+  }
 
   sync(cx, reveal = false) {
     const v = this.view();
-    this.ui = { ...this.ui, sel: v.selId, selFile: v.selFile };
-    this.browser?.setRoots(buildFileBrowserRoots(this.state.data), cx);
-    if (reveal && v.selId && v.view === "turn") this.scroll.scroll_to_item(listItems(v.rows).findIndex(rs => rs.some(r => r.id === v.selId)));
+    if (this.ui.sel !== v.selId || this.ui.selFile !== v.selFile) {
+      this.ui = { ...this.ui, sel: v.selId, selFile: v.selFile };
+      this.viewMemo = { ...this.viewMemo, ui: this.ui }; // the same view: the selection only names what it chose
+    }
+    this.syncBrowserRoots(cx);
+    if (reveal && v.selId) this.revealSelection(v);
     this.cacheImages(v, cx);
     if (v.view === "artifacts") this.cacheArtifacts(v, cx);
     cx.notify();
+  }
+
+  // Bring the selected row into view (the Turns list; the Artifacts grid scrolls itself).
+  revealSelection(v) {
+    if (v.view === "turn") this.scroll.scroll_to_item(listItems(v.rows).findIndex(rs => rs.some(r => r.id === v.selId)));
+  }
+
+  // The Files tab's tree, rebuilt only when the session data changed and only while that tab shows: a poll on the
+  // Artifacts or Turns tab used to rebuild (and re-filter) the whole tree for a tab nobody was looking at.
+  syncBrowserRoots(cx) {
+    if (!this.browser) return;
+    const data = this.state.data;
+    if (this.ui.view !== "files" && this.browser.roots.length) { this.browserRootsStale = true; return; }
+    if (!this.browserRootsStale && this.browserRootsData === data) return;
+    this.browserRootsData = data;
+    this.browserRootsStale = false;
+    this.browser.setRoots(buildFileBrowserRoots(data), cx);
   }
 
   async ensureCachedImage(filePath, name) {
@@ -1326,10 +1384,52 @@ export default class Mentions extends View {
     return res.code === 0 && res.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
   }
 
+  // The cards the grid draws now (its window), so thumbnails are made for what is on screen first, not all of them.
+  artWindow(v) {
+    if (!v.sections) return v.rows;
+    const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
+    let left = Math.max(this.artRows ?? ART_PAGE_ROWS, this.artRowsFor(v) + 2) * cols;
+    const out = [];
+    for (const sec of v.sections) {
+      if (left <= 0) break;
+      const take = sec.items.slice(0, Math.ceil(Math.min(sec.items.length, left) / cols) * cols);
+      out.push(...take);
+      left -= Math.ceil(take.length / cols) * cols;
+    }
+    return out;
+  }
+
+  // Look card pictures up in the shared thumbnail cache, named by the file's path, kind, mtime and size: a reopened
+  // view (or Herdr restarted) reuses them instead of running qlmanage/sips again. Returns Map key -> {hit, name}.
+  async lookupThumbs(rows) {
+    const out = new Map();
+    if (!rows.length) return out;
+    const dir = `${appHome()}/${THUMBS}`;
+    const res = await sh(THUMB_LOOKUP, [dir, ...rows.flatMap((r) => [r.previewKind, r.path])]).catch(() => null);
+    const lines = res?.code === 0 ? res.stdout.split("\n") : [];
+    rows.forEach((r, i) => {
+      const [state, name] = (lines[i] ?? "").split("\t");
+      if (name) out.set(r.path, { hit: state === "hit", name: `${THUMBS}/${name}`.slice(CACHE.length + 1) });
+    });
+    return out;
+  }
+
+  // Read the head of several text/HTML files in one shell: one process per batch, not one per card.
+  async readHeads(rows) {
+    const res = await sh(READ_HEADS, rows.flatMap((r) => [String(r.previewKind === "html" ? 8192 : 16384), r.path]), this.machine()).catch(() => null);
+    const out = new Map();
+    if (res?.code !== 0) return out;
+    for (const part of res.stdout.split("\x1e").slice(1)) {
+      const cut = part.indexOf("\x1f"), i = Number(part.slice(0, cut));
+      if (cut > 0 && rows[i]) out.set(rows[i].path, part.slice(cut + 1));
+    }
+    return out;
+  }
+
   cacheArtifacts(v, cx) {
     if (this.closed) return;
     const textTodo = [], qlTodo = [];
-    for (const r of v.rows) {
+    for (const r of this.artWindow(v)) {
       if (r.gone || (r.previewKind === "url" && this.isExternal(r))) continue;
       if (r.previewKind === "url" && /^https?:\/\//i.test(r.url ?? "") && !this.qlThumbs.has(r.url)) {
         if (qlTodo.length < 12) qlTodo.push(r);
@@ -1354,23 +1454,28 @@ export default class Mentions extends View {
       this.readingExcerpts = true;
       cx.spawn(async (cx) => {
         try {
+          const heads = [];
           for (const r of textTodo) {
             if (this.closed) break;
             if (r.previewKind === "pdf") {
               if (this.pdfPages.has(r.path)) continue;
               this.pdfPages.set(r.path, null); // tried once
               this.pdfPages.set(r.path, await this.readPdfPages(r.path).catch(() => null));
-            } else if (r.previewKind === "html") {
-              if (this.htmlTitles.has(r.path)) continue;
-              this.htmlTitles.set(r.path, ""); // tried once, even if the read fails
-              const res = await sh('head -c 8192 "$1" 2>/dev/null', [r.path], this.machine()).catch(() => null);
-              try { if (res?.code === 0) this.htmlTitles.set(r.path, extractHtmlTitle(res.stdout)); } catch { /* keep "" */ }
             } else {
-              if (this.excerpts.has(r.path)) continue;
-              this.excerpts.set(r.path, null); // tried once, even if the read fails
-              const res = await sh('head -c 16384 "$1" 2>/dev/null', [r.path], this.machine()).catch(() => null);
-              try { if (res?.code === 0) this.excerpts.set(r.path, textFace(r.name || r.path, res.stdout)); } catch { /* keep null */ }
+              const seen = r.previewKind === "html" ? this.htmlTitles : this.excerpts;
+              if (seen.has(r.path)) continue;
+              seen.set(r.path, r.previewKind === "html" ? "" : null); // tried once, even if the read fails
+              heads.push(r);
             }
+          }
+          const got = heads.length && !this.closed ? await this.readHeads(heads) : new Map();
+          for (const r of heads) {
+            const text = got.get(r.path);
+            if (text === undefined) continue;
+            try {
+              if (r.previewKind === "html") this.htmlTitles.set(r.path, extractHtmlTitle(text));
+              else this.excerpts.set(r.path, textFace(r.name || r.path, text));
+            } catch { /* keep the tried-once mark */ }
           }
           if (!this.closed) cx.notify();
         } finally {
@@ -1383,14 +1488,27 @@ export default class Mentions extends View {
       this.makingQl = true;
       cx.spawn(async (cx) => {
         try {
+          // Local files first ask the shared cache (one shell for the batch); hits draw at once, one notify for all.
+          const local = this.machine() ? [] : qlTodo.filter((r) => r.previewKind !== "url" && r.path && !this.qlThumbs.has(r.path));
+          const known = await this.lookupThumbs(local);
+          let hits = 0;
+          for (const [path, t] of known) if (t.hit) { this.qlThumbs.set(path, `${CACHE}/${t.name}`); hits++; }
+          if (hits && !this.closed) cx.notify();
           for (const r of qlTodo) {
             if (this.closed) break;
             const key = r.previewKind === "url" ? r.url : r.path;
             if (this.qlThumbs.has(key)) continue;
             this.qlThumbs.set(key, null); // tried once, even if making it fails
-            const rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url)
+            let rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url)
               : r.previewKind === "image" ? this.generateImageCover(r.path)
               : this.generateQuickLook(r.path, 960, true)).catch(() => null);
+            // Made under this view's name, then moved into the shared cache whole, so another view never draws half a crop.
+            const dest = known.get(r.path)?.name;
+            if (rel && dest) {
+              const dir = `${appHome()}/${CACHE}`;
+              const res = await sh('mkdir -p "$(dirname "$2")" && mv -f "$1" "$2" && printf ok', [`${appHome()}/${rel}`, `${dir}/${dest}`]).catch(() => null);
+              if (res?.stdout?.trim() === "ok") rel = `${CACHE}/${dest}`;
+            }
             this.qlThumbs.set(key, rel);
             if (!this.closed) cx.notify();
           }
@@ -2718,7 +2836,8 @@ export default class Mentions extends View {
   artifactsGrid(v, t) {
     const st = this.state;
     const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
-    const children = [];
+    const children = [], limit = Math.max(this.artRows ?? ART_PAGE_ROWS, this.artRowsFor(v) + 2);
+    let cardRows = 0, hidden = 0;
     if (v.empty) {
       const filtered = this.ui.q ? "No artifact matches that filter" : null;
       const info = !st.error && !filtered && st.data && v.category !== "all"
@@ -2727,6 +2846,7 @@ export default class Mentions extends View {
       children.push(emptyState(t, info));
     } else {
       (v.sections ?? []).forEach((sec, si) => {
+        if (cardRows >= limit) { hidden += sec.gone && sec.isClosed ? 0 : sec.items.length; return; }
         if (sec.gone) {
           const selected = v.selId === GONE.id;
           children.push(h_flex().id("m-art-gone").mt(si === 0 ? 4 : 12).mb(6).px(4).h(24).gap(6).items_center().rounded(5).cursor_pointer()
@@ -2742,6 +2862,8 @@ export default class Mentions extends View {
           if (sec.isClosed) return;
         } else children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
         for (let i = 0; i < sec.items.length; i += cols) {
+          if (cardRows >= limit) { hidden += sec.items.length - i; break; }
+          cardRows++;
           const slice = sec.items.slice(i, i + cols);
           children.push(h_flex().w_full().min_w(0).gap(8).mb(8).children(
             Array.from({ length: cols }, (_, j) => slice[j] ? this.artifactCard(slice[j], v, t) : div().flex_1().min_w(0))
@@ -2749,11 +2871,40 @@ export default class Mentions extends View {
         }
       });
     }
+    // Only a window of card rows is built: a long session used to build every card (3,800 elements for 305 artifacts)
+    // on every repaint, hover and key press. The window grows as the grid is scrolled or the selection walks past it.
+    if (hidden > 0) children.push(div().id("m-art-more").px(4).py(8).text_size(11).text_color(t.dim).text_center()
+      .child(`${hidden} more\u2026`));
     return v_flex().flex_1().min_h(0).w_full()
       .child(this.categoryBar(v, t))
-      .child(v_flex().id("m-art-grid").flex_1().min_h(0).w_full().px(10).py(4).overflow_y_scrollbar()
+      .child(v_flex().id("m-art-grid").flex_1().min_h(0).w_full().px(10).py(4).overflow_y_scrollbar().track_scroll(this.artScroll)
         .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
+        .on_scroll_wheel((_e, cx) => this.growArtWindow(cx))
         .children(children));
+  }
+
+  // Grow the grid's window by a page once the scroll comes within a screen of its end.
+  growArtWindow(cx) {
+    const h = this.artScroll;
+    if (!h?.offset) return;
+    const y = h.offset().y, view = h.viewport_size().height, all = h.content_size().height;
+    if (y + view * 2 < all) return;
+    this.artRows += ART_PAGE_ROWS;
+    this.moreArtifacts(cx); // pictures for the cards that just came into the window
+    cx.notify();
+  }
+
+  // Grid rows (of `cols` cards) the window must hold for the selected card to be drawn.
+  artRowsFor(v) {
+    if (v.view !== "artifacts" || !v.selId) return 0;
+    const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
+    let rows = 0;
+    for (const sec of v.sections ?? []) {
+      const at = sec.items.findIndex((r) => r.id === v.selId);
+      if (at >= 0) return rows + Math.floor(at / cols) + 1;
+      rows += Math.ceil(sec.items.length / cols);
+    }
+    return 0;
   }
 
   browserDialogBox(t) {

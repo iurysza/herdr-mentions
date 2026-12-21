@@ -20,7 +20,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, stepKey, baseName, editorLanguage };", c);
+    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -437,6 +437,52 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.qlThumbs.get("https://example.com/a"), "cache/web.png");
     assert.equal(made.length, 31, "each made once; a mailto link gets none");
     assert.equal(mod.htmlTitles.size, 30, "every page title read, past the 24 cap");
+  });
+
+  await check("a long Artifacts grid builds a window of cards, grows when scrolled, and holds the selected card", () => {
+    const { mod } = make();
+    const t = new Proxy({}, { get: () => "#808080" });
+    Object.assign(mod, { panelWidth: 420, artRows: 12, ui: { view: "artifacts", q: "", opened: {} }, state: { data: null }, externalDomains: [], excerpts: new Map(), htmlTitles: new Map(), qlThumbs: new Map(), pdfPages: new Map() });
+    const items = Array.from({ length: 300 }, (_, i) => ({ id: `a${i}`, name: `n${i}.md`, path: `/r/n${i}.md`, previewKind: "markdown", age: "1m" }));
+    const v = (selId) => ({ view: "artifacts", empty: false, rows: items, category: "all", counts: {}, selId, sections: [{ id: "today", label: "Today", items }] });
+    const ids = (node) => !node || typeof node !== "object" ? [] : [...(node.ops?.id ? [node.ops.id] : []), ...(node.kids || []).flatMap(ids)];
+    const cards = (tree) => ids(tree).filter((id) => /^m-art-a\d+$/.test(id));
+    assert.equal(cards(mod.artifactsGrid(v(null), t)).length, 24, "12 rows of 2 cards");
+    assert.ok(texts(mod.artifactsGrid(v(null), t)).includes("276 more\u2026"));
+    assert.ok(cards(mod.artifactsGrid(v("a201"), t)).includes("m-art-a201"), "the selected card is drawn");
+    assert.equal(mod.artWindow(v(null)).length, 24, "thumbnails are made for the window");
+    let notified = 0;
+    mod.artScroll = { offset: () => ({ y: 900 }), viewport_size: () => ({ height: 600 }), content_size: () => ({ height: 2000 }) };
+    mod.growArtWindow({ notify() { notified++; } });
+    assert.equal(mod.artRows, 24);
+    assert.equal(notified, 1);
+  });
+
+  await check("card text is read in one shell per batch, and pictures already in the shared cache are reused", async () => {
+    const lookups = [];
+    const { mod, launched } = make({ result: (cmd, args) => {
+      const sc = args?.[1] ?? "";
+      if (/# EXCERPTS/.test(sc)) return { code: 0, stdout: "\x1e0\x1f# One\n\x1e2\x1f# Three\n", stderr: "" };
+      if (/# THUMB_LOOKUP/.test(sc)) { lookups.push(plain(args.slice(3))); return { code: 0, stdout: "hit\tabc.png\nmiss\tdef.png\n", stderr: "" }; }
+      return { code: 0, stdout: "ok", stderr: "" };
+    } });
+    Object.assign(mod, { qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), pdfPages: new Map(), closed: false, cacheId: "c", cacheSerial: 0, state: {} });
+    const md = ["one", "two", "three"].map((n) => ({ path: `/r/${n}.md`, name: `${n}.md`, previewKind: "markdown" }));
+    const pics = [{ path: "/r/a.png", previewKind: "image" }, { path: "/r/b.png", previewKind: "image" }];
+    mod.view = () => ({ view: "artifacts", rows: [...md, ...pics] });
+    const made = [];
+    mod.generateImageCover = async (p) => { made.push(p); return `cache/mentions/c-cover-1.png`; };
+    const tasks = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    mod.cacheArtifacts(mod.view(), cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    assert.equal(launched.filter((c) => /# EXCERPTS/.test(c.args?.[1] ?? "")).length, 1, "one read for three cards");
+    assert.ok(mod.excerpts.get("/r/one.md") && mod.excerpts.get("/r/three.md"));
+    assert.equal(mod.excerpts.get("/r/two.md"), null, "an unreadable file keeps its tried-once mark");
+    assert.deepEqual(lookups, [["/app/cache/mentions/thumbs", "image", "/r/a.png", "image", "/r/b.png"]]);
+    assert.equal(mod.qlThumbs.get("/r/a.png"), "cache/mentions/thumbs/abc.png", "a hit is drawn without making it");
+    assert.deepEqual(made, ["/r/b.png"], "only the miss is made");
+    assert.equal(mod.qlThumbs.get("/r/b.png"), "cache/mentions/thumbs/def.png", "and stored under its shared name");
   });
 
   await check("cards fill their box: pictures are cropped to the card shape and laid over it like object-fit cover", async () => {

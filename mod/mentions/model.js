@@ -1288,7 +1288,22 @@ function buildFileRoots(items, { cwd, home, roots, newest }) {
 // matching groups/folders); `category` filters Artifacts ("all" | "images" | "videos" | "pages" | "documents" | "other");
 // `opened[id]` expands a group or folder; `sel` (a row id) is kept while visible, else `selFile` (a file key) is found
 // again after a view switch, else the first file, else the first header.
-export function buildView(data, { view = "artifacts", q = "", category = "all", opened = {}, sel = null, selFile = null } = {}) {
+export function buildView(data, ui = {}) {
+  return selectIn(buildRows(data, ui), data, ui);
+}
+
+// The selection inside rows `buildRows` made: `sel` while visible, else `selFile`, else the first file, else the first header.
+// Cheap, so a key press or a click re-selects without building the rows again.
+export function selectIn(base, data, { sel = null, selFile = null } = {}) {
+  const rows = base.rows;
+  let cur = rows.find((r) => r.id === sel);
+  if (!cur && selFile) cur = rows.find((r) => r.fk === selFile);
+  if (!cur) cur = rows.find((r) => !r.isHeader) ?? rows[0];
+  return { ...base, selId: cur ? cur.id : null, selFile: cur && !cur.isHeader ? cur.fk : selFile, cur: cur ?? null, detail: detailOf(cur, data) };
+}
+
+// What a screen lists, before any selection: it depends only on the data and `view`, `q`, `category` and `opened`.
+export function buildRows(data, { view = "artifacts", q = "", category = "all", opened = {} } = {}) {
   const mode = view === "root" ? "files" : view;
   const needle = q.trim().toLowerCase(), filtering = needle.length > 0, roots = data.roots, now = data.now;
   const byTime = [...data.entries].sort((a, b) => b.ts - a.ts);
@@ -1416,10 +1431,7 @@ export function buildView(data, { view = "artifacts", q = "", category = "all", 
     putGone(gone);
   }
 
-  let cur = rows.find((r) => r.id === sel);
-  if (!cur && selFile) cur = rows.find((r) => r.fk === selFile);
-  if (!cur) cur = rows.find((r) => !r.isHeader) ?? rows[0];
-  return { view: mode, rows, sections, counts, category: mode === "artifacts" ? (ARTIFACT_CATEGORIES.some((c) => c.id === category) ? category : "all") : "all", count: Object.keys(total).length, empty: rows.length === 0, selId: cur ? cur.id : null, selFile: cur && !cur.isHeader ? cur.fk : selFile, cur: cur ?? null, detail: detailOf(cur, data) };
+  return { view: mode, rows, sections, counts, category: mode === "artifacts" ? (ARTIFACT_CATEGORIES.some((c) => c.id === category) ? category : "all") : "all", count: Object.keys(total).length, empty: rows.length === 0 };
 }
 
 export function buildArtifacts(data, opts = {}) {
