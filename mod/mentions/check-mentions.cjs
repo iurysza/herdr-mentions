@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const src = fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ");
 const ctx = vm.createContext({});
-vm.runInContext(src + "\nglobalThis.m = { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, previewSequence, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
-const { parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, previewSequence, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
+vm.runInContext(src + "\nglobalThis.m = { sanitizeUtf16, safeRange, safeSlice, parseJson, parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, KINDS, AGENTS, ARTIFACT_CATEGORIES, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, previewSequence, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult };", ctx);
+const { sanitizeUtf16, safeRange, safeSlice, parseJson, parseSession, buildView, buildArtifacts, buildFileBrowserRoots, stepKey, softPaths, keepExisting, hardPaths, markGone, classify, scan, labelOf, ageOf, resolvePath, pickRow, detectAgent, sessionTitle, extractFlag, piSessionDir, claudeProjectDir, cursorProjectDir, unwrapAgyArg, parseApplyPatchPaths, parseCursorTimestamp, sessionStartOf, compactLabel, artifactCategory, previewSequence, fileTypeLabel, previewKind, audioProgress, formatAudioTime, nextAudioRate, editorLanguage, timeBucket, extractHtmlTitle, plainInline, documentBlocks, tableRows, codeLanguage, textFace, pdfPageCount, coverPlan, coverRect, THUMB_W, THUMB_H, frontMatter, hostOf, externalDomains, opensExternally, linkCard, DEFAULT_EXTERNAL_DOMAINS, normalizeDomain, addDomain, removeDomain, resetDomains, withExternalDomains, shortPath, describeProblem, describePreviewProblem, splitAddress, remoteCachePath, canAnnotateInPlannotator, extractPlannotatorUrl, parsePlannotatorResult } = ctx.m;
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 let passed = 0;
@@ -1072,6 +1072,110 @@ check("buildFileBrowserRoots maps workspace, URLs, M/R/$ badges, ×N repeat coun
     assert.equal(lost.index, -1);
     assert.equal(lost.next, null);
     assert.equal(previewSequence(v.rows, null).total, 0);
+  });
+}
+
+// ---- no half emoji ever reaches Herdr (its string copy to UTF-8 throws on one) ----
+{
+  const CROWN = "👑", HI = "\uD83D", LO = "\uDC51", BAD = "\uFFFD";
+  const strings = (x) => typeof x === "string" ? [x] : x && typeof x === "object" ? Object.values(x).flatMap(strings) : [];
+  // encodeURIComponent throws on a lone surrogate, as Herdr's conversion does.
+  const wellFormed = (x, what) => { for (const s of strings(x)) assert.doesNotThrow(() => encodeURIComponent(s), `${what}: ${JSON.stringify(s)}`); };
+  // `make(text)` must stay well formed wherever a cut lands: the crown starts at every index around it.
+  const sweep = (what, max, make) => {
+    for (let pad = Math.max(0, max - 4); pad <= max + 2; pad++) wellFormed(make("x".repeat(pad) + CROWN + "tail ".repeat(60)), `${what}, crown at ${pad}`);
+  };
+
+  check("sanitizeUtf16: lone halves become U+FFFD, pairs and plain text stay", () => {
+    assert.equal(sanitizeUtf16(`a${HI}b`), `a${BAD}b`);
+    assert.equal(sanitizeUtf16(`a${LO}b`), `a${BAD}b`);
+    assert.equal(sanitizeUtf16(LO + HI), BAD + BAD, "halves in the wrong order");
+    assert.equal(sanitizeUtf16(HI + CROWN + LO), BAD + CROWN + BAD, "a pair between halves");
+    assert.equal(sanitizeUtf16(`né ${CROWN}👨‍👩‍👧`), `né ${CROWN}👨‍👩‍👧`);
+    assert.equal(sanitizeUtf16(null), "");
+    assert.equal(sanitizeUtf16(undefined), "");
+    assert.equal(sanitizeUtf16(12), "12");
+  });
+
+  check("safeSlice and safeRange never split a pair", () => {
+    const s = "x".repeat(119) + CROWN + "yz";
+    assert.equal(safeSlice(s, 119), "x".repeat(119));
+    assert.equal(safeSlice(s, 120), "x".repeat(119), "the crown straddles 119-120: left out whole");
+    assert.equal(safeSlice(s, 121), "x".repeat(119) + CROWN);
+    assert.equal(safeSlice(s, 999), s);
+    assert.equal(safeSlice(CROWN, 1), "");
+    assert.equal(safeSlice(CROWN, 0), "");
+    assert.equal(safeSlice(null, 5), "");
+    assert.equal(safeSlice(`ab${HI}cd`, 3), `ab${BAD}`, "a half already in the text");
+    assert.equal(safeRange(`a${CROWN}b`, 2, 4), "b", "a start inside the pair skips it");
+    assert.equal(safeRange(`a${CROWN}b`, 0, 2), "a");
+    assert.equal(safeRange(`a${CROWN}b`, 2, 2), "", "an empty range inside a pair");
+    assert.equal(safeRange(CROWN + CROWN, 1, 3), "");
+  });
+
+  check("parseJson: escaped halves are replaced, everything else reads as JSON.parse", () => {
+    assert.deepEqual(plain(parseJson('{"a":["\\ud83d",{"b":"x\\uDC51"}],"n":1,"z":null}')), { a: [BAD, { b: `x${BAD}` }], n: 1, z: null });
+    assert.equal(parseJson('"\\ud83d\\udc51"'), CROWN, "an escaped pair stays");
+    assert.deepEqual(plain(parseJson('{"a":1}')), { a: 1 });
+    assert.throws(() => parseJson('{"a":'));
+  });
+
+  check("textFace: code, table and page faces survive an emoji at the cut", () => {
+    const line = "x".repeat(119) + CROWN + " end";
+    assert.equal(textFace("a.js", line).lines[0], "x".repeat(119), "the reported crash: index 119 of a code line");
+    sweep("code line", 120, (s) => textFace("a.ts", s));
+    sweep("code line after tabs", 120, (s) => textFace("a.ts", "\t" + s.slice(2)));
+    sweep("csv cell", 23, (s) => textFace("a.csv", `h,"${s}"\n${s},1`));
+    sweep("tsv cell", 23, (s) => textFace("a.tsv", `h\t${s}`));
+    sweep("plain text line", 160, (s) => textFace("a.txt", s));
+    for (const [what, max, mark] of [["h1", 120, "# "], ["h2", 120, "## "], ["list item", 160, "- "], ["task", 160, "- [x] "], ["paragraph", 200, ""], ["quote", 200, "> "]]) {
+      sweep(what, max, (s) => textFace("a.md", mark + s));
+    }
+    sweep("front matter title", 120, (s) => textFace("a.md", `---\ntitle: ${s}\n---\n`));
+    sweep("front matter about", 200, (s) => textFace("a.md", `---\nname: n\ndescription: ${s}\n---\n`));
+    sweep("front matter value", 240, (s) => frontMatter(`---\ndescription: ${s}\n---\n`));
+    for (const half of [HI, LO]) for (const f of ["a.ts", "a.csv", "a.tsv", "a.txt", "a.md"]) wellFormed(textFace(f, `a${half}b`), `half in ${f}`);
+  });
+
+  check("titles, labels, snippets, paths, links and problems survive an emoji at the cut", () => {
+    sweep("html title", 80, (s) => extractHtmlTitle(`<title>${s}</title>`));
+    sweep("label", 47, (s) => labelOf(s));
+    sweep("full label", 239, (s) => labelOf(s, 240));
+    wellFormed(labelOf(`a${HI}b`), "short label with a half");
+    // The snippet runs from 60 characters before a mention to 100 after it.
+    for (let n = 55; n <= 63; n++) wellFormed(scan(`lead ${CROWN}${"x".repeat(n)} /tmp/a.png https://e.com/x`), `snippet start ${n}`);
+    for (let n = 95; n <= 103; n++) wellFormed(scan(`/tmp/a.png ${"x".repeat(n)}${CROWN} more`), `snippet end ${n}`);
+    for (let n = 0; n < 60; n++) wellFormed(shortPath(`/${"x".repeat(n)}${CROWN}${"y".repeat(59 - n)}`), `path crown at ${n}`);
+    wellFormed(shortPath(`/a${LO}`), "short path with a half");
+    sweep("commit", 7, (s) => linkCard(`https://github.com/o/r/commit/${encodeURIComponent(s)}`));
+    sweep("hc problem", 120, (s) => describeProblem(new Error(`hc get failed: ${s}`)));
+    sweep("read problem", 120, (s) => describeProblem(new Error(`Cannot read ${s}`)));
+    sweep("other problem", 160, (s) => describeProblem(new Error(s)));
+    for (const msg of [`Unsupported agent in t1 (${HI}).`, `No ${LO} session found for /a.`, `Session file not found: /a${HI}`]) wellFormed(describeProblem(msg), msg);
+  });
+
+  check("a session record with escaped halves gives well-formed rows", () => {
+    const rec = (role, content) => `{"type":"message","timestamp":"${at(1)}","message":{"role":"${role}","content":${content}}}`;
+    const raw = [
+      rec("user", '[{"type":"text","text":"hi \\ud83d there"}]'),
+      rec("assistant", '[{"type":"toolCall","name":"write","arguments":{"path":"/tmp/a\\udc51.md"}},{"type":"text","text":"[cap \\ud83d](https://e.com/x)"}]'),
+    ].join("\n");
+    const d = parseSession(raw, { cwd: CWD, home: HOME, now: NOW });
+    assert.equal(d.entries.length, 2);
+    wellFormed(d, "session");
+    // Values that are JSON inside JSON are parsed a second time.
+    assert.equal(unwrapAgyArg('"/tmp/\\ud83d.md"'), `/tmp/${BAD}.md`);
+    wellFormed(parsePlannotatorResult('{"decision":"annotated","message":"\\ud83d"}'), "Plannotator result");
+  });
+
+  // A cut by a fixed length is only fine on text that is known to be ASCII.
+  check("no bare fixed-length cuts creep back in", () => {
+    const ok = [/toISOString\(\)\.slice\(/, /seg\.slice\(0, 8\)/, /raw\.slice\(0, 40\)/, /m\[7\]\.slice\(0, 3\)/, /m\[1\]\.slice\(0, 2\)/, /hex\.slice\(0, 6\)/, /blocks\.slice\(0, 8\)/, /rows\.slice\(0, 6\)/, /lines\.slice\(0, 8\)/, /split\([^)]*\)\.slice\(0, 8\)/];
+    for (const f of ["model.js", "main.js"]) {
+      fs.readFileSync(path.join(__dirname, f), "utf8").split("\n").forEach((l, i) => {
+        if (/\.(?:slice|substring|substr)\(0, *(?:\d+|\w*[mM]ax\b)/.test(l)) assert.ok(ok.some((re) => re.test(l)), `${f}:${i + 1} use safeSlice: ${l.trim()}`);
+      });
+    }
   });
 }
 

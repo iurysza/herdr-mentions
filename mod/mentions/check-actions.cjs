@@ -20,7 +20,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage };", c);
+    + "\nglobalThis.m = { parseJson, safeSlice, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -523,6 +523,31 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     mod.pdfPages.set(pdf.path, 1);
     assert.equal(mod.cardTypeLabel(pdf), "PDF \u00b7 1 page");
     assert.ok(texts(mod.artifactThumb(pdf, t)).includes("1 page"));
+  });
+
+  await check("an emoji across index 119-120 of a code line draws: every string on the card converts to UTF-8", () => {
+    const { mod } = make();
+    Object.assign(mod, { qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), pdfPages: new Map(), panelWidth: 420 });
+    const t = new Proxy({}, { get: () => "#808080" });
+    const line = "x".repeat(119) + "\u{1F451} end";
+    for (const name of ["crown.js", "crown.md", "crown.csv", "crown.txt"]) {
+      const r = { path: `/r/${name}`, name, previewKind: "text", typeLabel: "File" };
+      mod.excerpts.set(r.path, model.textFace(name, line));
+      const drawn = texts(mod.artifactThumb(r, t));
+      assert.ok(drawn.some((s) => s.startsWith("xxx")), `${name} draws its text`);
+      for (const s of drawn) assert.doesNotThrow(() => encodeURIComponent(s), name); // throws on a lone surrogate, as Herdr does
+    }
+  });
+
+  await check("half an emoji escaped in a browser message never reaches the view", async () => {
+    const { mod } = make();
+    const got = [];
+    mod.onBrowserMsg = (m) => got.push(m);
+    const chunks = [new TextEncoder().encode('{"t":"nav","title":"page \\ud83d"}\n')];
+    const sock = { read: async () => chunks.shift() ?? null, close() {} };
+    mod.bSock = sock;
+    await mod.browserReadLoop(sock, { notify() {} });
+    assert.equal(got[0]?.title, "page \uFFFD");
   });
 
   await check("listed sign-in sites are never shot or previewed inline: Enter/click opens the system browser with literal argv", async () => {

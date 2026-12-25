@@ -8,7 +8,7 @@ import net from "net";
 import { slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { FileBrowser } from "./fb/fb-view.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseSession, pickRow, piSessionDir, previewKind, previewSequence, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -149,8 +149,8 @@ async function pickPiRoot(files, at, what, argv, dir, m) {
   const hay = argv.join("\n");
   for (const c of roots) {
     const g = await m.sh('grep -m1 \'"role":"user"\' "$1"', [`${dir}/${c.n}`]);
-    let um; try { um = JSON.parse(g.stdout).message; } catch { continue; }
-    const txt = (Array.isArray(um.content) ? um.content.map(x => x.text ?? "").join("") : String(um.content ?? "")).trim().slice(0, 80);
+    let um; try { um = parseJson(g.stdout).message; } catch { continue; }
+    const txt = safeSlice((Array.isArray(um.content) ? um.content.map(x => x.text ?? "").join("") : String(um.content ?? "")).trim(), 80);
     if (txt && hay.includes(txt)) return { ...c, how: `${what} ${c.d} ms + prompt match among ${roots.length}` };
   }
   return { ...roots[0], how: `${what} match (${roots[0].d} ms) AMBIGUOUS (${roots.length} candidates)` };
@@ -202,7 +202,7 @@ async function resolveClaude(argv, cwd, pid, m = machineHost(null, home())) {
     const s = await m.sh('cat "$1" 2>/dev/null', [`${claudeHome}/sessions/${pid}.json`]);
     if (s.code === 0 && s.stdout.trim()) {
       try {
-        const meta = JSON.parse(s.stdout);
+        const meta = parseJson(s.stdout);
         if (meta.sessionId) return findById(meta.sessionId, meta.cwd, "claude pid session", Number(meta.startedAt));
       } catch { /* fall through */ }
     }
@@ -331,7 +331,7 @@ async function resolveOpencode(argv, cwd, pid, m = machineHost(null, home())) {
 async function terminalInfo(terminal) {
   const r = await hc(["get", terminal, "--json"]); // the full address: hc routes jetson-nano/t101 to its machine
   if (r.code !== 0) throw new Error("hc get failed: " + r.stderr.trim());
-  return JSON.parse(r.stdout);
+  return parseJson(r.stdout);
 }
 
 // What decides which session a terminal holds. While none of it changes, a session resolved earlier still holds.
@@ -870,7 +870,7 @@ export default class Mentions extends View {
   async loadSettings() {
     try {
       const raw = await readTextFile(`${appHome()}/settings.json`);
-      this.externalDomains = externalDomains(raw ? JSON.parse(raw) : {});
+      this.externalDomains = externalDomains(raw ? parseJson(raw) : {});
     } catch { this.externalDomains = DEFAULT_EXTERNAL_DOMAINS.slice(); }
   }
 
@@ -1667,7 +1667,7 @@ export default class Mentions extends View {
         const res = await exec(node, [script, "--detach", "--app-home", appHome()], { timeout: 25000 });
         if (this.closed) return false;
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());
-        const info = JSON.parse(res.stdout.trim());
+        const info = parseJson(res.stdout.trim());
         return await connectWith(info.port, info.token);
       } catch (e) {
         if (!this.closed) {
@@ -1697,7 +1697,7 @@ export default class Mentions extends View {
           buf = buf.slice(i + 1);
           if (!line) continue;
           let m;
-          try { m = JSON.parse(line); } catch { continue; }
+          try { m = parseJson(line); } catch { continue; }
           if (m.t === "ping" || m.t === "hello") continue;
           any = true;
           if (m.t === "frame") newestFrame = m;
@@ -1859,7 +1859,7 @@ export default class Mentions extends View {
         const res = await exec(node, [script, "--detach", "--app-home", appHome()], { timeout: 15000 });
         if (this.closed) return false;
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());
-        const info = JSON.parse(res.stdout.trim());
+        const info = parseJson(res.stdout.trim());
         if (!info?.ok || !info.port || !info.token) throw new Error(info?.error || "Audio daemon did not start.");
         return await connectWith(info.port, info.token);
       } catch (e) {
@@ -1885,7 +1885,7 @@ export default class Mentions extends View {
           buf = buf.slice(i + 1);
           if (!line) continue;
           let m;
-          try { m = JSON.parse(line); } catch { continue; }
+          try { m = parseJson(line); } catch { continue; }
           if (m.t === "authed") continue;
           any = true;
           this.onAudioMsg(m);
@@ -2256,7 +2256,7 @@ export default class Mentions extends View {
         if (this.closed || this.previewSeq !== seq || this.previewState?.kind !== "plannotator") return;
         if (raw) {
           let st = null;
-          try { st = JSON.parse(raw); } catch { /* ignore */ }
+          try { st = parseJson(raw); } catch { /* ignore */ }
           if (st?.status === "done") {
             if (this.previewState?.plannotator) this.previewState.plannotator.stopped = true;
             sh('rm -f "$1"', [stateFile]).catch(() => {});

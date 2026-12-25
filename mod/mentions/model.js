@@ -4,6 +4,36 @@
 // runs it in plain Node. Keep it that way, and keep `export` to `export function` / `export const` (the check strips
 // them and runs the file as it is).
 
+// ---- text Herdr can take ----
+// Herdr copies every string to Rust as UTF-8, and half an emoji (a lone UTF-16 surrogate) makes that copy throw, which
+// blanks the whole view. A half comes from a cut by length or from a "\ud83d" escape in JSON, so text for the screen is
+// cut with safeSlice/safeRange and foreign JSON is read with parseJson, never with a bare .slice(0, n) or JSON.parse.
+
+// `s` with each lone surrogate replaced by U+FFFD; whole pairs stay.
+export function sanitizeUtf16(s) {
+  const text = String(s ?? "");
+  return /[\uD800-\uDFFF]/.test(text) ? text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (c) => (c.length === 2 ? c : "\uFFFD")) : text;
+}
+
+// text.slice(from, to) for from, to >= 0, leaving out a pair that either end would split.
+export function safeRange(s, from, to) {
+  const text = String(s ?? "");
+  const splits = (i) => i > 0 && i < text.length && /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(i - 1, i + 1));
+  return sanitizeUtf16(text.slice(splits(from) ? from + 1 : from, splits(to) ? to - 1 : to));
+}
+
+// The first `max` UTF-16 units of `s`, one fewer when the cut would split a pair.
+export const safeSlice = (s, max) => safeRange(s, 0, max);
+
+// JSON.parse whose string values never hold a lone surrogate. Only an escape can bring one in (the raw text came from
+// UTF-8), so other input takes the plain fast path.
+export function parseJson(raw) {
+  const text = String(raw);
+  return text.includes("\\ud") || text.includes("\\uD")
+    ? JSON.parse(text, (_key, v) => (typeof v === "string" ? sanitizeUtf16(v) : v))
+    : JSON.parse(text);
+}
+
 // Supported agents and display names.
 export const AGENTS = {
   pi: { id: "pi", label: "Pi" },
@@ -91,7 +121,7 @@ export const cursorProjectDir = (cwd, home) => `${home}/.cursor/projects/${cwd.r
 export function unwrapAgyArg(v) {
   if (typeof v !== "string") return v;
   if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("[") && v.endsWith("]")) || (v.startsWith("{") && v.endsWith("}")) || /^-?\d+(?:\.\d+)?$/.test(v)) {
-    try { return JSON.parse(v); } catch { /* fall back to raw */ }
+    try { return parseJson(v); } catch { /* fall back to raw */ }
   }
   return v;
 }
@@ -269,7 +299,7 @@ export function parsePlannotatorResult(stdout) {
   const trimmed = String(stdout ?? "").trim();
   if (!trimmed) return { shouldSend: false, decision: "dismissed", message: "" };
   try {
-    const parsed = JSON.parse(trimmed);
+    const parsed = parseJson(trimmed);
     if (parsed && typeof parsed === "object") {
       const decision = String(parsed.decision ?? "").toLowerCase();
       const message = String(parsed.message ?? parsed.feedback ?? "").trim();
@@ -327,18 +357,18 @@ export function remoteCachePath(cacheDir, viewId, machine, path, stamp = "") {
 
 // A path for one dim line: home as ~, then cut in the middle so both ends stay readable.
 export function shortPath(p, homeDir = "", max = 56) {
-  let s = String(p ?? "");
+  let s = sanitizeUtf16(p);
   const h = String(homeDir ?? "").replace(/\/+$/, "");
   if (h && (s === h || s.startsWith(h + "/"))) s = "~" + s.slice(h.length);
   if (s.length <= max || max < 8) return s;
   const tail = Math.ceil((max - 1) * 0.6), head = max - 1 - tail;
-  return s.slice(0, head) + "\u2026" + s.slice(s.length - tail);
+  return safeSlice(s, head) + "\u2026" + safeRange(s, s.length - tail, s.length);
 }
 
 // What a raw error means to a person: { tone: "wait" | "error", icon, title, help, detail }.
 // tone "wait" is a state that fixes itself (a session file not written yet): no error look, retried on the next sync.
 export function describeProblem(error, homeDir = "") {
-  const msg = String(error?.message ?? error ?? "").trim();
+  const msg = sanitizeUtf16(error?.message ?? error).trim();
   const pathIn = (s) => /(?:^|\s|:\s*)((?:\/|~\/)[^\s()]+)/.exec(s)?.[1] ?? "";
   const detail = (s) => shortPath(s, homeDir);
   let m;
@@ -361,12 +391,12 @@ export function describeProblem(error, homeDir = "") {
     return { tone: "error", icon: "search", title: `No ${m[1]} session found`, help: "Send the agent a message, then Mentions picks up its session.", detail: m[2] ? detail(m[2]) : "" };
   }
   if (/^hc get failed/i.test(msg)) {
-    return { tone: "error", icon: "app-window", title: "Can't reach this terminal", help: "It may have closed. Focus another agent.", detail: msg.replace(/^hc get failed:\s*/i, "").split("\n")[0].slice(0, 120) };
+    return { tone: "error", icon: "app-window", title: "Can't reach this terminal", help: "It may have closed. Focus another agent.", detail: safeSlice(msg.replace(/^hc get failed:\s*/i, "").split("\n")[0], 120) };
   }
   if (/^Cannot read/i.test(msg) || /permission denied|operation not permitted/i.test(msg)) {
-    return { tone: "error", icon: "file", title: "Can't read this session", help: "Mentions couldn't open the agent's session file.", detail: detail(pathIn(msg) || msg.split("\n")[0].slice(0, 120)) };
+    return { tone: "error", icon: "file", title: "Can't read this session", help: "Mentions couldn't open the agent's session file.", detail: detail(pathIn(msg) || safeSlice(msg.split("\n")[0], 120)) };
   }
-  return { tone: "error", icon: "file", title: "Something went wrong", help: "Mentions tries again on the next sync.", detail: detail(msg.split("\n")[0].slice(0, 160)) };
+  return { tone: "error", icon: "file", title: "Something went wrong", help: "Mentions tries again on the next sync.", detail: detail(safeSlice(msg.split("\n")[0], 160)) };
 }
 
 // A preview's problem: { icon, title, help, detail } for a file that is gone, too large, binary or unreadable.
@@ -486,7 +516,7 @@ export function linkCard(url) {
       if (segs[3] === "workflows" && segs[4]) return { ...card, kicker: "Workflow", title: slug, sub: segs[4] };
       return { ...card, kicker: "Actions", title: slug };
     }
-    if (kind === "commit" && id) return { ...card, kicker: "Commit", title: slug, sub: id.slice(0, 7) };
+    if (kind === "commit" && id) return { ...card, kicker: "Commit", title: slug, sub: safeSlice(id, 7) };
     if (kind === "releases") return { ...card, kicker: "Release", title: slug, sub: segs[3] === "tag" ? segs[4] ?? "" : "" };
     if ((kind === "blob" || kind === "tree") && id) return { ...card, kicker: kind === "blob" ? "File" : "Folder", title: segs.slice(4).join("/") || slug, sub: `${slug} @ ${id}` };
     if (kind === "compare") return { ...card, kicker: "Compare", title: slug, sub: segs.slice(3).join("/") };
@@ -580,7 +610,7 @@ export function frontMatter(text) {
       v = more.filter(Boolean).join(" ");
     }
     v = v.replace(/^(["'])(.*)\1$/, "$2").trim();
-    if (v) meta[m[1]] = v.slice(0, 240);
+    if (v) meta[m[1]] = safeSlice(v, 240);
   }
   return { meta, body };
 }
@@ -596,31 +626,31 @@ export function documentBlocks(text, markdown = true, max = 10) {
     const line = raw.trimEnd();
     if (markdown && /^\s*(```|~~~)/.test(line)) { fence = !fence; continue; }
     if (fence || line.trim() === "") continue;
-    if (!markdown) { blocks.push({ kind: "p", text: line.trim().slice(0, 160) }); continue; }
+    if (!markdown) { blocks.push({ kind: "p", text: safeSlice(line.trim(), 160) }); continue; }
     if (/^\s*\|/.test(line) || /^\s*[-*_=]{3,}\s*$/.test(line) || /^\s*<\/?[a-z!]/i.test(line)) continue;
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const t = plainInline(heading[2].replace(/\s#+\s*$/, ""));
-      if (t) blocks.push({ kind: heading[1].length === 1 && blocks.length === 0 ? "h1" : "h2", text: t.slice(0, 120) });
+      if (t) blocks.push({ kind: heading[1].length === 1 && blocks.length === 0 ? "h1" : "h2", text: safeSlice(t, 120) });
       continue;
     }
     const item = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
     if (item) {
       const task = /^\[([ xX])\]\s*(.*)$/.exec(item[1]);
       const t = plainInline(task ? task[2] : item[1]);
-      if (t) blocks.push(task ? { kind: "li", text: t.slice(0, 160), checked: task[1] !== " " } : { kind: "li", text: t.slice(0, 160) });
+      if (t) blocks.push(task ? { kind: "li", text: safeSlice(t, 160), checked: task[1] !== " " } : { kind: "li", text: safeSlice(t, 160) });
       continue;
     }
     const quote = /^\s*>\s?(.*)$/.exec(line);
     const t = plainInline(quote ? quote[1] : line);
-    if (t) blocks.push({ kind: "p", text: t.slice(0, 200) });
+    if (t) blocks.push({ kind: "p", text: safeSlice(t, 200) });
   }
   // Nothing but front matter (a SKILL.md cut short, say): its name and description stand in for the page.
   if (markdown && blocks.length === 0) {
     const name = fm.meta.title || fm.meta.name;
     const about = fm.meta.description || fm.meta.summary;
-    if (name) blocks.push({ kind: "h1", text: plainInline(name).slice(0, 120) });
-    if (about) blocks.push({ kind: "p", text: plainInline(about).slice(0, 200) });
+    if (name) blocks.push({ kind: "h1", text: safeSlice(plainInline(name), 120) });
+    if (about) blocks.push({ kind: "p", text: safeSlice(plainInline(about), 200) });
   }
   return blocks;
 }
@@ -648,7 +678,7 @@ export function tableRows(text, tab = false, rows = 6, cols = 4, cellMax = 24) {
       }
       cells.push(cell);
     }
-    out.push(cells.slice(0, cols).map((c) => { const s = c.trim(); return s.length > cellMax ? s.slice(0, cellMax - 1) + "…" : s; }));
+    out.push(cells.slice(0, cols).map((c) => { const s = c.trim(); return s.length > cellMax ? safeSlice(s, cellMax - 1) + "…" : sanitizeUtf16(s); }));
   }
   return out;
 }
@@ -674,7 +704,7 @@ export function textFace(name, text) {
   }
   const lang = codeLanguage(name);
   if (lang) {
-    const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).slice(0, 8).map((l) => l.replace(/\t/g, "  ").slice(0, 120));
+    const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).slice(0, 8).map((l) => safeSlice(l.replace(/\t/g, "  "), 120));
     while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
     return lines.length ? { kind: "code", lang, lines } : null;
   }
@@ -728,7 +758,7 @@ export function extractHtmlTitle(text) {
   if (typeof text !== "string") return "";
   const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text) || /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(text);
   if (!m) return "";
-  return m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return safeSlice(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(), 80);
 }
 const URL_RE = /https?:\/\/[^\s<>"'`)\]}]+/g;
 const PATH_RE = /(?:^|[\s"'`(=:])((?:~\/|\.{1,2}\/|\/)[\w.@+\-\/]+(?::\d+|#L\d+(?:-L?\d+)?)?|[\w.\-]+(?:\/[\w.\-@+]+)+\.\w+(?::\d+|#L\d+(?:-L?\d+)?)?)/g;
@@ -839,14 +869,14 @@ export function labelOf(text, max = LABEL_MAX) {
   const plain = text.replace(/<\/?[A-Za-z][^>\n]*>/g, " ");
   for (const line of plain.split("\n")) {
     const s = line.replace(/\s+/g, " ").trim();
-    if (s) return s.length > max ? s.slice(0, max - 1).trimEnd() + "…" : s;
+    if (s) return s.length > max ? safeSlice(s, max - 1).trimEnd() + "…" : sanitizeUtf16(s);
   }
   return "(no text)";
 }
 // A short stretch of `text` around a mention, on one line.
 export function around(text, at, len) {
   const from = Math.max(0, at - SNIPPET_BEFORE), to = Math.min(text.length, at + len + SNIPPET_AFTER);
-  return (from > 0 ? "…" : "") + text.slice(from, to).replace(/\s+/g, " ").trim() + (to < text.length ? "…" : "");
+  return (from > 0 ? "…" : "") + safeRange(text, from, to).replace(/\s+/g, " ").trim() + (to < text.length ? "…" : "");
 }
 // URLs and paths in free text: `{ url, caption? } | { path, line }`, each with its snippet. A path inside a URL is part of that URL.
 export function scan(text) {
@@ -972,7 +1002,7 @@ export function createParser({ cwd, home, now = 0, branch = null, keepTurns = 60
   const line = (raw) => {
     if (!raw.startsWith("{") || skippableRecord(raw)) return;
     let o;
-    try { o = JSON.parse(raw); } catch { return; }
+    try { o = parseJson(raw); } catch { return; }
     record(o);
   };
   const record = (o) => {
@@ -1059,7 +1089,7 @@ export function createParser({ cwd, home, now = 0, branch = null, keepTurns = 60
       if (p.type === "function_call") {
         if (!cur) open(ts, null);
         let a = {};
-        try { a = typeof p.arguments === "string" ? JSON.parse(p.arguments) : (p.arguments ?? {}); } catch { /* ignore */ }
+        try { a = typeof p.arguments === "string" ? parseJson(p.arguments) : (p.arguments ?? {}); } catch { /* ignore */ }
         addToolUse(p.name, a, ts);
       }
       return;

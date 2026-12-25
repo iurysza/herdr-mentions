@@ -705,7 +705,7 @@ class BrowserView {
     } else if (m.method === "Page.windowOpen" && p?.url && /^https?:|^file:/i.test(p.url)) {
       this.send("Page.navigate", { url: p.url }).catch(() => {});
     } else if (m.method === "Page.javascriptDialogOpening") {
-      this.emit({ t: "dialog", kind: p.type, message: String(p.message || "").slice(0, 1500), value: p.defaultPrompt || "" });
+      this.emit({ t: "dialog", kind: p.type, message: String(p.message || "").slice(0, 1500).replace(/[\uD800-\uDBFF]$/, ""), value: p.defaultPrompt || "" });
     } else if (m.method === "Page.javascriptDialogClosed") {
       this.emit({ t: "dialog_closed" });
     }
