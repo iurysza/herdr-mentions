@@ -8,9 +8,9 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Kept inline (mirroring fb-model.js) so Node runs this .mjs script without MODULE_TYPELESS_PACKAGE_JSON warnings.
@@ -28,9 +28,11 @@ function parsePlannotatorResult(stdout) {
     if (parsed && typeof parsed === "object") {
       const decision = String(parsed.decision ?? "").toLowerCase();
       const message = String(parsed.message ?? parsed.feedback ?? "").trim();
+      const t = parsed.target;
+      const target = typeof t === "string" && t ? { target: t } : Array.isArray(t) && t.length ? { target: t.map(String) } : {};
       if (decision === "dismissed") return { shouldSend: false, decision: "dismissed", message: "" };
       if (decision === "approved" && !message) return { shouldSend: false, decision: "approved", message: "" };
-      if (message) return { shouldSend: true, decision: decision || "annotated", message };
+      if (message) return { shouldSend: true, decision: decision || "annotated", message, ...target };
       return { shouldSend: false, decision: decision || "dismissed", message: "" };
     }
   } catch { /* fall through to plaintext */ }
@@ -38,6 +40,25 @@ function parsePlannotatorResult(stdout) {
     return { shouldSend: false, decision: "dismissed", message: "" };
   }
   return { shouldSend: true, decision: "annotated", message: trimmed };
+}
+
+function feedbackTargetLine({ mode = "annotate", recordTarget = undefined, target = "", commit = "", cwd = "", isFolder = false }) {
+  if (mode === "review") return commit ? `Commit: ${commit}${cwd ? ` in ${cwd}` : ""}` : "";
+  if (Array.isArray(recordTarget) && recordTarget.length) return `Files: ${recordTarget.join(", ")}`;
+  const value = typeof recordTarget === "string" && recordTarget ? recordTarget : target;
+  if (!value) return "";
+  if (/^https?:\/\//i.test(value)) return `URL: ${value}`;
+  return `${isFolder ? "Folder" : "File"}: ${value}`;
+}
+
+function withFeedbackTarget(message, line) {
+  const text = String(message ?? "");
+  if (!line || !text) return text;
+  const lines = text.split("\n");
+  if (lines.includes(line)) return text;
+  if (!/^# /.test(lines[0])) return `${line}\n\n${text}`;
+  const rest = lines.slice(1).join("\n").replace(/^\s+/, "");
+  return rest ? `${lines[0]}\n\n${line}\n\n${rest}` : `${lines[0]}\n\n${line}`;
 }
 
 function parseArgs(argv) {
@@ -170,6 +191,13 @@ function cmdRun(args) {
   const gitCwd = typeof args.cwd === "string" ? args.cwd : "";
   const cwd = gitCwd && existsSync(gitCwd) ? gitCwd : homedir();
 
+  const absTarget = (p) => (!p || /^https?:\/\//i.test(p) || isAbsolute(p) ? p : resolve(cwd, p));
+  const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+  const targetLine = (recordTarget) => {
+    const value = typeof recordTarget === "string" && recordTarget ? absTarget(recordTarget) : absTarget(target);
+    return feedbackTargetLine({ mode, recordTarget: Array.isArray(recordTarget) ? recordTarget : value, target: value, commit, cwd: gitCwd, isFolder: isDir(value) });
+  };
+
   let patch = "";
   if (mode === "review") {
     const gitArgs = ["--no-optional-locks", "show", "--patch", "-m", "--first-parent", "--format=fuller", commit];
@@ -263,10 +291,11 @@ function cmdRun(args) {
     }
 
     const parsed = parsePlannotatorResult(stdout);
+    const message = parsed.shouldSend ? withFeedbackTarget(parsed.message, targetLine(parsed.target)) : "";
     let sent = false;
     let sendError = "";
     if (parsed.shouldSend && terminal) {
-      const r = spawnSync("hc", ["send", terminal, parsed.message], { encoding: "utf8", env });
+      const r = spawnSync("hc", ["send", terminal, message], { encoding: "utf8", env });
       if (r.status === 0) {
         sent = true;
       } else {
@@ -281,7 +310,7 @@ function cmdRun(args) {
       shouldSend: parsed.shouldSend,
       sent,
       sendError,
-      chars: parsed.message.length,
+      chars: message.length,
       terminal,
       finishedAt: Date.now(),
     });

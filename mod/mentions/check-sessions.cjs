@@ -8,7 +8,7 @@ const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8")
   .replace(/^import [^;]*;\r?\n/gm, "")
   .replace(/^export (function|const) /gm, "$1 ");
 
-const source = strip("model.js") + "\n" + strip("panel-focus.js") + "\n" + strip("main.js")
+const source = strip("model.js") + "\n" + strip("panel-focus.js") + "\n" + strip("fb/tokens.js") + "\n" + strip("main.js")
   .replace("export default class Mentions", "globalThis.Mentions = class Mentions")
   + "\nglobalThis.__api = { resolveSession, load, sh, machineHome, remoteHomes, SessionReader, READ_FULL, READ_MORE, READ_RANGE, CHECK_FILES, FIRST_KEEP, load };";
 const CHECK_FILES_SRC = 'for p; do [ -f "$p" ] && printf "%s\\0" "$p"; done; exit 0';

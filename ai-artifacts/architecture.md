@@ -82,6 +82,8 @@ herdr-app check ~/.config/herdr-app/mods/mentions
 
 Additional focused check scripts live at `mod/mentions/check-sessions.cjs` and `mod/mentions/check-actions.cjs`.
 
+Text sizes and corners come from herdr-inbox's shared scale. `scripts/vendor-file-browser.sh` copies `tokens.js`, `parts.js` and `button.js` into `mod/mentions/fb/`, and `mod/mentions/check-scale.cjs` fails a literal that is off it.
+
 Two scripts in `bench/` cover speed and parse fidelity:
 
 ```sh

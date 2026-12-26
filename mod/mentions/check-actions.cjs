@@ -7,10 +7,12 @@ const vm = require("node:vm");
 const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8")
   .replace(/^import [^;]*;\r?\n/gm, "")
   .replace(/^export (async function|function|const|class) /gm, "$1 ");
-const source = strip("panel-focus.js") + strip("main.js").replace("export default class Mentions", "globalThis.Mentions = class Mentions");
-const fbSource = [
-  "fb/color.js",
+// The size scale and shared parts, which main.js and the file browser both import.
+const parts = ["fb/color.js", "fb/tip.js", "fb/tokens.js", "fb/button.js", "fb/parts.js"].map(strip).join("\n");
+const source = parts + strip("panel-focus.js") + strip("main.js").replace("export default class Mentions", "globalThis.Mentions = class Mentions");
+const fbSource = parts + [
   "fb/list.js",
+  "fb/tipped.js",
   "fb/fb-model.js",
   "fb/fb-actions.js",
   "fb/fb-view.js",
@@ -20,7 +22,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { parseJson, safeSlice, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage };", c);
+    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage };", c);
   return c.m;
 })();
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -58,6 +60,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
     focused: () => null, agents: () => [], nextCommand: () => new Promise(() => {}), closeOverlay: () => {},
     theme: () => ({ background: "#141416", chrome: "#141416", raised: "#1e1e22", border: "#303036", input: "#303036", foreground: "#f0f0f2", muted: "#b0b0b8", dim: "#888890", solid: "#ffffff", solid_foreground: "#141416", accent: "#4c8dff", ansi3: "#d4a656", ansi4: "#4c8dff", ansi5: "#b37feb", working: "#4c8dff" }),
     Input: { new: element }, InputState: { new: fakeInput }, ScrollHandle: { new: () => ({ scroll_to_item() {}, release() {} }) },
+    Popup: { new: (_id, child) => element().child(child) }, keys: () => [], window: () => ({ platform: "macos" }),
     Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element },
     readTextFile: readText, writeTextFile: async (p, content) => { written.push({ path: p, content }); },
     Date, Set, Map, Math, Array, Object, String, Number, Boolean, Promise, RegExp, JSON,
@@ -936,12 +939,36 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.match(src, /bg\("#00000066"\)\n\s*\.on_mouse_down\("left", \(\) => this\.keepClickFocus\(\)\)\n\s*\.child\(v_flex\(\)\.w\(340\)/, "browser dialog keeps its keyboard");
     // Those that already stop the event never reach the root: filter box, live page, settings dialog.
     for (const id of ["m-filter", "m-browser-view", "m-settings-backdrop"]) {
-      const at = src.indexOf(`id("${id}")`);
-      assert.ok(at > 0, `${id} drawn`);
+      assert.ok(src.includes(`id("${id}")`) || src.includes(`field(t, "${id}"`), `${id} drawn`);
     }
     assert.match(src, /on_mouse_down\("left", \(_e, cx\) => \{ this\.filterInput\.focus\(\); cx\.stop_propagation\(\); \}\)/);
     assert.match(src, /on_mouse_down\("left", \(e, cx\) => \{ if \(this\.bDialog\) return; this\.browserFocus\.focus\(\);[^\n]*cx\.stop_propagation\(\); \}\)/);
     assert.match(src, /id\("m-settings-backdrop"\)[^\n]*\n\s*\.on_mouse_down\("left", \(_e, cx\) => cx\.stop_propagation\(\)\)/);
+  });
+
+  await check("the shared controls keep Mentions' clicks: view tabs, settings, filter, preview bar, settings dialog", () => {
+    const { mod } = make({ overlay: true });
+    const t = new Proxy({}, { get: () => "#808080" }), cx = { notify() {}, stop_propagation() {} };
+    const find = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? find(c, id), null);
+    const did = [], log = (name) => (...a) => { did.push(typeof a[0] === "string" ? `${name}:${a[0]}` : name); };
+    Object.assign(mod, { ui: { view: "artifacts", q: "x" }, state: {}, listFocus: { focus() {} }, filterInput: fakeInput(), domainInput: fakeInput(),
+      setView: log("view"), openSettings: log("settings"), back: log("back"), setFilter: log("filter"), closePreview: log("close"), togglePreviewSource: log("source"),
+      closeSettings: log("cancel"), saveSettings: log("save"), addSettingsDomain: log("add") });
+    const press = (tree, id) => { const el = find(tree, id); assert.ok(el, `${id} drawn`); el.ops.on_click({}, cx); };
+    const head = mod.header({ view: "artifacts", count: 1 }, t);
+    for (const id of ["m-btn-turn", "m-btn-files", "m-settings-btn", "m-close", "m-filter-clear"]) press(head, id);
+    assert.deepEqual(did.splice(0), ["view:turn", "view:files", "settings", "back", "filter:"]);
+    Object.assign(mod, { previewItem: { name: "a.md", path: "/a.md" }, previewState: { kind: "markdown", mode: "preview", text: "# A" }, bNav: {} });
+    const bar = mod.previewView(t);
+    press(bar, "m-preview-back"); press(bar, "m-p-mode");
+    assert.deepEqual(did.splice(0), ["close", "source"]);
+    mod.settingsDlg = { list: ["a.com", "b.com"], hint: "" };
+    const box = mod.settingsBox(t);
+    for (const id of ["m-settings-close", "m-settings-add", "m-settings-cancel", "m-settings-save", "m-set-rm-0"]) press(box, id);
+    assert.deepEqual(did, ["cancel", "add", "cancel", "save"]);
+    assert.deepEqual(plain(mod.settingsDlg.list), ["b.com"]);
+    mod.settingsDlg = { ...mod.settingsDlg, saving: true };
+    assert.equal(find(mod.settingsBox(t), "m-settings-save").ops.on_click, undefined, "Save is off while saving");
   });
 
   await check("audio preview uses the native GPUI player and audiod client, handles keys, and stops on close", async () => {

@@ -34,7 +34,7 @@ if inbox=$(find_inbox "$repo"); then
     for f in $(fb_icons "$inbox" "$sha"); do same "shared/file-browser/icons/$f" "$mod/icons/$f"; done
     [ "$drift" = 0 ] && echo "ok  fb/ matches herdr-inbox $(git -C "$inbox" rev-parse --short "$sha")" || { echo "    edit herdr-inbox/shared/file-browser, commit, then scripts/vendor-file-browser.sh"; fail=1; }
     head=$(git -C "$inbox" rev-parse HEAD)
-    if ! git -C "$inbox" diff --quiet "$sha" "$head" -- shared/file-browser shared/color.js shared/list.js shared/check-kit.js; then
+    if ! git -C "$inbox" diff --quiet "$sha" "$head" -- shared/file-browser $(printf 'shared/%s ' $FB_SHARED $FB_KIT); then
       echo "WARN herdr-inbox HEAD $(git -C "$inbox" rev-parse --short HEAD) has file-browser changes not vendored yet: scripts/vendor-file-browser.sh"
       [ "${STRICT_VENDOR:-0}" = 1 ] && fail=1
     fi

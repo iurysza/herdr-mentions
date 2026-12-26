@@ -5,7 +5,10 @@ import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { checking, settings, readTextFile, home, appHome, exec } from "herdr";
 import { alpha } from "./color.js";
+import { button } from "./button.js";
+import { badge, clearButton, field } from "./parts.js";
 import { scrollList } from "./list.js";
+import { tipped } from "./tipped.js";
 import {
   buildRows,
   findNodeById,
@@ -23,7 +26,7 @@ import {
 } from "./fb-model.js";
 import { DEFAULT_ACTIONS, defaultCanAct, runDefaultAction, openInBrowser } from "./fb-actions.js";
 
-const ROW_H = 26;
+const ROW_H = 24;
 const INDENT = 16;
 const PAD_X = 10;
 // At this width or wider an open preview sits beside the list instead of under it.
@@ -37,7 +40,7 @@ const zoom = () => Number(settings()?.zoom) || 1;
 const monoFont = () => /** @type {string} */ (settings()?.font_family ?? "JetBrains Mono");
 const mono = (el) => el.font_family(monoFont());
 
-const keycap = (s, t) => div().min_w(18).h(18).px(4).flex().flex_none().items_center().justify_center().rounded(4)
+const keycap = (s, t) => div().min_w(16).h(16).px(4).flex().flex_none().items_center().justify_center().rounded(4)
   .bg(alpha(t.foreground, "12")).text_size(10).font_medium().text_color(alpha(t.foreground, "bf")).child(s);
 
 function badgeToneColor(t, tone) {
@@ -54,11 +57,7 @@ function badgeToneColor(t, tone) {
 
 function renderBadge(t, b) {
   const color = badgeToneColor(t, b.tone);
-  const compact = b.text.length <= 2;
-  const fill = b.tone === "dim" ? alpha(t.foreground, "10") : alpha(color, "1a");
-  return h_flex().h(18).px(compact ? 0 : 5).when(compact, (el) => el.w(18)).flex_none()
-    .items_center().justify_center().rounded(4).bg(fill)
-    .child(mono(div().text_size(10).font_semibold().text_color(color).child(b.text)));
+  return badge(t, null, b.text, { color: b.tone === "dim" ? undefined : color, mono: true, strong: true });
 }
 
 function normalizeKey(e) {
@@ -95,6 +94,7 @@ export class FileBrowser {
     this.state = initialState(opts.initialOpen ?? []);
     this.rows = [];
     this.usingKeys = false;
+    this.hot = null;
     this.filterFocused = false;
     this.copied = false;
     this.copiedSeq = 0;
@@ -502,28 +502,21 @@ export class FileBrowser {
   renderFilterBar(t) {
     const hasQuery = Boolean(this.state.query);
     return div().id(`${this.id}-filter-wrap`).flex_none().px(10).pt(6).pb(4)
-      .child(h_flex().id(`${this.id}-filter`).w_full().h(26).px(8).gap(6).items_center().rounded(6).border_1()
-        .border_color(this.filterFocused ? t.accent : alpha(t.foreground, "14"))
-        .bg(this.filterFocused ? t.background : alpha(t.foreground, "0a"))
+      .child(field(t, `${this.id}-filter`, { icon: `${this.mod}/icons/search.svg`, focused: this.filterFocused })
         .on_mouse_down("left", (_e, cx) => { this.filterInput?.focus(); cx.stop_propagation(); })
         .on_key_down((e, cx) => {
           if (e.key === "escape" || e.key === "enter" || e.key === "down" || e.key === "ArrowDown") {
             if (this.key(e, cx)) cx.stop_propagation();
           }
         })
-        .child(svg(`${this.mod}/icons/search.svg`).size(12).flex_none().text_color(this.filterFocused ? t.foreground : t.dim))
         .when(Boolean(this.filterInput), (el) => el.child(Input.new(this.filterInput).flex_1().min_w(0).h_full().text_size(12)))
-        .when(hasQuery, (el) => el.child(h_flex().id(`${this.id}-filter-clear`).size(18).flex_none().items_center().justify_center().rounded(4)
-          .cursor_pointer().role("button").accessibility_label("Clear filter").tooltip("Clear filter (esc)")
-          .hover((s) => s.bg(alpha(t.foreground, "12")))
-          .on_click((_e, cx) => {
-            this.filterInput?.set_value("");
-            this.state = reduce(this.state, { type: "clear-query" }, this.rows);
-            this.rebuildRows();
-            this.listFocus?.focus();
-            cx.notify();
-          })
-          .child(svg(`${this.mod}/icons/x.svg`).size(11).flex_none().text_color(t.dim))))
+        .when(hasQuery, (el) => el.child(tipped(this, t, `${this.id}-filter-clear`, "Clear filter (esc)", clearButton(t, `${this.id}-filter-clear`, `${this.mod}/icons/x.svg`, "Clear filter", (cx) => {
+          this.filterInput?.set_value("");
+          this.state = reduce(this.state, { type: "clear-query" }, this.rows);
+          this.rebuildRows();
+          this.listFocus?.focus();
+          cx.notify();
+        }))))
         .when(!hasQuery && !this.filterFocused, (el) => el.child(keycap("/", t))));
   }
 
@@ -553,7 +546,7 @@ export class FileBrowser {
     const trailing = this.adapter.rowTrailing?.(node, t) ?? null;
 
     return h_flex().id(`${this.id}-row-${i}`).relative().h(ROW_H).mx(4).pl(PAD_X + row.depth * INDENT).pr(10).gap(6)
-      .items_center().rounded(5).text_size(12).cursor_pointer()
+      .items_center().rounded(6).text_size(12).cursor_pointer()
       .when(selected, (el) => el.bg(alpha(t.foreground, "16")))
       .when(!selected, (el) => el.hover((s) => s.bg(alpha(t.foreground, "0a"))))
       .on_mouse_down("left", (e, cx) => {
@@ -576,26 +569,26 @@ export class FileBrowser {
       .children(guides)
       .when(row.isFolder, (el) => el
         .child(svg(`${this.mod}/icons/${row.isOpen ? "chevron-down" : "chevron-right"}.svg`).size(12).flex_none().text_color(t.dim))
-        .child(svg(`${this.mod}/icons/${iconName}.svg`).size(13).flex_none().text_color(t.dim))
+        .child(svg(`${this.mod}/icons/${iconName}.svg`).size(12).flex_none().text_color(t.dim))
         .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(row.displayName))
         .when(Boolean(node.subtitle), (sub) => sub.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(node.subtitle)))
         .child(div().flex_1())
         .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(String(row.count)))))
       .when(!row.isFolder, (el) => el
         .when(Boolean(node.badges?.length), (bEl) => bEl.children(node.badges.map((b) => renderBadge(t, b))))
-        .when(!node.badges?.length, (iEl) => iEl.child(svg(`${this.mod}/icons/${iconName}.svg`).size(13).flex_none().text_color(t.dim)))
+        .when(!node.badges?.length, (iEl) => iEl.child(svg(`${this.mod}/icons/${iconName}.svg`).size(12).flex_none().text_color(t.dim)))
         .child(div().min_w(0).truncate().text_color(missing ? t.dim : t.foreground).child(node.name))
         .when(Boolean(node.subtitle), (sub) => sub.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(node.subtitle)))
         .child(div().flex_1())
         .when(Boolean(trailing), (tr) => tr.child(trailing))
         .when(Boolean(node.meta), (mEl) => mEl.child(mono(div().flex_none().text_size(11).text_color(t.dim).child(node.meta)))))
-      .when(focused, (el) => el.child(div().absolute().inset_0().rounded(5).border_1().border_color(t.accent)));
+      .when(focused, (el) => el.child(div().absolute().inset_0().rounded(6).border_1().border_color(t.accent)));
   }
 
   renderEmpty(t) {
     const filtered = Boolean(this.state.query);
     return v_flex().id(`${this.id}-empty`).size_full().items_center().justify_center().gap(6).px(20).text_center()
-      .child(svg(`${this.mod}/icons/${filtered ? "search" : "folder"}.svg`).size(18).text_color(t.dim))
+      .child(svg(`${this.mod}/icons/${filtered ? "search" : "folder"}.svg`).size(20).text_color(t.dim))
       .child(div().text_size(12).text_color(t.dim).child(filtered ? `No files match "${this.state.query}"` : "No files here"));
   }
 
@@ -609,7 +602,7 @@ export class FileBrowser {
         .when(Boolean(node.badges?.length), (bEl) => bEl.children(node.badges.map((b) => renderBadge(t, b))))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(node.name))
         .when(Boolean(node.meta), (mEl) => mEl.child(mono(div().flex_none().text_size(11).text_color(t.dim).child(node.meta)))))
-      .when(Boolean(shownPath), (el) => el.child(mono(div().w_full().truncate().text_size(11).text_color(t.dim).tooltip(shownPath).child(shownPath))))
+      .when(Boolean(shownPath), (el) => el.child(tipped(this, t, `${this.id}-action-path`, shownPath, mono(div().w_full().truncate().text_size(11).text_color(t.dim).child(shownPath)), { shrink: true })))
       .child(h_flex().id(`${this.id}-action-btns`).flex_wrap().gap(5)
         .children(available.map((a) => this.renderActionButton(t, a, node))));
   }
@@ -622,13 +615,8 @@ export class FileBrowser {
     const keyLabel = action.keyLabel ?? action.key ?? "";
     const primary = Boolean(action.primary);
 
-    return h_flex().id(`${this.id}-act-${action.id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-      .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(action.label)
-      .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.9)))
-      .when(!primary, (el) => el.bg(t.raised).border_1().border_color(t.input).text_color(t.foreground).hover((s) => s.opacity(0.9)))
+    return button(t, `${this.id}-act-${action.id}`, { variant: primary ? "primary" : "outline", text, icon: icon ? `${this.mod}/icons/${icon}.svg` : undefined, label: action.label, size: "xs", surface: "card" })
       .on_click((_e, cx) => { cx.stop_propagation(); this.runAction(action.id, node, cx); })
-      .when(Boolean(icon), (el) => el.child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(primary ? t.solid_foreground : t.muted)))
-      .child(div().child(text))
       .when(Boolean(keyLabel), (el) => el.child(mono(div().text_size(10).text_color(primary ? alpha(t.solid_foreground, "bf") : t.dim).child(keyLabel))));
   }
 
@@ -656,11 +644,8 @@ export class FileBrowser {
     const canSource = (kind === "markdown" || kind === "html") && data?.text != null;
 
     const off = alpha(t.foreground, "30");
-    const iconBtn = (id, icon, tipText, act, disabled = false) => h_flex().id(`${this.id}-pv-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
-      .role("button").accessibility_label(tipText).tooltip(tipText)
-      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10")))
-        .on_click((_e, cx) => { cx.stop_propagation(); act(cx); }))
-      .child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? off : t.muted));
+    const iconBtn = (id, icon, tipText, act, disabled = false) => tipped(this, t, `${this.id}-pv-${id}`, tipText, button(t, `${this.id}-pv-${id}`, { icon: `${this.mod}/icons/${icon}.svg`, label: tipText, size: "xs", surface: "card", disabled })
+      .when(!disabled, (el) => el.on_click((_e, cx) => { cx.stop_propagation(); act(cx); })));
 
     const nav = this.previewNav();
     const showNav = nav.index >= 0 && nav.total > 1;
@@ -670,26 +655,16 @@ export class FileBrowser {
 
     const header = h_flex().id(`${this.id}-pv-head`).flex_none().h(34).px(8).gap(4).items_center()
       .border_b(1).border_color(t.border)
-      .child(h_flex().id(`${this.id}-pv-back`).h(24).px(6).gap(4).flex_none().items_center().rounded(5)
-        .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
-        .role("button").accessibility_label("Close preview").tooltip("Close preview (esc)")
-        .hover((s) => s.bg(alpha(t.foreground, "14")))
-        .on_click((_e, cx) => { cx.stop_propagation(); this.closePreview(cx); })
-        .child(svg(`${this.mod}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
-        .child(div().child("Back")))
-      .child(div().id(`${this.id}-pv-name`).flex_1().min_w(0).px(4).truncate().text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath).child(node.name))
+      .child(tipped(this, t, `${this.id}-pv-back`, "Close preview (esc)", button(t, `${this.id}-pv-back`, { text: "Back", icon: `${this.mod}/icons/arrow-left.svg`, label: "Close preview", size: "xs", surface: "card" })
+        .on_click((_e, cx) => { cx.stop_propagation(); this.closePreview(cx); })))
+      .child(tipped(this, t, `${this.id}-pv-name`, shownPath, div().flex_1().min_w(0).px(4).truncate().text_size(12).font_medium().text_color(t.foreground).child(node.name), { grow: true }))
       .when(showNav, (el) => el
         .child(iconBtn("prev", "chevron-left", "Previous (← or [)", (cx) => this.stepPreview(-1, cx), !nav.prev))
         .child(mono(div().id(`${this.id}-pv-pos`).flex_none().px(2).text_size(11).text_color(t.muted).child(navPos)))
         .child(iconBtn("next", "chevron-right", "Next (→ or ])", (cx) => this.stepPreview(1, cx), !nav.next))
         .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14"))))
-      .children(extras.map((a) => h_flex().id(`${this.id}-pv-extra-${a.id}`).h(22).px(7).gap(4).flex_none().items_center().rounded(5)
-        .bg(t.raised).border_1().border_color(t.input).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
-        .role("button").accessibility_label(a.label).tooltip(`${a.label}${a.keyLabel ? ` (${a.keyLabel})` : ""}`)
-        .hover((s) => s.opacity(0.9))
-        .on_click((_e, cx) => { cx.stop_propagation(); this.runAction(a.id, node, cx); })
-        .when(Boolean(a.icon), (el) => el.child(svg(`${this.mod}/icons/${a.icon}.svg`).size(11).flex_none().text_color(t.muted)))
-        .child(div().child(a.label))))
+      .children(extras.map((a) => tipped(this, t, `${this.id}-pv-extra-${a.id}`, `${a.label}${a.keyLabel ? ` (${a.keyLabel})` : ""}`, button(t, `${this.id}-pv-extra-${a.id}`, { variant: "outline", text: a.label, icon: a.icon ? `${this.mod}/icons/${a.icon}.svg` : undefined, size: "xs", surface: "card" })
+        .on_click((_e, cx) => { cx.stop_propagation(); this.runAction(a.id, node, cx); }))))
       .when(canSource, (el) => el.child(iconBtn("source", preview.mode === "source" ? "eye" : "code-xml", preview.mode === "source" ? "Rendered preview (s)" : "View source (s)", (cx) => {
         this.state = reduce(this.state, { type: "source" }, this.rows);
         cx.notify();
@@ -713,7 +688,7 @@ export class FileBrowser {
         .child(div().text_size(12).font_medium().text_color(t.foreground).child("Couldn't preview file"))
         .child(div().text_size(11).text_color(t.dim).child(data.error));
     } else if (kind === "image" && data.imagePath) {
-      const pillBtn = (id, icon, text, disabled, d) => h_flex().id(`${this.id}-pv-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(12)
+      const pillBtn = (id, icon, text, disabled, d) => h_flex().id(`${this.id}-pv-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded_full()
         .role("button").accessibility_label(text).text_size(11).font_medium().text_color(disabled ? off : t.muted)
         .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10")).text_color(t.foreground))
           .on_click((_e, cx) => { cx.stop_propagation(); this.stepPreview(d, cx); }))
@@ -750,14 +725,8 @@ export class FileBrowser {
   }
 
   cardButton(t, id, icon, label, act, primary = false) {
-    return h_flex().id(`${this.id}-pv-card-${id}`).h(26).px(9).gap(5).flex_none().items_center().rounded(6).text_size(11).font_medium()
-      .cursor_pointer().role("button").accessibility_label(label)
-      .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-      .when(!primary, (el) => el.bg(t.raised).border_1().border_color(t.input).text_color(t.foreground))
-      .hover((s) => s.opacity(0.9))
-      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); })
-      .child(svg(`${this.mod}/icons/${icon}.svg`).size(12).flex_none().text_color(primary ? t.solid_foreground : t.muted))
-      .child(div().child(label));
+    return button(t, `${this.id}-pv-card-${id}`, { variant: primary ? "primary" : "outline", text: label, icon: `${this.mod}/icons/${icon}.svg`, size: "xs", surface: "card" })
+      .on_click((_e, cx) => { cx.stop_propagation(); act(cx); });
   }
 
   // An HTML page as a card, never its minified text: its title and size, Open in browser, Annotate, View source.
@@ -788,7 +757,7 @@ export class FileBrowser {
       .child(svg(`${this.mod}/icons/file-text.svg`).size(22).text_color(t.dim))
       .child(div().text_size(13).font_semibold().text_color(t.foreground).child(node.name))
       .child(mono(div().text_size(11).text_color(t.dim).child(bytes != null ? `${what} · ${humanBytes(bytes)}` : what)))
-      .when(Boolean(shownPath), (el) => el.child(mono(div().max_w_full().truncate().text_size(10).text_color(t.dim).tooltip(shownPath).child(shownPath))))
+      .when(Boolean(shownPath), (el) => el.child(tipped(this, t, `${this.id}-pv-path`, shownPath, mono(div().max_w_full().truncate().text_size(10).text_color(t.dim).child(shownPath)))))
       .child(div().text_size(11).text_color(t.dim).child("No preview here: open it in its app."))
       .when(this.canAct("open", node), (el) => el.child(this.cardButton(t, "open", "app-window", "Open in default app", (cx) => this.runAction("open", node, cx), true)));
   }

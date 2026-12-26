@@ -133,7 +133,7 @@ export function extractPlannotatorUrl(output) {
   return m ? m[0].replace(/[.,;)]+$/, "") : null;
 }
 
-/** Parse `plannotator --json` stdout into a delivery decision. */
+/** Parse `plannotator --json` stdout into a delivery decision; `target` is the record's, when it names one. */
 export function parsePlannotatorResult(stdout) {
   const trimmed = String(stdout ?? "").trim();
   if (!trimmed) return { shouldSend: false, decision: "dismissed", message: "" };
@@ -142,9 +142,11 @@ export function parsePlannotatorResult(stdout) {
     if (parsed && typeof parsed === "object") {
       const decision = String(parsed.decision ?? "").toLowerCase();
       const message = String(parsed.message ?? parsed.feedback ?? "").trim();
+      const t = parsed.target;
+      const target = typeof t === "string" && t ? { target: t } : Array.isArray(t) && t.length ? { target: t.map(String) } : {};
       if (decision === "dismissed") return { shouldSend: false, decision: "dismissed", message: "" };
       if (decision === "approved" && !message) return { shouldSend: false, decision: "approved", message: "" };
-      if (message) return { shouldSend: true, decision: decision || "annotated", message };
+      if (message) return { shouldSend: true, decision: decision || "annotated", message, ...target };
       return { shouldSend: false, decision: decision || "dismissed", message: "" };
     }
   } catch { /* fall through to plaintext */ }
@@ -152,6 +154,30 @@ export function parsePlannotatorResult(stdout) {
     return { shouldSend: false, decision: "dismissed", message: "" };
   }
   return { shouldSend: true, decision: "annotated", message: trimmed };
+}
+
+/**
+ * The line naming what the feedback is on: `plannotator --json` returns bare feedback and leaves that to the caller.
+ * `recordTarget` (the JSON record's) wins over `target`, the path the session was started with.
+ */
+export function feedbackTargetLine({ mode = "annotate", recordTarget = undefined, target = "", commit = "", cwd = "", isFolder = false }) {
+  if (mode === "review") return commit ? `Commit: ${commit}${cwd ? ` in ${cwd}` : ""}` : "";
+  if (Array.isArray(recordTarget) && recordTarget.length) return `Files: ${recordTarget.join(", ")}`;
+  const value = typeof recordTarget === "string" && recordTarget ? recordTarget : target;
+  if (!value) return "";
+  if (/^https?:\/\//i.test(value)) return `URL: ${value}`;
+  return `${isFolder ? "Folder" : "File"}: ${value}`;
+}
+
+/** Put `line` under the feedback's `# …` title (Pi's Plannotator card reads that title first), or on top without one. */
+export function withFeedbackTarget(message, line) {
+  const text = String(message ?? "");
+  if (!line || !text) return text;
+  const lines = text.split("\n");
+  if (lines.includes(line)) return text;
+  if (!/^# /.test(lines[0])) return `${line}\n\n${text}`;
+  const rest = lines.slice(1).join("\n").replace(/^\s+/, "");
+  return rest ? `${lines[0]}\n\n${line}\n\n${rest}` : `${lines[0]}\n\n${line}`;
 }
 
 /** Replace a leading home prefix with "~". */

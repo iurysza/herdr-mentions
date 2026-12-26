@@ -7,6 +7,10 @@ import net from "net";
 
 import { slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { FileBrowser } from "./fb/fb-view.js";
+import { alpha } from "./fb/color.js";
+import { button } from "./fb/button.js";
+import { TEXT, RADIUS, ROW, BADGE } from "./fb/tokens.js";
+import { badge, blank, clearButton, count, field, rowFill, sectionHead, sectionLabel, segmented } from "./fb/parts.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
@@ -635,19 +639,13 @@ const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
 const label = (s) => div().min_w(0).truncate().child(s);
 
-// A calm empty or problem state: an icon in a soft tile, a short title, one dim help line, and the technical
-// detail (a shortened path) in small dim mono on one line. Never red, never a full-width paragraph.
+// A calm empty or problem state: the shared blank, with the technical detail (a shortened path) in small dim mono on one
+// line under it. Never red, never a full-width paragraph.
 function emptyState(t, info, action = null) {
-  const wait = info?.tone === "wait";
-  return v_flex().w_full().min_w(0).px(24).pt(56).pb(24).gap(6).items_center()
-    .child(h_flex().flex_none().size(36).mb(4).items_center().justify_center().rounded(10)
-      .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "12"))
-      .child(svg(`${MOD}/icons/${info?.icon || "file"}.svg`).size(16).text_color(wait ? t.dim : t.muted)))
-    .child(div().max_w(320).text_center().text_size(13).font_medium().line_height("18px").text_color(t.foreground).child(info?.title ?? ""))
-    .when(Boolean(info?.help), (el) => el.child(div().max_w(300).text_center().text_size(11).line_height("16px").whitespace_normal().text_color(t.dim).child(info.help)))
-    .when(Boolean(info?.detail), (el) => el.child(mono(div().max_w(320).min_w(0).mt(2).px(6).py(2).rounded(4).bg(alpha(t.foreground, "06"))
-      .text_size(10).line_height("14px").whitespace_nowrap().truncate().text_color(alpha(t.foreground, "73")).child(info.detail))))
-    .when(Boolean(action), (el) => el.child(div().mt(8).child(action)));
+  return blank(t, "m-blank", { icon: `${MOD}/icons/${info?.icon || "file"}.svg`, title: info?.title ?? "", hint: info?.help, inline: true }).w_full().min_w(0)
+    .when(Boolean(info?.detail), (el) => el.child(mono(div().max_w(320).min_w(0).px(6).py(2).rounded(RADIUS.sm).bg(alpha(t.foreground, "06"))
+      .text_size(TEXT.micro).line_height("14px").whitespace_nowrap().truncate().text_color(alpha(t.foreground, "73")).child(info.detail))))
+    .when(Boolean(action), (el) => el.child(action));
 }
 const programIcon = (p, size, color) => {
   if (!p?.icon) return null;
@@ -655,7 +653,7 @@ const programIcon = (p, size, color) => {
 };
 const THUMB_BOX_H = 112;
 // Card-face line metrics: text size and a fixed line height, in px.
-const DOC_LINE = { h1: { size: 11, lh: 15 }, h2: { size: 9, lh: 13 }, li: { size: 8, lh: 12 }, p: { size: 8, lh: 12 } };
+const DOC_LINE = { h1: { size: TEXT.label, lh: 15 }, h2: { size: TEXT.micro, lh: 13 }, li: { size: TEXT.micro, lh: 12 }, p: { size: TEXT.micro, lh: 12 } };
 // The Artifacts grid builds this many rows of cards at first, and grows by as many when scrolled near its end.
 const ART_PAGE_ROWS = 12;
 // Card pictures shared by every view and kept across restarts, named by what they show (see lookupThumbs).
@@ -724,39 +722,21 @@ const utf8 = (bytes) => {
 const fileUrl = (p) => "file://" + encodeURI(String(p || "")).replace(/#/g, "%23").replace(/\?/g, "%3F");
 const browserMods = (m) => (m?.alt ? 1 : 0) | (m?.control ? 2 : 0) | (m?.platform ? 4 : 0) | (m?.shift ? 8 : 0);
 
-// Scale a theme color's alpha (#rgb, #rrggbb, #rrggbbaa), matching herdr-t3's shared/color.js.
-function alpha(color, share) {
-  const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color ?? "");
-  if (!m) return color;
-  const hex = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
-  const own = hex.length === 8 ? parseInt(hex.slice(6), 16) : 255;
-  return `#${hex.slice(0, 6)}${Math.round(own * parseInt(share, 16) / 255).toString(16).padStart(2, "0")}`;
-}
-
 // T3 Kbd pill: soft foreground wash, no heavy border.
-const keycap = (s, t) => div().min_w(18).h(18).px(4).flex().flex_none().items_center().justify_center().rounded(4)
-  .bg(alpha(t.foreground, "12")).text_size(10).font_medium().text_color(alpha(t.foreground, "bf")).child(s);
+const keycap = (s, t) => div().min_w(BADGE.sm.h).h(BADGE.sm.h).px(BADGE.sm.px).flex().flex_none().items_center().justify_center().rounded(RADIUS.sm)
+  .bg(alpha(t.foreground, "12")).text_size(TEXT.micro).font_medium().text_color(alpha(t.foreground, "bf")).child(s);
 
-// T3 status badge: 18px tinted square pill (or external-link icon for URLs).
-const kindBadge = (t, kind, letter, isUrl = false) => {
-  const color = isUrl ? t.ansi4 : t[KIND_COLOR[kind]] ?? t.dim;
-  const fill = isUrl || kind !== "T" ? alpha(color, "1a") : alpha(t.foreground, "10");
-  return h_flex().size(18).flex_none().items_center().justify_center().rounded(4).bg(fill)
-    .child(isUrl
-      ? svg(`${MOD}/icons/external-link.svg`).size(11).flex_none().text_color(color)
-      : mono(div().text_size(10).font_semibold().text_color(color).child(letter)));
-};
+// How a file was mentioned, as a tag: its letter, or an external-link icon for a URL.
+const kindBadge = (t, kind, letter, isUrl = false) => isUrl
+  ? h_flex().size(BADGE.sm.h).flex_none().items_center().justify_center().rounded(RADIUS.sm).bg(alpha(t.ansi4, "20"))
+    .child(svg(`${MOD}/icons/external-link.svg`).size(BADGE.sm.icon).flex_none().text_color(t.ansi4))
+  : badge(t, undefined, letter, { color: kind === "T" ? undefined : t[KIND_COLOR[kind]], mono: true, strong: true });
 
-// T3 action button: solid primary or outlined secondary, never accent fill.
-const actionButton = (t, { id, text, icon, key, primary = false, onClick }) => h_flex()
-  .id(`m-btn-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-  .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(text)
-  .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.9)))
-  .when(!primary, (el) => el.bg(t.raised).border_1().border_color(t.input).text_color(t.foreground).hover((s) => s.opacity(0.9)))
-  .on_click(onClick)
-  .when(Boolean(icon), (el) => el.child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(primary ? t.solid_foreground : t.muted)))
-  .child(div().child(text))
-  .when(Boolean(key), (el) => el.child(mono(div().text_size(10).text_color(primary ? alpha(t.solid_foreground, "bf") : t.dim).child(key))));
+// The shared button with its key after the words: solid primary or outlined, never accent fill.
+const actionButton = (t, { id, text, icon, key, primary = false, onClick }) =>
+  button(t, `m-btn-${id}`, { variant: primary ? "primary" : "outline", text, icon: icon ? `${MOD}/icons/${icon}.svg` : undefined, surface: "card" })
+    .cursor_pointer().on_click(onClick)
+    .when(Boolean(key), (el) => el.child(mono(div().text_size(TEXT.micro).text_color(primary ? alpha(t.solid_foreground, "bf") : t.dim).child(key))));
 
 // ScrollHandle indexes direct children. Each 4-up strip is one such child.
 function listItems(rows) {
@@ -1027,24 +1007,16 @@ export default class Mentions extends View {
   settingsBox(t) {
     const d = this.settingsDlg;
     if (!d) return null;
-    const btn = (id, text, primary, fn, disabled = false) => h_flex().id(id).h(26).px(10).items_center().rounded(6).text_size(11).font_medium()
-      .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
-      .when(!primary, (el) => el.border_1().border_color(t.input))
-      .when(disabled, (el) => el.opacity(0.5))
-      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.9)).on_click((_e, cx) => fn(cx)))
-      .role("button").accessibility_label(text).child(text);
-    const rows = d.list.map((dom, i) => h_flex().id(`m-set-row-${i}`).h(26).pl(8).pr(2).gap(6).items_center().rounded(6)
-      .hover((s) => s.bg(alpha(t.foreground, "0a")))
-      .child(svg(`${MOD}/icons/globe.svg`).size(11).flex_none().text_color(t.dim))
-      .child(mono(label(dom).flex_1().text_size(12).text_color(t.foreground)))
-      .child(h_flex().id(`m-set-rm-${i}`).size(20).flex_none().items_center().justify_center().rounded(4)
-        .cursor_pointer().role("button").accessibility_label(`Remove ${dom}`).tooltip(`Remove ${dom}`)
-        .hover((s) => s.bg(alpha(t.foreground, "12")))
-        .on_click((_e, cx) => { this.settingsDlg = { ...this.settingsDlg, list: removeDomain(this.settingsDlg.list, dom), hint: "" }; cx.notify(); })
-        .child(svg(`${MOD}/icons/x.svg`).size(11).text_color(t.dim))));
+    const btn = (id, text, primary, act, { disabled = false, size = /** @type {"xs" | "compact"} */ ("xs") } = {}) =>
+      button(t, id, { variant: primary ? "primary" : "outline", text, size, surface: "card", disabled, act });
+    const rows = d.list.map((dom, i) => rowFill(t, false, h_flex().id(`m-set-row-${i}`).h(ROW.sm).pl(8).pr(2).gap(6).items_center().rounded(RADIUS.md))
+      .child(svg(`${MOD}/icons/globe.svg`).size(12).flex_none().text_color(t.dim))
+      .child(mono(label(dom).flex_1().text_size(TEXT.body).text_color(t.foreground)))
+      .child(button(t, `m-set-rm-${i}`, { icon: `${MOD}/icons/x.svg`, label: `Remove ${dom}`, size: "micro", surface: "card",
+        act: (cx) => { this.settingsDlg = { ...this.settingsDlg, list: removeDomain(this.settingsDlg.list, dom), hint: "" }; cx.notify(); } }).tooltip(`Remove ${dom}`)));
     return div().id("m-settings-backdrop").absolute().top(0).left(0).size_full().flex().items_start().justify_center().pt(40).bg("#00000066")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(v_flex().id("m-settings").w(360).max_w("92%").p(14).gap(10).rounded(8).bg(t.popover).border_1().border_color(t.border)
+      .child(v_flex().id("m-settings").w(360).max_w("92%").p(14).gap(10).rounded(RADIUS.lg).bg(t.popover).border_1().border_color(t.border)
         .role("dialog").accessibility_label("Open in browser")
         .on_key_down((e, cx) => {
           if (e.key !== "escape") return;
@@ -1052,29 +1024,26 @@ export default class Mentions extends View {
           cx.stop_propagation();
         })
         .child(h_flex().items_center().gap(8)
-          .child(div().flex_1().text_size(13).font_semibold().text_color(t.foreground).child("Open in browser"))
-          .child(h_flex().id("m-settings-close").size(22).flex_none().items_center().justify_center().rounded(6)
-            .cursor_pointer().role("button").accessibility_label("Close").tooltip("Close (esc)")
-            .hover((s) => s.bg(alpha(t.foreground, "0a")))
-            .on_click((_e, cx) => this.closeSettings(cx)).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim))))
-        .child(div().text_size(11).text_color(t.muted).whitespace_normal().child("Links on these sites skip the preview and open in your browser."))
+          .child(div().flex_1().text_size(TEXT.title).font_semibold().text_color(t.foreground).child("Open in browser"))
+          .child(button(t, "m-settings-close", { icon: `${MOD}/icons/x.svg`, label: "Close", surface: "card", act: (cx) => this.closeSettings(cx) }).tooltip("Close (esc)")))
+        .child(div().text_size(TEXT.label).text_color(t.muted).whitespace_normal().child("Links on these sites skip the preview and open in your browser."))
         .child(v_flex().id("m-settings-list").max_h(240).overflow_y_scrollbar().gap(1)
-          .when(!rows.length, (el) => el.child(div().py(6).px(8).text_size(11).text_color(t.dim).child("No sites. Every link gets a preview.")))
+          .when(!rows.length, (el) => el.child(div().py(6).px(8).text_size(TEXT.label).text_color(t.dim).child("No sites. Every link gets a preview.")))
           .children(rows))
         .child(h_flex().gap(6).items_center()
-          .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(6).border_1().border_color(d.hint ? t.blocked : t.input).bg(t.background)
-            .child(Input.new(this.domainInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground).accessibility_label("Domain to add")))
-          .child(btn("m-settings-add", "Add", false, (cx) => this.addSettingsDomain(cx))))
-        .when(Boolean(d.hint), (el) => el.child(div().text_size(11).text_color(t.blocked).child(d.hint)))
-        .when(Boolean(d.error), (el) => el.child(div().text_size(11).text_color(t.blocked).whitespace_normal().child(d.error)))
+          .child(field(t, "m-settings-field").flex_1().min_w(0).border_color(d.hint ? t.blocked : t.input).bg(t.background)
+            .child(Input.new(this.domainInput).flex_1().min_w(0).h_full().text_size(TEXT.body).text_color(t.foreground).accessibility_label("Domain to add")))
+          .child(btn("m-settings-add", "Add", false, (cx) => this.addSettingsDomain(cx), { size: "compact" })))
+        .when(Boolean(d.hint), (el) => el.child(div().text_size(TEXT.label).text_color(t.blocked).child(d.hint)))
+        .when(Boolean(d.error), (el) => el.child(div().text_size(TEXT.label).text_color(t.blocked).whitespace_normal().child(d.error)))
         .child(h_flex().gap(6).items_center()
-          .child(div().id("m-settings-reset").text_size(11).text_color(t.accent).cursor_pointer().role("button").accessibility_label("Reset to defaults")
+          .child(div().id("m-settings-reset").text_size(TEXT.label).text_color(t.accent).cursor_pointer().role("button").accessibility_label("Reset to defaults")
             .hover((s) => s.underline())
             .on_click((_e, cx) => { this.settingsDlg = { ...this.settingsDlg, list: resetDomains(), hint: "" }; cx.notify(); })
             .child("Reset to defaults"))
           .child(div().flex_1())
           .child(btn("m-settings-cancel", "Cancel", false, (cx) => this.closeSettings(cx)))
-          .child(btn("m-settings-save", d.saving ? "Saving…" : "Save", true, (cx) => this.saveSettings(cx), d.saving))));
+          .child(btn("m-settings-save", d.saving ? "Saving…" : "Save", true, (cx) => this.saveSettings(cx), { disabled: d.saving }))));
   }
 
   // A link on a listed (sign-in) site: never shot headless, never previewed inline; it opens in the system browser.
@@ -2428,11 +2397,8 @@ export default class Mentions extends View {
   remoteBadge(t) {
     const on = this.machine();
     if (!on) return null;
-    return h_flex().flex_none().h(18).px(6).gap(4).items_center().rounded(4)
-      .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "14"))
-      .tooltip(`This agent runs on ${on}. Previews and Open in app use a copy on this Mac.`)
-      .child(svg(`${MOD}/icons/globe.svg`).size(10).text_color(t.dim))
-      .child(mono(div().text_size(10).line_height("14px").text_color(t.muted).child(`remote: ${on}`)));
+    return badge(t, undefined, `remote: ${on}`, { icon: `${MOD}/icons/globe.svg`, mono: true, ruled: true })
+      .tooltip(`This agent runs on ${on}. Previews and Open in app use a copy on this Mac.`);
   }
 
   header(v, t) {
@@ -2442,40 +2408,30 @@ export default class Mentions extends View {
     const countText = v.count > 0 ? `${v.count} ${v.count === 1 ? "item" : "items"}` : "";
     const tipText = this.last ? [title, agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : "", countText].filter(Boolean).join(" · ") : "";
     const iconEl = this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
-    const switcher = h_flex().flex_none().items_center().gap(2).p(2).rounded(6).bg(alpha(t.foreground, "0a"))
-      .children([["artifacts", "Artifacts", "1"], ["turn", "Turns", "2"], ["files", "Files", "3"]].map(([view, name, k]) => {
-        const active = v.view === view;
-        return h_flex().id(`m-btn-${view}`).h(20).px(7).flex_none().items_center().rounded(4)
-          .text_size(11).font_medium().cursor_pointer().role("button").accessibility_label(`${name} (${k})`).tooltip(`${name} (${k})`)
-          .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
-          .when(!active, (el) => el.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
-          .on_click((_e, cx) => { this.usingKeys = false; this.setView(view, cx); })
-          .child(div().child(name));
-      }));
+    const keyed = { artifacts: "1", turn: "2", files: "3" };
+    const switcher = segmented(t, "m-views", {
+      items: [{ key: "artifacts", label: "Artifacts" }, { key: "turn", label: "Turns" }, { key: "files", label: "Files" }],
+      value: v.view, cellId: (view) => `m-btn-${view}`,
+      pick: (view, cx) => { this.usingKeys = false; this.setView(view, cx); },
+      wrap: (cell, { key, label: name }) => cell.accessibility_label(`${name} (${keyed[key]})`).tooltip(`${name} (${keyed[key]})`),
+    });
     return v_flex().flex_none().px(12).pt(overlay ? 8 : 6).pb(6).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
       .child(h_flex().items_center().gap(8).min_h(24)
         .child(h_flex().flex_1().min_w(0).items_center().gap(6)
           .when(Boolean(tipText), (e) => e.tooltip(tipText))
           .when(Boolean(iconEl), (e) => e.child(iconEl))
-          .child(label(title).flex_1().text_size(12).font_medium().text_color(this.last ? t.foreground : t.dim))
+          .child(label(title).flex_1().text_size(TEXT.body).font_medium().text_color(this.last ? t.foreground : t.dim))
           .when(Boolean(this.machine()), (e) => e.child(this.remoteBadge(t))))
         .child(switcher)
-        .child(h_flex().id("m-settings-btn").size(22).flex_none().items_center().justify_center().rounded(6)
-          .cursor_pointer().role("button").accessibility_label("Mentions settings").tooltip("Mentions settings")
-          .when(Boolean(this.settingsDlg), (s) => s.bg(alpha(t.foreground, "0a")))
-          .hover((s) => s.bg(alpha(t.foreground, "0a")))
-          .on_click((_e, cx) => this.openSettings(cx)).child(svg(`${MOD}/icons/settings.svg`).size(13).text_color(t.dim)))
-        .when(overlay, (e) => e.child(h_flex().id("m-close").size(22).flex_none().items_center().justify_center().rounded(6)
-          .cursor_pointer().role("button").accessibility_label("Close Mentions").hover((s) => s.bg(alpha(t.foreground, "0a")))
-          .on_click(() => this.back()).child(svg(`${MOD}/icons/x.svg`).size(13).text_color(t.dim)))))
+        .child(button(t, "m-settings-btn", { icon: `${MOD}/icons/settings.svg`, label: "Mentions settings", on: Boolean(this.settingsDlg), act: (cx) => this.openSettings(cx) })
+          .tooltip("Mentions settings"))
+        .when(overlay, (e) => e.child(button(t, "m-close", { icon: `${MOD}/icons/x.svg`, label: "Close Mentions", act: () => this.back() }))))
       .when(v.view !== "files", (el) => el.child(this.toolbar(t)));
   }
 
   toolbar(t) {
     const hasQuery = Boolean(this.ui.q);
-    return h_flex().id("m-filter").w_full().h(26).px(8).gap(6).items_center().rounded(6).border_1()
-      .border_color(this.filterFocused ? t.accent : alpha(t.foreground, "14"))
-      .bg(this.filterFocused ? t.background : alpha(t.foreground, "0a"))
+    return field(t, "m-filter", { icon: `${MOD}/icons/search.svg`, focused: this.filterFocused })
       .on_mouse_down("left", (_e, cx) => { this.filterInput.focus(); cx.stop_propagation(); })
       .on_key_down((e, cx) => {
         if (!["escape", "enter", "down", "ArrowDown"].includes(e.key)) return;
@@ -2483,13 +2439,9 @@ export default class Mentions extends View {
         this.listFocus.focus();
         cx.stop_propagation();
       })
-      .child(svg(`${MOD}/icons/search.svg`).size(12).flex_none().text_color(this.filterFocused ? t.foreground : t.dim))
-      .child(Input.new(this.filterInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground).accessibility_label("Filter mentioned files"))
-      .when(hasQuery, (el) => el.child(h_flex().id("m-filter-clear").size(18).flex_none().items_center().justify_center().rounded(4)
-        .cursor_pointer().role("button").accessibility_label("Clear filter").hover((s) => s.bg(alpha(t.foreground, "12")))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { this.filterInput.set_value(""); this.setFilter("", cx); this.listFocus.focus(); })
-        .child(svg(`${MOD}/icons/x.svg`).size(11).text_color(t.dim))))
+      .child(Input.new(this.filterInput).flex_1().min_w(0).h_full().text_size(TEXT.body).text_color(t.foreground).accessibility_label("Filter mentioned files"))
+      .when(hasQuery, (el) => el.child(clearButton(t, "m-filter-clear", `${MOD}/icons/x.svg`, "Clear filter",
+        (cx) => { this.filterInput.set_value(""); this.setFilter("", cx); this.listFocus.focus(); })))
       .when(!hasQuery && !this.filterFocused, (el) => el.child(div().id("m-filter-key").flex_none().cursor_pointer()
         .on_click(() => this.filterInput.focus()).child(keycap("/", t))));
   }
@@ -2497,10 +2449,8 @@ export default class Mentions extends View {
   rowFrame(el, r, v, t) {
     const selected = v.selId === r.id;
     const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
-    return el.id(`m-row-${r.id}`).min_w(0).rounded(6).border_1()
+    return rowFill(t, selected, el.id(`m-row-${r.id}`).min_w(0).rounded(RADIUS.md).border_1())
       .border_color(ringed ? t.accent : "#00000000")
-      .when(selected, (s) => s.bg(alpha(t.foreground, "16")))
-      .when(!selected, (s) => s.hover((h) => h.bg(alpha(t.foreground, "0a"))))
       .cursor_pointer()
       .on_click((_e, cx) => {
         this.usingKeys = false;
@@ -2517,39 +2467,39 @@ export default class Mentions extends View {
       ? el.children(Array.from({ length: n }, (_, lvl) => div().absolute().top(0).bottom(0).left(12 + lvl * 14).w(1).bg(alpha(t.foreground, "14"))))
       : el;
     if (r.isHeader) {
-      const base = this.rowFrame(h_flex().relative().flex_none().h(28).pl(6 + depth * 14).pr(6).gap(6).items_center()
+      const base = this.rowFrame(h_flex().relative().flex_none().h(ROW.md).pl(6 + depth * 14).pr(6).gap(6).items_center()
         .when(!first && depth === 0, (el) => el.mt(6)), r, v, t);
       return guides(base, depth)
         .child(svg(`${MOD}/icons/chevron-${r.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
         .when(byTurn && r.isGone, (el) => el
-          .child(svg(`${MOD}/icons/x.svg`).size(13).flex_none().text_color(t.dim))
-          .child(label(r.title).flex_1().text_size(12).font_medium().text_color(t.muted)))
+          .child(svg(`${MOD}/icons/x.svg`).size(12).flex_none().text_color(t.dim))
+          .child(label(r.title).flex_1().text_size(TEXT.body).font_medium().text_color(t.muted)))
         .when(byTurn && !r.isGone, (el) => el
-          .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.title)))
-          .child(label(r.sub).flex_1().text_size(12).font_medium().text_color(alpha(t.foreground, "e6"))))
+          .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(r.title)))
+          .child(label(r.sub).flex_1().text_size(TEXT.body).font_medium().text_color(alpha(t.foreground, "e6"))))
         .when(!byTurn, (el) => el
-          .child(svg(`${MOD}/icons/${r.isGone ? "x" : r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(13).flex_none().text_color(t.dim))
+          .child(svg(`${MOD}/icons/${r.isGone ? "x" : r.isFolder ? (r.isClosed ? "folder" : "folder-open") : "external-link"}.svg`).size(12).flex_none().text_color(t.dim))
           .child(label(r.title).when(Boolean(r.sub), (l) => l.max_w(220)).when(!r.sub, (l) => l.flex_1())
-            .text_size(12).font_medium().text_color(alpha(t.foreground, depth === 0 ? "e6" : "d9")))
-          .when(Boolean(r.sub), (e) => e.child(label(r.sub).flex_1().text_size(11).text_color(t.dim))))
-        .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(String(r.count))));
+            .text_size(TEXT.body).font_medium().text_color(alpha(t.foreground, depth === 0 ? "e6" : "d9")))
+          .when(Boolean(r.sub), (e) => e.child(label(r.sub).flex_1().text_size(TEXT.label).text_color(t.dim))))
+        .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(String(r.count))));
     }
     const padL = byTurn ? 24 : 6 + depth * 14;
-    const base = this.rowFrame(h_flex().relative().flex_none().h(28).pl(padL).pr(6).gap(8).items_center(), r, v, t);
+    const base = this.rowFrame(h_flex().relative().flex_none().h(ROW.sm).pl(padL).pr(6).gap(8).items_center(), r, v, t);
     return guides(base, depth)
       .when(r.isUrl, (el) => el.tooltip(r.url))
       .child(kindBadge(t, r.kind, r.letter, r.isUrl))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
-        .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
-        .when(Boolean(r.where), (el) => el.child(label(r.where).flex_1().text_size(11).text_color(t.dim))))
-      .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(r.meta)));
+        .child(label(r.name).text_size(TEXT.body).font_medium().text_color(t.foreground))
+        .when(Boolean(r.where), (el) => el.child(label(r.where).flex_1().text_size(TEXT.label).text_color(t.dim))))
+      .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(r.meta)));
   }
 
   preview(r, height, t) {
     const cached = this.cached.get(r.path);
     return h_flex().relative().flex_none().h(height).w_full().min_w(0).items_center().justify_center().overflow_hidden()
-      .rounded(4).border_1().border_color(alpha(t.foreground, "1a")).bg(t.background)
-      .child(cached ? image(cached).size_full() : div().text_size(10).text_color(t.dim).child("Preview unavailable"));
+      .rounded(RADIUS.sm).border_1().border_color(alpha(t.foreground, "1a")).bg(t.background)
+      .child(cached ? image(cached).size_full() : div().text_size(TEXT.micro).text_color(t.dim).child("Preview unavailable"));
   }
 
   thumbs(rows, v, t) {
@@ -2562,7 +2512,7 @@ export default class Mentions extends View {
         if (!r) return div().flex_1().min_w(0);
         return this.rowFrame(v_flex().flex_1().p(3).gap(4), r, v, t)
           .child(this.preview(r, 56, t).child(div().absolute().top(4).left(4).child(kindBadge(t, r.kind, r.letter, false))))
-          .child(label(r.name).w_full().text_size(10).text_color(t.muted));
+          .child(label(r.name).w_full().text_size(TEXT.micro).text_color(t.muted));
       }));
   }
 
@@ -2578,7 +2528,7 @@ export default class Mentions extends View {
 
   list(v, t) {
     const items = listItems(v.rows);
-    return v_flex().id("m-list").flex_1().min_h(0).w_full().px(6).py(6).gap(1).text_size(12)
+    return v_flex().id("m-list").flex_1().min_h(0).w_full().px(6).py(6).gap(1).text_size(TEXT.body)
       .overflow_y_scrollbar().track_scroll(this.scroll)
       .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
       .children(v.empty
@@ -2587,7 +2537,7 @@ export default class Mentions extends View {
   }
 
   hints(t, pairs) {
-    return h_flex().flex_wrap().items_center().gap(10).text_size(11).text_color(t.dim)
+    return h_flex().flex_wrap().items_center().gap(10).text_size(TEXT.label).text_color(t.dim)
       .children(pairs.map(([keys, s]) => h_flex().flex_none().items_center().gap(4)
         .children(keys.map((k) => keycap(k, t))).child(div().child(s))));
   }
@@ -2599,8 +2549,8 @@ export default class Mentions extends View {
         const active = v.category === id;
         const n = counts[id] ?? 0;
         const isAll = id === "all";
-        const pill = h_flex().id(`m-cat-${id}`).h(24).px(isAll ? 9 : 8).gap(5).flex_none().items_center().rounded(6)
-          .border_1().text_size(11).cursor_pointer().role("button").accessibility_label(`${name} (${n})`)
+        const pill = h_flex().id(`m-cat-${id}`).h(BADGE.md.h).px(BADGE.md.px).gap(4).flex_none().items_center().rounded(RADIUS.sm)
+          .border_1().text_size(BADGE.md.text).cursor_pointer().role("button").accessibility_label(`${name} (${n})`)
           .when(active, (el) => el.bg(alpha(t.foreground, "18")).border_color(alpha(t.foreground, "22")).text_color(t.foreground).font_medium())
           .when(!active && isAll, (el) => el.bg(alpha(t.foreground, "06")).border_color(alpha(t.foreground, "14")).text_color(t.muted)
             .hover((s) => s.bg(alpha(t.foreground, "10")).text_color(t.foreground)))
@@ -2613,7 +2563,7 @@ export default class Mentions extends View {
           })
           .child(div().flex_none().child(name));
         if (n > 0 && (isAll || active)) {
-          pill.child(mono(div().flex_none().text_size(10).text_color(active ? alpha(t.foreground, "bf") : t.dim).child(String(n))));
+          pill.child(mono(div().flex_none().text_size(TEXT.micro).text_color(active ? alpha(t.foreground, "bf") : t.dim).child(String(n))));
         }
         return pill;
       }));
@@ -2643,7 +2593,7 @@ export default class Mentions extends View {
   artifactThumb(r, t) {
     const kind = r.previewKind;
     const box = h_flex().relative().flex_none().h(THUMB_BOX_H).w_full().min_w(0).items_center().justify_center().overflow_hidden()
-      .rounded(6).border_1().border_color(alpha(t.foreground, "10")).bg(t.background);
+      .rounded(RADIUS.md).border_1().border_color(alpha(t.foreground, "10")).bg(t.background);
     if (kind === "image") {
       const cover = this.qlThumbs.get(r.path);
       if (cover) return box.child(this.coverImage(cover, "center"));
@@ -2654,44 +2604,44 @@ export default class Mentions extends View {
     }
     if (kind === "audio") {
       return box.child(v_flex().items_center().gap(6)
-        .child(h_flex().size(32).items_center().justify_center().rounded(16).bg(alpha(t.foreground, "12"))
+        .child(h_flex().size(32).items_center().justify_center().rounded_full().bg(alpha(t.foreground, "12"))
           .child(svg(`${MOD}/icons/play.svg`).size(14).text_color(t.foreground)))
-        .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+        .child(div().text_size(TEXT.micro).text_color(t.dim).child(r.typeLabel)));
     }
     if (kind === "html" || kind === "pdf" || kind === "video") {
       const ql = this.qlThumbs.get(r.path);
       if (ql) {
         return box
           .child(this.coverImage(ql, "top"))
-          .when(kind === "video", (el) => el.child(h_flex().absolute().size(30).items_center().justify_center().rounded(15)
+          .when(kind === "video", (el) => el.child(h_flex().absolute().size(30).items_center().justify_center().rounded_full()
             .bg(alpha("#000000", "99")).border_1().border_color(alpha("#ffffff", "40"))
             .child(svg(`${MOD}/icons/play.svg`).size(13).text_color("#ffffff"))));
       }
       if (kind === "video") {
         return box.child(v_flex().items_center().gap(6)
-          .child(h_flex().size(32).items_center().justify_center().rounded(16).bg(alpha(t.foreground, "12"))
+          .child(h_flex().size(32).items_center().justify_center().rounded_full().bg(alpha(t.foreground, "12"))
             .child(svg(`${MOD}/icons/play.svg`).size(14).text_color(t.foreground)))
-          .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+          .child(div().text_size(TEXT.micro).text_color(t.dim).child(r.typeLabel)));
       }
       if (kind === "html") {
         const htmlTitle = this.htmlTitles.get(r.path) || r.name;
         return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
           .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))
             .child(svg(`${MOD}/icons/globe.svg`).size(10).flex_none().text_color(t.ansi4))
-            .child(label(r.name).flex_1().text_size(9).text_color(t.dim)))
+            .child(label(r.name).flex_1().text_size(TEXT.micro).text_color(t.dim)))
           .child(v_flex().flex_1().p(8).gap(4).justify_center().min_w(0)
-            .child(div().text_size(11).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(htmlTitle))
-            .child(div().text_size(9).text_color(t.dim).child("HTML page"))));
+            .child(div().text_size(TEXT.label).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(htmlTitle))
+            .child(div().text_size(TEXT.micro).text_color(t.dim).child("HTML page"))));
       }
       // PDF without a picture: a page card with its mark, name and page count (Plannotator's PdfPage).
       const pages = this.pdfPages?.get(r.path);
       return box.items_end().child(v_flex().w("72%").h(THUMB_BOX_H - 10).px(10).pt(10).gap(5).overflow_hidden()
-        .rounded_t(4).bg(t.raised).border_1().border_color(alpha(t.foreground, "12"))
+        .rounded_t(RADIUS.sm).bg(t.raised).border_1().border_color(alpha(t.foreground, "12"))
         .child(h_flex().gap(4).items_center()
           .child(svg(`${MOD}/icons/file-text.svg`).size(11).flex_none().text_color(t.ansi1))
-          .child(mono(div().text_size(9).font_semibold().text_color(t.ansi1).child("PDF"))))
-        .child(div().text_size(11).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(r.name.replace(/\.pdf$/i, "")))
-        .when(Boolean(pages), (el) => el.child(div().text_size(9).text_color(t.dim).child(`${pages} ${pages === 1 ? "page" : "pages"}`))));
+          .child(mono(div().text_size(TEXT.micro).font_semibold().text_color(t.ansi1).child("PDF"))))
+        .child(div().text_size(TEXT.label).font_semibold().text_color(alpha(t.foreground, "e6")).whitespace_normal().child(r.name.replace(/\.pdf$/i, "")))
+        .when(Boolean(pages), (el) => el.child(div().text_size(TEXT.micro).text_color(t.dim).child(`${pages} ${pages === 1 ? "page" : "pages"}`))));
     }
     if (kind === "url" && this.isExternal(r)) return box.items_stretch().justify_start().child(this.unfurlFace(r, t));
     if (kind === "url") {
@@ -2701,10 +2651,10 @@ export default class Mentions extends View {
       return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
         .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))
           .child(svg(`${MOD}/icons/globe.svg`).size(10).flex_none().text_color(t.ansi4))
-          .child(label(host).flex_1().text_size(9).text_color(t.dim)))
+          .child(label(host).flex_1().text_size(TEXT.micro).text_color(t.dim)))
         .child(v_flex().flex_1().p(8).gap(3).justify_center().min_w(0)
-          .child(label(r.name).text_size(11).font_medium().text_color(alpha(t.foreground, "e6")))
-          .when(Boolean(r.dir), (el) => el.child(mono(label(r.dir).text_size(9).text_color(t.dim))))));
+          .child(label(r.name).text_size(TEXT.label).font_medium().text_color(alpha(t.foreground, "e6")))
+          .when(Boolean(r.dir), (el) => el.child(mono(label(r.dir).text_size(TEXT.micro).text_color(t.dim))))));
     }
     const face = this.excerpts.get(r.path);
     if (face?.kind === "doc") return box.items_stretch().justify_start().child(this.docFace(r, face, t));
@@ -2712,7 +2662,7 @@ export default class Mentions extends View {
     if (face?.kind === "code") return box.items_stretch().justify_start().child(this.codeFace(face, t));
     return box.child(v_flex().items_center().gap(5)
       .child(svg(`${MOD}/icons/${r.category === "documents" ? "file-text" : "file"}.svg`).size(20).text_color(t.dim))
-      .child(div().text_size(10).text_color(t.dim).child(r.typeLabel)));
+      .child(div().text_size(TEXT.micro).text_color(t.dim).child(r.typeLabel)));
   }
 
   // Markdown or text as a small rendered page: title, headings, paragraphs and (ticked) list items.
@@ -2731,14 +2681,14 @@ export default class Mentions extends View {
       if (b.kind === "h2") return row(div(), s.lh).h(s.lh).mt(2).text_size(s.size).font_semibold().text_color(alpha(t.foreground, "d9")).truncate().child(b.text);
       if (b.kind === "li") {
         return row(h_flex(), s.lh).h(s.lh).items_start().gap(4)
-          .child(b.checked === undefined ? div().flex_none().size(3).mt(4).ml(1).rounded(2).bg(alpha(t.foreground, "80")) : tick(b.checked))
+          .child(b.checked === undefined ? div().flex_none().size(3).mt(4).ml(1).rounded_full().bg(alpha(t.foreground, "80")) : tick(b.checked))
           .child(div().flex_1().min_w(0).text_size(s.size).line_height(`${s.lh}px`).text_color(b.checked ? t.dim : alpha(t.foreground, "b3")).truncate().child(b.text));
       }
       if (!face.markdown) return mono(row(div(), s.lh).h(s.lh).text_size(s.size).text_color(alpha(t.foreground, "99")).whitespace_nowrap().truncate().child(b.text));
       // A paragraph wraps to at most two whole lines.
       return row(div(), s.lh).max_h(s.lh * 2).overflow_hidden().text_size(s.size).text_color(alpha(t.foreground, "99")).whitespace_normal().child(b.text);
     };
-    return v_flex().size_full().min_w(0).px(10).pt(8).gap(3).overflow_hidden().bg(t.raised)
+    return v_flex().size_full().min_w(0).px(10).pt(8).gap(2).overflow_hidden().bg(t.raised)
       .when(Boolean(title), (el) => el.child(row(div(), DOC_LINE.h1.lh).h(DOC_LINE.h1.lh).text_size(DOC_LINE.h1.size).font_semibold().text_color(t.foreground).truncate().child(title)))
       .children(blocks.slice(0, 8).map(line));
   }
@@ -2751,13 +2701,13 @@ export default class Mentions extends View {
       .child(div().flex_none().w(4).h_full().bg(c.brand))
       .child(v_flex().flex_1().min_w(0).h_full().px(10).pt(9).pb(8).gap(5).overflow_hidden()
         .child(h_flex().flex_none().h(18).gap(6).items_center().min_w(0)
-          .child(h_flex().flex_none().size(18).items_center().justify_center().rounded(5).bg(c.brand)
-            .child(div().text_size(10).font_semibold().line_height("12px").text_color("#ffffff").child(initial)))
-          .child(label(c.site).flex_1().text_size(10).font_medium().line_height("14px").text_color(alpha(t.foreground, "b3"))))
-        .when(Boolean(c.kicker), (el) => el.child(label(c.kicker).flex_none().h(12).text_size(8).line_height("12px").font_medium().text_color(t.dim)))
-        .child(div().flex_none().min_w(0).max_h(34).overflow_hidden().text_size(12).line_height("17px").font_semibold()
+          .child(h_flex().flex_none().size(18).items_center().justify_center().rounded(RADIUS.sm).bg(c.brand)
+            .child(div().text_size(TEXT.micro).font_semibold().line_height("12px").text_color("#ffffff").child(initial)))
+          .child(label(c.site).flex_1().text_size(TEXT.micro).font_medium().line_height("14px").text_color(alpha(t.foreground, "b3"))))
+        .when(Boolean(c.kicker), (el) => el.child(label(c.kicker).flex_none().h(12).text_size(TEXT.micro).line_height("12px").font_medium().text_color(t.dim)))
+        .child(div().flex_none().min_w(0).max_h(34).overflow_hidden().text_size(TEXT.body).line_height("17px").font_semibold()
           .whitespace_normal().text_color(t.foreground).child(c.title))
-        .when(Boolean(c.sub), (el) => el.child(mono(label(c.sub).flex_none().h(12).text_size(8).line_height("12px").text_color(t.dim)))));
+        .when(Boolean(c.sub), (el) => el.child(mono(label(c.sub).flex_none().h(12).text_size(TEXT.micro).line_height("12px").text_color(t.dim)))));
   }
 
   // CSV/TSV as a small table: a header row and the first rows, cells cut short.
@@ -2772,7 +2722,7 @@ export default class Mentions extends View {
           const s = row[ci] ?? "";
           return div().flex_1().min_w(0).px(5).h_full().flex().items_center()
             .when(ci > 0, (el) => el.border_l(1).border_color(alpha(t.foreground, "0c")))
-            .child(div().min_w(0).w_full().truncate().text_size(8)
+            .child(div().min_w(0).w_full().truncate().text_size(TEXT.micro)
               .when(ri === 0, (el) => el.font_semibold().text_color(alpha(t.foreground, "d9")))
               .when(ri > 0, (el) => el.text_color(alpha(t.foreground, "a6")))
               .when(ri > 0 && numeric(s), (el) => mono(el.text_right()))
@@ -2784,10 +2734,9 @@ export default class Mentions extends View {
   codeFace(face, t) {
     return div().relative().size_full().min_w(0).overflow_hidden().bg(alpha(t.foreground, "06"))
       .child(mono(v_flex().size_full().min_w(0).px(8).pt(7).gap(1)
-        .children(face.lines.slice(0, 8).map((ln) => div().h(11).min_w(0).whitespace_nowrap().overflow_hidden()
-          .text_size(8).text_color(alpha(t.foreground, "b3")).child(ln || " ")))))
-      .child(div().absolute().right(5).bottom(5).px(5).py(1).rounded(4).bg(t.raised).border_1().border_color(alpha(t.foreground, "14"))
-        .text_size(8).font_medium().text_color(t.dim).child(face.lang));
+        .children(face.lines.slice(0, 7).map((ln) => div().h(13).line_height("13px").min_w(0).whitespace_nowrap().overflow_hidden()
+          .text_size(TEXT.micro).text_color(alpha(t.foreground, "b3")).child(ln || " ")))))
+      .child(badge(t, undefined, face.lang, { ruled: true }).absolute().right(5).bottom(5).bg(t.raised));
   }
 
   artifactCard(r, v, t) {
@@ -2798,12 +2747,12 @@ export default class Mentions extends View {
     const thumb = this.artifactThumb(r, t);
     const showCorner = this.hoverCard === r.id || selected;
     const face = external && showCorner
-      ? thumb.child(h_flex().absolute().top(6).right(6).size(20).items_center().justify_center().rounded(5)
+      ? thumb.child(h_flex().absolute().top(6).right(6).size(BADGE.md.h).items_center().justify_center().rounded(RADIUS.sm)
         .bg(alpha(t.background, "e6")).border_1().border_color(alpha(t.foreground, "26"))
         .accessibility_label("Opens in your browser")
         .child(svg(`${MOD}/icons/arrow-up-right.svg`).size(12).text_color(t.foreground)))
       : annotatable && showCorner
-        ? thumb.child(h_flex().id(`m-art-ann-${r.id}`).absolute().top(6).right(6).size(22).items_center().justify_center().rounded(5)
+        ? thumb.child(h_flex().id(`m-art-ann-${r.id}`).absolute().top(6).right(6).size(BADGE.md.h).items_center().justify_center().rounded(RADIUS.sm)
           .bg(alpha(t.background, "eb")).border_1().border_color(alpha(t.foreground, "28")).cursor_pointer()
           .role("button").accessibility_label("Annotate in Plannotator").tooltip("Annotate in Plannotator (a)")
           .hover((s) => s.bg(alpha(t.accent, "33")).border_color(t.accent))
@@ -2816,7 +2765,7 @@ export default class Mentions extends View {
           .child(svg(`${MOD}/icons/plannotator.svg`).size(12).flex_none().text_color(t.foreground)))
         : thumb;
 
-    return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(8).border_1().cursor_pointer()
+    return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(RADIUS.lg).border_1().cursor_pointer()
       .border_color(ringed ? t.accent : selected ? alpha(t.foreground, "26") : alpha(t.foreground, "10"))
       .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
       .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
@@ -2827,10 +2776,10 @@ export default class Mentions extends View {
       }))
       .child(face)
       .child(v_flex().min_w(0).gap(1).px(2)
-        .child(label(r.name).text_size(12).font_medium().text_color(t.foreground))
+        .child(label(r.name).text_size(TEXT.body).font_medium().text_color(t.foreground))
         .child(h_flex().items_center().gap(6)
-          .child(label(this.cardTypeLabel(r)).flex_1().text_size(11).text_color(t.dim))
-          .child(mono(div().flex_none().text_size(10).text_color(alpha(t.foreground, "66")).child(r.age)))));
+          .child(label(this.cardTypeLabel(r)).flex_1().text_size(TEXT.label).text_color(t.dim))
+          .child(mono(div().flex_none().text_size(TEXT.micro).text_color(alpha(t.foreground, "66")).child(r.age)))));
   }
 
   artifactsGrid(v, t) {
@@ -2849,18 +2798,15 @@ export default class Mentions extends View {
         if (cardRows >= limit) { hidden += sec.gone && sec.isClosed ? 0 : sec.items.length; return; }
         if (sec.gone) {
           const selected = v.selId === GONE.id;
-          children.push(h_flex().id("m-art-gone").mt(si === 0 ? 4 : 12).mb(6).px(4).h(24).gap(6).items_center().rounded(5).cursor_pointer()
-            .border_1().border_color(selected && this.usingKeys ? t.accent : "#00000000")
-            .when(selected, (s) => s.bg(alpha(t.foreground, "10")))
-            .hover((s) => s.bg(alpha(t.foreground, "0a")))
-            .role("button").accessibility_label(`${sec.label}, ${sec.count} ${sec.count === 1 ? "file" : "files"}`)
+          children.push(sectionHead(t, "m-art-gone", sec.label, { px: 4, arrow: `${MOD}/icons/chevron-${sec.isClosed ? "right" : "down"}.svg`,
+            toggle: (cx) => { this.usingKeys = false; this.toggle(GONE.id, cx); } })
+            .mt(si === 0 ? 4 : 12).mb(6).rounded(RADIUS.md).border_1().border_color(selected && this.usingKeys ? t.accent : "#00000000")
+            .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
+            .accessibility_label(`${sec.label}, ${sec.count} ${sec.count === 1 ? "file" : "files"}`)
             .tooltip("Files the agent named that are no longer on disk")
-            .on_click((_e, cx) => { this.usingKeys = false; this.toggle(GONE.id, cx); })
-            .child(svg(`${MOD}/icons/chevron-${sec.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-            .child(div().text_size(12).font_medium().text_color(t.muted).child(sec.label))
-            .child(mono(div().text_size(11).text_color(t.dim).child(String(sec.count)))));
+            .child(count(t, sec.count)));
           if (sec.isClosed) return;
-        } else children.push(div().px(4).pt(si === 0 ? 4 : 12).pb(6).text_size(12).font_medium().text_color(t.muted).child(sec.label));
+        } else children.push(sectionLabel(t, sec.label).px(4).pt(si === 0 ? 4 : 12).pb(6));
         for (let i = 0; i < sec.items.length; i += cols) {
           if (cardRows >= limit) { hidden += sec.items.length - i; break; }
           cardRows++;
@@ -2873,7 +2819,7 @@ export default class Mentions extends View {
     }
     // Only a window of card rows is built: a long session used to build every card (3,800 elements for 305 artifacts)
     // on every repaint, hover and key press. The window grows as the grid is scrolled or the selection walks past it.
-    if (hidden > 0) children.push(div().id("m-art-more").px(4).py(8).text_size(11).text_color(t.dim).text_center()
+    if (hidden > 0) children.push(div().id("m-art-more").px(4).py(8).text_size(TEXT.label).text_color(t.dim).text_center()
       .child(`${hidden} more\u2026`));
     return v_flex().flex_1().min_h(0).w_full()
       .child(this.categoryBar(v, t))
@@ -2910,16 +2856,13 @@ export default class Mentions extends View {
   browserDialogBox(t) {
     const d = this.bDialog;
     if (!d) return null;
-    const btn = (id, text, primary, fn) => h_flex().id(id).h(26).px(10).items_center().rounded(6).text_size(11).font_medium().cursor_pointer()
-      .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
-      .when(!primary, (el) => el.border_1().border_color(t.input))
-      .hover((s) => s.opacity(0.9)).on_click((_e, cx) => { fn(); cx.notify(); }).child(text);
+    const btn = (id, text, primary, fn) => button(t, id, { variant: primary ? "primary" : "outline", text, surface: "card", act: (cx) => { fn(); cx.notify(); } });
     const leave = d.kind === "beforeunload";
     return div().absolute().top(0).left(0).size_full().flex().items_start().justify_center().pt(32).bg("#00000066")
       .on_mouse_down("left", () => this.keepClickFocus())
-      .child(v_flex().w(340).max_w("90%").p(14).gap(10).rounded(8).bg(t.popover).border_1().border_color(t.border)
-        .child(div().text_size(12).text_color(t.foreground).whitespace_normal().child(leave ? "Leave this page?" : d.message || " "))
-        .when(d.kind === "prompt", (el) => el.child(Input.new(this.dialogInput).h(26).text_size(12)))
+      .child(v_flex().w(340).max_w("90%").p(14).gap(10).rounded(RADIUS.lg).bg(t.popover).border_1().border_color(t.border)
+        .child(div().text_size(TEXT.body).text_color(t.foreground).whitespace_normal().child(leave ? "Leave this page?" : d.message || " "))
+        .when(d.kind === "prompt", (el) => el.child(Input.new(this.dialogInput).h(ROW.md).text_size(TEXT.body)))
         .child(h_flex().gap(6).justify_end()
           .when(d.kind !== "alert", (el) => el.child(btn("m-dlg-cancel", leave ? "Stay" : "Cancel", false, () => this.answerBrowserDialog(false))))
           .child(btn("m-dlg-ok", leave ? "Leave" : "OK", true, () => this.answerBrowserDialog(true)))));
@@ -2930,8 +2873,8 @@ export default class Mentions extends View {
       const ql = st.qlLarge || this.qlThumbs.get(r.path);
       return v_flex().size_full().p(16).gap(10).items_center().justify_center().bg(t.background)
         .when(Boolean(ql), (el) => el.child(h_flex().flex_1().min_h(140).w_full().items_center().justify_center().overflow_hidden()
-          .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
-        .child(div().text_size(11).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
+          .rounded(RADIUS.lg).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
+        .child(div().text_size(TEXT.label).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
           .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
@@ -2968,7 +2911,7 @@ export default class Mentions extends View {
       .on_key_down((e, cx) => { if (this.browserKey(e, cx)) cx.stop_propagation(); })
       .children(layers.length ? layers : [
         v_flex().size_full().items_center().justify_center().gap(6)
-          .child(div().text_size(12).text_color(t.dim).child(this.bStatus || "Loading page…")),
+          .child(div().text_size(TEXT.body).text_color(t.dim).child(this.bStatus || "Loading page…")),
       ])
       .when(Boolean(dialog), (el) => el.child(dialog));
     for (const k of BROWSER_CLAIMED) area.on_action(`mentions-browser::${k}`, (_e, cx) => this.browserClaimed(k, cx));
@@ -2982,21 +2925,16 @@ export default class Mentions extends View {
     const typeLabel = r.typeLabel || fileTypeLabel(r);
     const shownPath = shortPath(r.path ?? "", this.state.home ?? home(), 64);
     const rateLabel = `${Number(a.rate || 1)}×`;
-    const skipBtn = (id, labelText, delta) => h_flex().id(id).h(28).px(8).items_center().justify_center().rounded(6)
-      .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.muted).cursor_pointer()
-      .role("button").accessibility_label(`Seek ${labelText}`).tooltip(`Seek ${labelText}`)
-      .hover((s) => s.bg(alpha(t.foreground, "14")).text_color(t.foreground))
-      .on_click((_e, cx) => this.audioSkip(delta, cx))
-      .child(mono(div().child(labelText)));
+    const audioBtn = (id, tipText, act, o) => mono(button(t, id, { size: "compact", surface: "card", ...o, act })).accessibility_label(tipText).tooltip(tipText);
+    const skipBtn = (id, labelText, delta) => audioBtn(id, `Seek ${labelText}`, (cx) => this.audioSkip(delta, cx), { variant: "outline", text: labelText });
+    const spedUp = Boolean(a.rate && Math.abs(a.rate - 1) > 0.05);
 
     return v_flex().id("m-audio-player").size_full().p(20).items_center().justify_center().bg(t.background)
-      .child(v_flex().w_full().max_w(420).p(18).gap(14).rounded(12)
+      .child(v_flex().w_full().max_w(420).p(18).gap(14).rounded(RADIUS.lg)
         .bg(t.chrome).border_1().border_color(alpha(t.foreground, "14"))
         .child(h_flex().gap(8).items_center().min_w(0)
-          .child(h_flex().h(20).px(7).flex_none().items_center().rounded(5)
-            .bg(alpha(t.foreground, "12")).text_size(10).font_semibold().text_color(t.muted)
-            .child(div().child(typeLabel)))
-          .child(label(r.name).flex_1().text_size(13).font_semibold().text_color(t.foreground)))
+          .child(badge(t, undefined, typeLabel, { size: "md", strong: true }))
+          .child(label(r.name).flex_1().text_size(TEXT.title).font_semibold().text_color(t.foreground)))
         .child(v_flex().gap(6)
           .child(div().id("m-audio-bar").w_full().h(18).flex().items_center().cursor_pointer()
             .role("slider").accessibility_label("Audio timeline")
@@ -3005,15 +2943,15 @@ export default class Mentions extends View {
               const x = e.local_position?.x ?? 0;
               if (w > 0 && a.duration > 0) this.audioSeek(Math.max(0, Math.min(1, x / w)) * a.duration, cx);
             })
-            .child(div().relative().w_full().h(6).rounded(3).bg(alpha(t.foreground, "16")).overflow_hidden()
-              .child(div().h_full().w(pctStr).rounded(3).bg(t.accent))))
+            .child(div().relative().w_full().h(6).rounded_full().bg(alpha(t.foreground, "16")).overflow_hidden()
+              .child(div().h_full().w(pctStr).rounded_full().bg(t.accent))))
           .child(h_flex().justify_between().items_center()
-            .child(mono(div().id("m-audio-time").text_size(11).text_color(t.muted).child(formatAudioTime(a.time))))
-            .child(mono(div().id("m-audio-duration").text_size(11).text_color(t.dim).child(a.duration > 0 ? formatAudioTime(a.duration) : "–:––")))))
+            .child(mono(div().id("m-audio-time").text_size(TEXT.label).text_color(t.muted).child(formatAudioTime(a.time))))
+            .child(mono(div().id("m-audio-duration").text_size(TEXT.label).text_color(t.dim).child(a.duration > 0 ? formatAudioTime(a.duration) : "–:––")))))
         .child(h_flex().gap(8).items_center().justify_between()
           .child(h_flex().gap(6).items_center()
             .child(skipBtn("m-audio-back", "-10s", -10))
-            .child(h_flex().id("m-audio-play").size(36).flex_none().items_center().justify_center().rounded(18)
+            .child(h_flex().id("m-audio-play").size(36).flex_none().items_center().justify_center().rounded_full()
               .bg(t.accent).cursor_pointer()
               .role("button").accessibility_label(a.playing ? "Pause (Space)" : "Play (Space)").tooltip(a.playing ? "Pause (Space)" : "Play (Space)")
               .hover((s) => s.opacity(0.9))
@@ -3021,22 +2959,11 @@ export default class Mentions extends View {
               .child(svg(`${MOD}/icons/${a.playing ? "pause" : "play"}.svg`).size(15).flex_none().text_color(t.background)))
             .child(skipBtn("m-audio-fwd", "+10s", 10)))
           .child(h_flex().gap(6).items_center()
-            .child(h_flex().id("m-audio-rate").h(26).px(8).items_center().justify_center().rounded(6)
-              .bg(a.rate && Math.abs(a.rate - 1) > 0.05 ? alpha(t.accent, "1c") : alpha(t.foreground, "0a"))
-              .text_size(11).font_medium()
-              .text_color(a.rate && Math.abs(a.rate - 1) > 0.05 ? t.accent : t.muted)
-              .cursor_pointer().role("button").accessibility_label("Playback speed (r)").tooltip("Cycle speed (r)")
-              .hover((s) => s.bg(alpha(t.foreground, "14")))
-              .on_click((_e, cx) => this.audioCycleRate(cx))
-              .child(mono(div().child(rateLabel))))
-            .child(h_flex().id("m-audio-mute").size(26).items_center().justify_center().rounded(6)
-              .bg(a.muted ? alpha(t.accent, "1c") : alpha(t.foreground, "0a")).cursor_pointer()
-              .role("button").accessibility_label(a.muted ? "Unmute (m)" : "Mute (m)").tooltip(a.muted ? "Unmute (m)" : "Mute (m)")
-              .hover((s) => s.bg(alpha(t.foreground, "14")))
-              .on_click((_e, cx) => this.audioToggleMute(cx))
-              .child(svg(`${MOD}/icons/${a.muted ? "volume-x" : "volume-2"}.svg`).size(13).flex_none().text_color(a.muted ? t.accent : t.muted)))))
-        .when(Boolean(shownPath), (el) => el.child(mono(label(shownPath).text_size(10).text_color(t.dim))))
-        .child(div().text_size(10).text_color(t.dim).child("Space play/pause · ←/→ seek 5s · m mute · r speed")));
+            .child(audioBtn("m-audio-rate", "Playback speed (r)", (cx) => this.audioCycleRate(cx), { text: rateLabel, on: spedUp, color: spedUp ? t.accent : undefined }))
+            .child(audioBtn("m-audio-mute", a.muted ? "Unmute (m)" : "Mute (m)", (cx) => this.audioToggleMute(cx),
+              { icon: `${MOD}/icons/${a.muted ? "volume-x" : "volume-2"}.svg`, on: Boolean(a.muted), color: a.muted ? t.accent : undefined }))))
+        .when(Boolean(shownPath), (el) => el.child(mono(label(shownPath).text_size(TEXT.micro).text_color(t.dim))))
+        .child(div().text_size(TEXT.micro).text_color(t.dim).child("Space play/pause · ←/→ seek 5s · m mute · r speed")));
   }
 
   previewView(t, opts = {}) {
@@ -3061,19 +2988,12 @@ export default class Mentions extends View {
     const nav = this.previewNav();
     const showNav = Boolean(nav && nav.index >= 0 && nav.total > 1);
     const navPos = showNav ? `${nav.index + 1} / ${nav.total}` : "";
-    const iconBtn = (id, icon, tipText, disabled, onClick) => h_flex().id(`m-p-${id}`).size(24).flex_none().items_center().justify_center().rounded(5)
-      .tooltip(tipText).role("button").accessibility_label(tipText)
-      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10"))).on_click(onClick))
-      .child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? alpha(t.foreground, "30") : t.muted));
+    const iconBtn = (id, icon, tipText, disabled, onClick) => button(t, `m-p-${id}`, { icon: `${MOD}/icons/${icon}.svg`, label: tipText, disabled })
+      .tooltip(tipText).when(!disabled, (el) => el.cursor_pointer().on_click(onClick));
 
     const topBar = v_flex().relative().flex_none().border_b(1).border_color(alpha(t.foreground, "12"))
       .child(h_flex().h(36).px(8).gap(4).items_center()
-        .child(h_flex().id("m-preview-back").h(24).px(6).gap(4).flex_none().items_center().rounded(5)
-          .bg(alpha(t.foreground, "0a")).text_size(11).font_medium().text_color(t.foreground).cursor_pointer()
-          .role("button").accessibility_label("Back to Mentions").hover((s) => s.bg(alpha(t.foreground, "14")))
-          .on_click((_e, cx) => this.closePreview(cx))
-          .child(svg(`${MOD}/icons/arrow-left.svg`).size(12).flex_none().text_color(t.muted))
-          .child(div().child("Back")))
+        .child(button(t, "m-preview-back", { text: "Back", icon: `${MOD}/icons/arrow-left.svg`, label: "Back to Mentions", act: (cx) => this.closePreview(cx) }))
         .when(isLiveWeb, (el) => el
           .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
           .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
@@ -3081,21 +3001,16 @@ export default class Mentions extends View {
             .child(iconBtn("fwd", "arrow-right", "Forward in page (⌥→)", !this.bNav.canForward, () => this.browserSend({ t: "forward" }))))
           .child(iconBtn("reload", "refresh-cw", "Reload (⌘R)", false, () => this.browserSend({ t: "reload" }))))
         .when(isPlannotator, (el) => el
-          .child(h_flex().h(20).px(6).gap(4).flex_none().items_center().rounded(4).bg(alpha(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent)
-            .child(svg(`${MOD}/icons/plannotator.svg`).size(10.5).flex_none())
-            .child(div().child(st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator"))))
-        .child(label(titleText).flex_1().px(4).text_size(12).font_medium().text_color(t.foreground).tooltip(shownPath))
+          .child(badge(t, undefined, st.plannotator?.terminal ? `Plannotator → ${st.plannotator.agentTitle}` : "Plannotator",
+            { size: "md", color: t.accent, strong: true, icon: `${MOD}/icons/plannotator.svg` })))
+        .child(label(titleText).flex_1().px(4).text_size(TEXT.body).font_medium().text_color(t.foreground).tooltip(shownPath))
         .when(showNav, (el) => el
           .child(iconBtn("prev", "chevron-left", "Previous (← or [)", !nav.prev, (_e, cx) => this.stepPreview(-1, cx)))
-          .child(mono(div().id("m-p-pos").flex_none().px(2).text_size(11).text_color(t.muted).child(navPos)))
+          .child(mono(div().id("m-p-pos").flex_none().px(2).text_size(TEXT.label).text_color(t.muted).child(navPos)))
           .child(iconBtn("next", "chevron-right", "Next (→ or ])", !nav.next, (_e, cx) => this.stepPreview(1, cx)))
           .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14"))))
-        .when(isLiveWeb, (el) => el.child(h_flex().id("m-p-zoom").h(22).px(5).flex_none().items_center().rounded(5)
-          .bg(this.bZoom !== 1 ? alpha(t.foreground, "12") : "#00000000").cursor_pointer()
-          .role("button").accessibility_label("Page zoom").tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")
-          .hover((s) => s.bg(alpha(t.foreground, "12")))
-          .on_click((_e, cx) => this.cycleBrowserZoom(cx))
-          .child(mono(div().text_size(10).text_color(this.bZoom !== 1 ? t.foreground : t.dim).child(`${Math.round(this.bZoom * 100)}%`)))))
+        .when(isLiveWeb, (el) => el.child(mono(button(t, "m-p-zoom", { text: `${Math.round(this.bZoom * 100)}%`, label: "Page zoom", size: "micro", on: this.bZoom !== 1, act: (cx) => this.cycleBrowserZoom(cx) }))
+          .tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
         .when(!isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
         .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
@@ -3109,7 +3024,7 @@ export default class Mentions extends View {
       body = this.browserViewport(t, r, st, openExternal);
     } else if (st.loading) {
       body = h_flex().size_full().items_center().justify_center().bg(t.background)
-        .child(div().text_size(12).text_color(t.dim).child(isPlannotator ? "Starting Plannotator…" : "Loading preview…"));
+        .child(div().text_size(TEXT.body).text_color(t.dim).child(isPlannotator ? "Starting Plannotator…" : "Loading preview…"));
     } else if (st.error) {
       body = v_flex().size_full().items_center().justify_center().bg(t.background)
         .child(emptyState(t, isPlannotator
@@ -3121,8 +3036,8 @@ export default class Mentions extends View {
       body = this.audioPreview(t, r, st);
     } else if (kind === "image") {
       const cached = this.cached.get(r.path);
-      const pillBtn = (id, icon, text, disabled, delta) => h_flex().id(`m-p-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded(12)
-        .role("button").accessibility_label(text).text_size(11).font_medium()
+      const pillBtn = (id, icon, text, disabled, delta) => h_flex().id(`m-p-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded_full()
+        .role("button").accessibility_label(text).text_size(TEXT.label).font_medium()
         .text_color(disabled ? alpha(t.foreground, "30") : t.muted)
         .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "10")).text_color(t.foreground))
           .on_click((_e, cx) => { cx.stop_propagation(); this.stepPreview(delta, cx); }))
@@ -3131,15 +3046,15 @@ export default class Mentions extends View {
         .when(delta > 0, (el) => el.child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(disabled ? alpha(t.foreground, "30") : t.muted)));
       body = v_flex().size_full().p(12).gap(10).items_center().bg(t.background)
         .child(h_flex().flex_1().min_h(0).w_full().items_center().justify_center()
-          .child(cached ? image(cached).max_w_full().max_h_full() : div().text_size(12).text_color(t.dim).child("Preview unavailable")))
-        .when(showNav, (el) => el.child(h_flex().id("m-p-pill").flex_none().h(32).px(4).gap(2).items_center().rounded(16)
+          .child(cached ? image(cached).max_w_full().max_h_full() : div().text_size(TEXT.body).text_color(t.dim).child("Preview unavailable")))
+        .when(showNav, (el) => el.child(h_flex().id("m-p-pill").flex_none().h(32).px(4).gap(2).items_center().rounded_full()
           .bg(alpha(t.foreground, "0a")).border_1().border_color(alpha(t.foreground, "14"))
           .child(pillBtn("prev", "chevron-left", "Prev", !nav.prev, -1))
-          .child(mono(div().px(8).text_size(11).text_color(t.foreground).child(navPos)))
+          .child(mono(div().px(8).text_size(TEXT.label).text_color(t.foreground).child(navPos)))
           .child(pillBtn("next", "chevron-right", "Next", !nav.next, 1))));
     } else if (kind === "markdown" && st.mode === "preview") {
       body = div().id("m-preview-md").size_full().overflow_y_scrollbar().px(14).py(12).bg(t.background)
-        .child(TextView.markdown(`m-md-${this.previewSeq}-${r.path}`, st.text ?? "").selectable(true).scrollable(false).text_size(13));
+        .child(TextView.markdown(`m-md-${this.previewSeq}-${r.path}`, st.text ?? "").selectable(true).scrollable(false).text_size(TEXT.title));
     } else if ((kind === "text" || st.mode === "source") && st.editor) {
       body = div().id("m-preview-code").size_full().min_w(0).overflow_hidden().bg(t.background)
         .on_mouse_down("left", () => this.keepClickFocus())
@@ -3152,16 +3067,16 @@ export default class Mentions extends View {
         : "First page preview · Open in Default app to read all pages";
       body = v_flex().size_full().p(14).gap(12).items_center().justify_center().overflow_y_scrollbar().bg(t.background)
         .when(Boolean(ql), (el) => el.child(h_flex().relative().flex_1().min_h(160).w_full().items_center().justify_center().overflow_hidden()
-          .rounded(8).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome)
+          .rounded(RADIUS.lg).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome)
           .child(image(ql).max_w_full().max_h_full())
-          .when(kind === "video", (vEl) => vEl.child(h_flex().absolute().size(48).items_center().justify_center().rounded(24)
+          .when(kind === "video", (vEl) => vEl.child(h_flex().absolute().size(48).items_center().justify_center().rounded_full()
             .bg(alpha("#000000", "a6")).border_1().border_color(alpha("#ffffff", "4d")).cursor_pointer()
             .on_click(openExternal)
             .child(svg(`${MOD}/icons/play.svg`).size(20).text_color("#ffffff"))))))
         .when(!ql, (el) => el.child(v_flex().items_center().gap(8).py(24)
           .child(svg(`${MOD}/icons/${kind === "video" ? "film" : "file-text"}.svg`).size(28).text_color(t.dim))
-          .child(div().text_size(12).text_color(t.muted).child(r.name))))
-        .child(div().text_size(11).text_color(t.dim).text_center().whitespace_normal().child(note))
+          .child(div().text_size(TEXT.body).text_color(t.muted).child(r.name))))
+        .child(div().text_size(TEXT.label).text_color(t.dim).text_center().whitespace_normal().child(note))
         .child(actionButton(t, { id: "p-media-open", text: "Open in Default app", icon: "app-window", primary: true, onClick: openExternal }));
     }
 
@@ -3178,14 +3093,14 @@ export default class Mentions extends View {
       onClick: (_e, cx) => this.act(key, r, cx),
     });
     return v_flex().flex_none().gap(8).px(12).py(10)
-      .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "05")).text_size(12)
+      .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "05")).text_size(TEXT.body)
       .when(d.isImg && this.cached.has(r.path), (el) => el.child(this.preview(r, 128, t)))
       .child(h_flex().items_center().gap(8)
         .when(!d.isHeader, (el) => el.child(kindBadge(t, d.kind, d.letter, d.isUrl)))
         .when(d.isHeader && d.isFolder, (el) => el.child(svg(`${MOD}/icons/folder.svg`).size(14).flex_none().text_color(t.dim)))
-        .child(label(d.name).flex_1().font_semibold().text_size(13).text_color(t.foreground))
-        .child(mono(div().flex_none().text_size(11).text_color(t.dim).child(d.meta))))
-      .child(mono(div().w_full().min_w(0).whitespace_normal().text_size(11).text_color(t.dim).child(d.path)))
+        .child(label(d.name).flex_1().font_semibold().text_size(TEXT.title).text_color(t.foreground))
+        .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(d.meta))))
+      .child(mono(div().w_full().min_w(0).whitespace_normal().text_size(TEXT.label).text_color(t.dim).child(d.path)))
       .child(d.isHeader ? this.hints(t, [[["↵"], "fold or unfold"], [["l"], "step in"]]) :
         h_flex().flex_wrap().items_center().gap(4)
           .when(!r?.gone, (el) => el.child(actBtn(this.isExternal(r) ? "Open" : "Preview", "enter", this.isExternal(r) ? "external-link" : "eye", "↵")))
@@ -3227,8 +3142,8 @@ export default class Mentions extends View {
     const inFiles = v.view === "files";
     const hasBrowser = inFiles && Boolean(this.browser?.roots?.length);
     const browserExpanded = hasBrowser && this.browser.isExpanded();
-    const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13)
-      .when(overlay, (s) => s.border_1().border_color(t.border).rounded(12))
+    const el = v_flex().id("m-root").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(TEXT.title)
+      .when(overlay, (s) => s.border_1().border_color(t.border).rounded(RADIUS.xl))
       .overflow_hidden().track_focus(this.listFocus).tab_index(0)
       .on_mouse_down("left", () => this.rootMouseDown())
       .on_size_change((size, cx) => {

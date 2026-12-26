@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const modelSrc = fs.readFileSync(path.join(__dirname, "fb-model.js"), "utf8").replace(/^export /gm, "");
 const ctx = vm.createContext({ Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map });
 vm.runInContext(
-  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
+  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, feedbackTargetLine, withFeedbackTarget, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
   ctx,
 );
 const fb = ctx.fb;
@@ -222,13 +222,72 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   assert.equal(fb.codeFenceLang("Makefile"), "makefile");
 }
 
-// 6. Contract check on fb-actions.js: Preview is primary, and no Herdr Files button exists.
+// 5b. Delivered feedback names what it is on: `plannotator --json` returns bare feedback, so the runner adds the target.
 {
-  const actionsSrc = fs.readFileSync(path.join(__dirname, "fb-actions.js"), "utf8");
-  assert.ok(!/Herdr Files|t3-files\.open|openInFiles/i.test(actionsSrc), "fb-actions must never include a Herdr Files button");
-  assert.match(actionsSrc, /id:\s*"preview".*primary:\s*true/, "Preview must be the primary action");
-  const viewSrc = fs.readFileSync(path.join(__dirname, "fb-view.js"), "utf8");
-  assert.ok(!/Herdr Files|t3-files\.open/i.test(viewSrc), "fb-view must never render a Herdr Files button");
+  eq(fb.parsePlannotatorResult(JSON.stringify({ decision: "annotated", feedback: "# File Feedback\n\nfix", target: "/p/a.md" })),
+    { shouldSend: true, decision: "annotated", message: "# File Feedback\n\nfix", target: "/p/a.md" });
+  eq(fb.parsePlannotatorResult('{"decision":"annotated","feedback":"fix","target":["/p/a.md","/p/b.md"]}').target, ["/p/a.md", "/p/b.md"]);
+  eq(fb.parsePlannotatorResult('{"decision":"dismissed","target":"/p/a.md"}'), { shouldSend: false, decision: "dismissed", message: "" });
+
+  assert.equal(fb.feedbackTargetLine({ recordTarget: "/rec/a.md", target: "/start/a.md" }), "File: /rec/a.md");
+  assert.equal(fb.feedbackTargetLine({ target: "/start/a.md" }), "File: /start/a.md");
+  assert.equal(fb.feedbackTargetLine({ target: "/start/dir", isFolder: true }), "Folder: /start/dir");
+  assert.equal(fb.feedbackTargetLine({ recordTarget: ["/a.md", "/b.md"] }), "Files: /a.md, /b.md");
+  assert.equal(fb.feedbackTargetLine({ target: "https://x.dev/p" }), "URL: https://x.dev/p");
+  assert.equal(fb.feedbackTargetLine({ mode: "review", target: "ignored", commit: "abc1234", cwd: "/repo" }), "Commit: abc1234 in /repo");
+  assert.equal(fb.feedbackTargetLine({}), "");
+
+  assert.equal(fb.withFeedbackTarget("# File Feedback\n\n## 1. fix", "File: /a.md"), "# File Feedback\n\nFile: /a.md\n\n## 1. fix");
+  assert.equal(fb.withFeedbackTarget("just words", "File: /a.md"), "File: /a.md\n\njust words");
+  assert.equal(fb.withFeedbackTarget("# Markdown Annotations\n\nFile: /a.md\n\nx", "File: /a.md"), "# Markdown Annotations\n\nFile: /a.md\n\nx", "named once");
+  assert.equal(fb.withFeedbackTarget("Target: Q3", "File: /a.md"), "File: /a.md\n\nTarget: Q3", "the person's own words never hide the path");
+  assert.equal(fb.withFeedbackTarget("x", ""), "x");
+}
+
+// 5c. The runner end to end: the message `hc send` gets. A temp HOME puts the fake `plannotator` and `hc` first on the runner's PATH.
+{
+  const os = require("node:os");
+  const { spawnSync } = require("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fb-plannotator-"));
+  const bin = path.join(tmp, ".local", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const sentFile = path.join(tmp, "sent.txt");
+  const outFile = path.join(tmp, "plannotator-out.txt");
+  fs.writeFileSync(path.join(bin, "plannotator"), `#!/bin/sh\ncat >/dev/null 2>&1 <&0 || true\ncat "${outFile}"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "hc"), `#!/bin/sh\n[ "$1" = send ] && printf '%s' "$3" > "${sentFile}"\n`, { mode: 0o755 });
+  const doc = path.join(tmp, "notes.md");
+  fs.writeFileSync(doc, "# Notes\n");
+  const repo = path.join(tmp, "repo");
+  fs.mkdirSync(repo);
+  const git = (...a) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { cwd: repo, encoding: "utf8" });
+  git("init", "-q");
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  git("add", "a.txt");
+  git("commit", "-qm", "a");
+  const sha = git("rev-parse", "HEAD").stdout.trim();
+  const script = path.join(__dirname, "plannotator-session.mjs");
+  const run = (stdout, extra) => {
+    fs.writeFileSync(outFile, stdout);
+    fs.rmSync(sentFile, { force: true });
+    const r = spawnSync(process.execPath, [script, "run", "--id", "t", "--state", path.join(tmp, "state.json"), "--terminal", "w/1", ...extra], {
+      encoding: "utf8",
+      timeout: 20000,
+      env: { ...process.env, HOME: tmp },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return fs.existsSync(sentFile) ? fs.readFileSync(sentFile, "utf8") : null;
+  };
+  const feedback = "# File Feedback\n\n## 1. Feedback on: \"x\"\n> fix it";
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback, target: "/rec/notes.md" }), ["--target", doc]),
+    `# File Feedback\n\nFile: /rec/notes.md\n\n## 1. Feedback on: "x"\n> fix it`, "JSON with target: the record's target");
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback }), ["--target", doc]),
+    `# File Feedback\n\nFile: ${doc}\n\n## 1. Feedback on: "x"\n> fix it`, "JSON without target: the started target");
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback }), ["--target", tmp]).split("\n")[2], `Folder: ${tmp}`);
+  assert.equal(run("fix the intro", ["--target", doc]), `File: ${doc}\n\nfix the intro`, "plaintext output");
+  assert.equal(run(JSON.stringify({ decision: "annotated", message: "# Code Review\n\nnit" }), ["--mode", "review", "--commit", sha, "--cwd", repo]),
+    `# Code Review\n\nCommit: ${sha} in ${repo}\n\nnit`, "review mode names the commit");
+  assert.equal(run(JSON.stringify({ decision: "dismissed", target: doc }), ["--target", doc]), null, "dismissed sends nothing");
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 // 7. previewMode, HTML titles and sizes: a consumer's mode wins; binaries are never text.
@@ -298,7 +357,7 @@ const viewCheck = (() => {
   const vctx = vm.createContext({
     Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map, Promise, Date, console,
     div: () => element("div"), svg: (s) => element("svg", s), image: (s) => element("image", s),
-    v_flex: () => element("v_flex"), h_flex: () => element("h_flex"), InputState: { new: () => ({ on() {}, value: () => "" }) }, Input: { new: () => element("input") },
+    v_flex: () => element("v_flex"), h_flex: () => element("h_flex"), Popup: { new: (id, child) => element("popup").id(id).child(child) }, InputState: { new: () => ({ on() {}, value: () => "" }) }, Input: { new: () => element("input") },
     TextView: { markdown: (_id, text) => element("markdown", text) },
     ...herdr,
   });
@@ -320,10 +379,8 @@ const viewCheck = (() => {
       assert.equal(kit.find(pane, "fbt-pv-code"), null, `${n.name}: no text body`);
     }
     assert.deepEqual(reads, [], "no binary went through readTextFile");
-    const mp4 = browser.renderPreviewPane(t, nodes[0], browser.state.preview, cx);
     browser.openPreview(nodes[0].id, cx); await Promise.all(spawned.splice(0));
     assert.ok(kit.strings(browser.renderPreviewPane(t, nodes[0], browser.state.preview, cx)).includes("Video · 2.0 MB"), "the card says what and how big");
-    assert.ok(mp4);
 
     const html = nodes[3];
     browser.openPreview(html.id, cx); await Promise.all(spawned.splice(0));
@@ -343,6 +400,20 @@ const viewCheck = (() => {
     assert.ok(kit.find(pane, "fbt-pv-code"), "View source shows the text");
     assert.ok(kit.find(pane, "fbt-pv-back"), "Back pill closes the preview");
     assert.equal(kit.find(pane, "fbt-pv-pos"), null, "no Prev/Next for a lone HTML file");
+
+    // The selected file's actions: these and no others (no way into Herdr's own Files), Preview the one filled button.
+    const lt = new Proxy({}, { get: (_o, key) => key === "solid" ? "#ffffff" : "#888888" });
+    const md = node("notes.md");
+    const ab = new vctx.FileBrowser({ mod: "mods/x", id: "fba", adapter: { localPath: async (n) => n.path } }, cx);
+    ab.setRoots([md], cx);
+    ab.state = { ...ab.state, sel: md.id };
+    const buttons = kit.walk(kit.find(ab.render(lt, cx), "fba-action-btns")).filter((n) => n.key?.startsWith("fba-act-"));
+    eq(buttons.map((b) => b.key.slice("fba-act-".length)), ["preview", "annotate", "nvim", "open", "copy"]);
+    eq(buttons.filter((b) => b.style.bg === "#ffffff").map((b) => b.key), ["fba-act-preview"], "Preview is the primary action");
+    kit.fire(buttons[0], "on_click", {}, cx); await Promise.all(spawned.splice(0));
+    assert.equal(ab.state.preview?.id, md.id, "and opens the preview");
+    const head = kit.walk(ab.renderPreviewPane(lt, md, ab.state.preview, cx)).filter((n) => n.style.role === "button").map((n) => n.key);
+    eq(head, ["fba-pv-back", "fba-pv-source", "fba-pv-annotate", "fba-pv-nvim", "fba-pv-open", "fba-pv-copy", "fba-pv-expand"], "the preview's buttons");
 
     // 9. Images: linked under appHome() once and shown by that relative path; Prev/Next over images only.
     const imgs = [node("a.png"), node("b.svg"), node("c.jpg"), node("broken.png")];
