@@ -175,9 +175,14 @@ export function safeFeedbackLabel(value) {
   return /[/\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value) ? "" : value;
 }
 
-/** The `feedbackLabel` for a file on another machine: the base name of its path there, never of the copy made here. */
+/** The `feedbackLabel` when the file or the agent is on another machine: the base name of the file's own path, never of a copy made here. */
 export function remoteFeedbackLabel(remotePath) {
   return safeFeedbackLabel(typeof remotePath === "string" ? remotePath.split("/").pop() : "");
+}
+
+/** Whether an hc address is another machine's terminal: `machine/tN`, where this computer's is a bare `tN`. */
+export function isRemoteTerminal(address) {
+  return typeof address === "string" && address.includes("/");
 }
 
 /** Put `line` under the feedback's `# …` title (Pi's Plannotator card reads that title first), or on top without one. */

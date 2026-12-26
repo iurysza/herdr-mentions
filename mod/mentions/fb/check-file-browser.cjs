@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const modelSrc = fs.readFileSync(path.join(__dirname, "fb-model.js"), "utf8").replace(/^export /gm, "");
 const ctx = vm.createContext({ Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map });
 vm.runInContext(
-  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, feedbackTargetLine, withFeedbackTarget, safeFeedbackLabel, remoteFeedbackLabel, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
+  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, feedbackTargetLine, withFeedbackTarget, safeFeedbackLabel, remoteFeedbackLabel, isRemoteTerminal, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
   ctx,
 );
 const fb = ctx.fb;
@@ -246,6 +246,7 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   eq(["/home/me/docs/notes.md", "/x/--state", "/x/my notes (1).md"].map(fb.remoteFeedbackLabel), ["notes.md", "--state", "my notes (1).md"]);
   eq(["/x/a\nb.md", "/x/a\u001b[2J", "/x/\u202egpj.md", "/x/a\\b.md", "/x/..", "/x/.", "/x/", "/x/  ", "", undefined, null].map(fb.remoteFeedbackLabel),
     Array(11).fill(""), "an unsafe name is no name");
+  eq(["box/t1", "t1", "", null].map(fb.isRemoteTerminal), [true, false, false, false]);
   eq(["a/b.md", "/etc/passwd", true, 7].map(fb.safeFeedbackLabel), ["", "", "", ""]);
 }
 
@@ -271,10 +272,10 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   git("commit", "-qm", "a");
   const sha = git("rev-parse", "HEAD").stdout.trim();
   const script = path.join(__dirname, "plannotator-session.mjs");
-  const run = (stdout, extra) => {
+  const run = (stdout, extra, terminal = "t1") => {
     fs.writeFileSync(outFile, stdout);
     fs.rmSync(sentFile, { force: true });
-    const r = spawnSync(process.execPath, [script, "run", "--id", "t", "--state", path.join(tmp, "state.json"), "--terminal", "w/1", ...extra], {
+    const r = spawnSync(process.execPath, [script, "run", "--id", "t", "--state", path.join(tmp, "state.json"), "--terminal", terminal, ...extra], {
       encoding: "utf8",
       timeout: 20000,
       env: { ...process.env, HOME: tmp },
@@ -327,6 +328,23 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   assert.equal(run(JSON.stringify({ decision: "approved", target: copy }), remote("notes.md")), null);
   assert.equal(run(JSON.stringify({ decision: "approved", message: `ok ${copy}`, target: copy }), remote("notes.md")), "File: notes.md\n\nok notes.md", "approved with notes");
   assert.equal(run(JSON.stringify({ decision: "annotated", feedback: `see ${copy}` }), ["--target", copy]), `File: ${copy}\n\nsee ${copy}`, "no label: unchanged");
+
+  // A file here, an agent there: the address alone is enough, whatever the caller left out.
+  const own = path.join(tmp, "own.md");
+  fs.writeFileSync(own, "# Own\n");
+  const ownFeedback = JSON.stringify({ decision: "annotated", feedback: `see ${own}`, target: own });
+  assert.equal(run(ownFeedback, ["--target", own, "--cwd", tmp], "box/t1"), "see this file", "no label");
+  assert.equal(run(ownFeedback, ["--target", own, "--feedback-label=own.md"], "box/t1"), "File: own.md\n\nsee own.md");
+  assert.equal(run(ownFeedback, ["--target", own], "t1"), `File: ${own}\n\nsee ${own}`, "both here: unchanged");
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback: `see ${own}`, target: "https://x.dev/p" }), ["--target", "https://x.dev/p"], "box/t1"),
+    "URL: https://x.dev/p\n\nsee own.md", "a URL is still named");
+  const shot = `**Attached images:**\n- [shot] \`${os.tmpdir()}/plannotator/shot.png\``, url = "https://x.dev/Users/p?q=1";
+  const urlFeedback = JSON.stringify({ decision: "annotated", feedback: shot, target: url }), named = `URL: ${url}\n\n**Attached images:**\n- [shot] \`shot.png\``;
+  assert.equal(run(urlFeedback, ["--target", url], "box/t1"), named, "an image on a URL's notes, by address");
+  for (const l of ["", "ignored", "a/b"]) assert.equal(run(urlFeedback, ["--target", url, `--feedback-label=${l}`], "t1"), named, "by label, whatever it says");
+  assert.equal(run(urlFeedback, ["--target", url], "t1"), `URL: ${url}\n\n${shot}`, "a URL, both here: unchanged");
+  assert.equal(run(JSON.stringify({ decision: "annotated", message: `# Code Review\n\nnit ${repo}/a.txt` }), ["--mode", "review", "--commit", sha, "--cwd", repo], "box/t1"),
+    `# Code Review\n\nCommit: ${sha}\n\nnit a.txt`, "a commit here: no folder");
 
   // The whole way through `start`: "" survives both hops, and a title that looks like the flag doesn't replace it.
   fs.writeFileSync(path.join(bin, "plannotator"), `#!/bin/sh\necho "http://127.0.0.1:43210/" >&2\nsleep 0.3\ncat "${outFile}"\n`, { mode: 0o755 });
@@ -483,6 +501,38 @@ const viewCheck = (() => {
     sent = await annotate(far, { machine: () => null, localPath: async () => null });
     eq([sent[sent.indexOf("--target") + 1], label(sent)], ["/home/me/notes.md", []]);
     eq(label(await annotate({ id: "u", name: "u", kind: "url", url: "https://x.dev" }, { machine: () => "box" })), []);
+
+    // A file here, an agent elsewhere or unknown: its name only. Both here: no label.
+    const mine = node("own.md", { path: "/h/own.md" }), here = { machine: () => null, localPath: async (n) => n.path, cwd: () => "/h" };
+    const cwdOf = (a) => (a.includes("--cwd") ? a[a.indexOf("--cwd") + 1] : null);
+    for (const [why, extra, want, cwd] of [
+      ["remote address", { terminal: () => "box/t1" }, ["--feedback-label=own.md"], null],
+      ["remote address, adapter wrong", { terminal: () => "box/t1", terminalMachine: () => null }, ["--feedback-label=own.md"], null],
+      ["unknown machine", { terminal: () => "t1", terminalMachine: () => undefined }, ["--feedback-label=own.md"], null],
+      ["known local", { terminal: () => "t1", terminalMachine: () => null }, [], "/h"],
+      ["no terminal", { terminal: () => "", terminalMachine: () => undefined }, [], "/h"],
+    ]) {
+      sent = await annotate(mine, { ...here, ...extra });
+      eq([label(sent), cwdOf(sent)], [want, cwd], why);
+    }
+    const link = { id: "u", name: "u", kind: "url", url: "https://x.dev" };
+    eq(label(await annotate(link, { ...here, terminal: () => "box/t1" })), ["--feedback-label="], "a URL to an agent elsewhere: cleaned");
+    eq(label(await annotate(link, { ...here, terminal: () => "t1" })), []);
+    eq(label(await annotate(link, { ...here, terminal: () => "t1", terminalMachine: () => undefined })), ["--feedback-label="], "unknown: scrubbed");
+
+    // Focus moves after the click, before the work starts and again while it runs: the clicked terminal and its machine stay a pair.
+    for (const [from, to, want] of [["box/t1", "t2", ["--feedback-label=own.md"]], ["t2", "box/t1", []]]) {
+      let at = from;
+      const late = [], lcx = { ...cx, spawn: (fn) => late.push(fn) };
+      const sb = new vctx.FileBrowser({ mod: "mods/x", id: "fbs", adapter: { ...here, terminal: () => at, localPath: async (n) => { at = to; return n.path; } } }, lcx);
+      sb.setRoots([mine], lcx);
+      late.length = 0; execs.length = 0;
+      sb.runAction("annotate", mine, lcx);
+      at = to;
+      for (const fn of late.splice(0)) await fn(lcx);
+      sent = kit.plain(execs).find(([, a]) => a[1] === "start")[1];
+      eq([sent[sent.indexOf("--terminal") + 1], label(sent)], [from, want], `${from} then ${to}`);
+    }
 
     // 9. Images: linked under appHome() once and shown by that relative path; Prev/Next over images only.
     const imgs = [node("a.png"), node("b.svg"), node("c.jpg"), node("broken.png")];

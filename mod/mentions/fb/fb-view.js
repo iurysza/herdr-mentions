@@ -24,7 +24,7 @@ import {
   extOf,
   previewSequence,
 } from "./fb-model.js";
-import { DEFAULT_ACTIONS, defaultCanAct, runDefaultAction, openInBrowser } from "./fb-actions.js";
+import { DEFAULT_ACTIONS, annotateRoute, defaultCanAct, runDefaultAction, openInBrowser } from "./fb-actions.js";
 
 const ROW_H = 24;
 const INDENT = 16;
@@ -361,8 +361,10 @@ export class FileBrowser {
       custom.run(node, { browser: this, cx, previewData: this.previewData });
       return;
     }
+    const route = annotateRoute(this.adapter);
     cx.spawn(async (cx) => {
       await runDefaultAction(actionId, node, {
+        route,
         mod: this.mod,
         cx,
         adapter: this.adapter,

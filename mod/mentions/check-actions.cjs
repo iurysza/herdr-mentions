@@ -16,7 +16,7 @@ const fbSource = parts + [
   "fb/fb-model.js",
   "fb/fb-actions.js",
   "fb/fb-view.js",
-].map(strip).join("\n") + "\nglobalThis.__fb = { FileBrowser, DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotatorSession, remoteFeedbackLabel };";
+].map(strip).join("\n") + "\nglobalThis.__fb = { FileBrowser, DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotatorSession, remoteFeedbackLabel, isRemoteTerminal };";
 const plain = (x) => JSON.parse(JSON.stringify(x));
 // model.js's pure helpers, as main.js imports them.
 const model = (() => {
@@ -1182,6 +1182,33 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
     assert.ok(!/macuser/.test(JSON.stringify(r.sent)));
   });
 
+  // An open preview stays when a refresh fails, so the file and the agent can end up on different machines.
+  const previewThenFail = (terminal) => (mod, cx) => {
+    mod.openPreview(mod.view().rows.find((x) => x.path), cx);
+    mod.refreshFailed(terminal, new Error("unreachable"), cx);
+    assert.equal(mod.machine(), null);
+    assert.equal(mod.key("a", cx), true);
+  };
+  await check("a remote preview is still remote after a failed refresh, whichever terminal failed", async () => {
+    for (const terminal of ["jetson-nano/t9", "t3"]) {
+      const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press: previewThenFail(terminal) });
+      assert.deepEqual(labelArgs(r.start), ["--feedback-label=plan.md"]);
+      assert.ok(r.ran[r.ran.indexOf("annotate") + 1].startsWith(`${r.appDir}/cache/mentions/`), "opens the copy, not the remote path here");
+      assert.equal(r.sent[1], terminal);
+      assert.ok(!/macuser|cache\/mentions/.test(JSON.stringify(r.sent)), JSON.stringify(r.sent));
+    }
+  });
+
+  await check("a local file sent to a remote agent opens here and is named without its path", async () => {
+    const r = await annotateRun({ file: "plan.md", press: previewThenFail("jetson-nano/t9") });
+    assert.equal(r.ran[r.ran.indexOf("annotate") + 1], r.localFile, "the file itself, not pulled from the other machine");
+    assert.deepEqual(labelArgs(r.start), ["--feedback-label=plan.md"]);
+    assert.ok(!r.start.args.includes("--cwd"));
+    assert.equal(r.sent[1], "jetson-nano/t9");
+    assert.match(r.sent[2], /^# File Feedback\n\nFile: plan\.md\n/);
+    assert.ok(!/macuser|\/Users\//.test(JSON.stringify(r.sent)), JSON.stringify(r.sent));
+  });
+
   await check("closing or approving a remote annotation sends the agent nothing", async () => {
     for (const decision of ["dismissed", "approved"]) {
       const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press: entryPoints.Artifacts, decision });
@@ -1191,15 +1218,16 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
     }
   });
 
-  await check("a URL opened from a remote session keeps its URL and gets no label", async () => {
-    const { mod, launched } = make({ result: (_c, args) => ({ code: 0, stdout: args.includes("start") ? '{"ok":true,"url":"http://localhost:1","stateFile":"/tmp/x.json"}' : "", stderr: "" }) });
-    const { cx, tasks } = makeCx();
-    Object.assign(mod, { externalDomains: [], previewSeq: 0, state: { terminal: "jetson-nano/t9", machine: "jetson-nano" }, ui: { view: "artifacts" }, browserOpen() {}, browserPause() {} });
-    mod.openPlannotator({ id: "u", isUrl: true, url: "https://example.com/docs", name: "docs", previewKind: "url" }, cx);
-    for (let i = 0; i < tasks.length; i++) await tasks[i];
-    const start = launched.find((c) => c.args.includes("start"));
-    assert.equal(start.args[start.args.indexOf("--target") + 1], "https://example.com/docs");
-    assert.deepEqual(labelArgs(start), []);
+  await check("a URL keeps its address for every agent; a remote one gets no path attached to the notes", async () => {
+    const url = "https://example.com/docs", press = (mod, cx) => mod.openPlannotator({ id: "u", isUrl: true, url, name: "docs", previewKind: "url" }, cx);
+    const far = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press });
+    assert.deepEqual(labelArgs(far.start), ["--feedback-label="]);
+    assert.equal(far.ran[far.ran.indexOf("annotate") + 1], url);
+    assert.match(far.sent[2], /^# File Feedback\n\nURL: https:\/\/example\.com\/docs\n/);
+    assert.ok(!/macuser|\.plannotator/.test(JSON.stringify(far.sent)), JSON.stringify(far.sent));
+    const near = await annotateRun({ file: "plan.md", press });
+    assert.deepEqual(labelArgs(near.start), []);
+    assert.ok(near.sent[2].includes(`${near.homeDir}/.plannotator/shot.png`), "a local agent can still open the image");
   });
 
   console.log(`\n${passed} action checks passed`);

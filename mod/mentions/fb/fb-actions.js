@@ -1,6 +1,6 @@
 // Side effects for the shared Herdr file browser: Preview, Annotate, Neovim, Default app, Copy path.
 import { exec, run, notify, appHome } from "herdr";
-import { canAnnotateNode, previewKind, isTextKind, remoteFeedbackLabel, safeFeedbackLabel } from "./fb-model.js";
+import { canAnnotateNode, previewKind, isTextKind, isRemoteTerminal, remoteFeedbackLabel, safeFeedbackLabel } from "./fb-model.js";
 
 /** @type {Array<{ id: string, label: string, key: string, keyLabel: string, icon: string, primary?: boolean, run?: (node: any, ctx: any) => any }>} */
 export const DEFAULT_ACTIONS = [
@@ -87,8 +87,9 @@ export async function openInBrowser(target, { on = null } = {}) {
 /**
  * Start a detached Plannotator session via `plannotator-session.mjs`: annotate `target`, or with mode "review"
  * a code review of `commit` read in `cwd` (on `machine` when set). Never blocks the mod.
- * `feedbackLabel`: undefined for a file here or a URL. For a copy of another machine's file, remoteFeedbackLabel(its path there):
- * the feedback names that instead of `target`, or nothing when it's "", and no path of this machine reaches the agent.
+ * `feedbackLabel`: undefined when `terminal` and the target are both here. Else remoteFeedbackLabel(the file's own path): the feedback
+ * names that instead of `target`, or nothing when it's "", and no path of this machine reaches the agent. A URL for an agent
+ * elsewhere takes "": it is always named as it is, and the rest is cleaned the same way.
  */
 export async function startPlannotatorSession({ scriptPath, target = "", title, terminal = "", cwd = "", appHomeDir = appHome(), stateDir = "", mode = "annotate", commit = "", machine = "", feedbackLabel = undefined }) {
   const node = await resolveNodeBin();
@@ -133,6 +134,16 @@ export async function stopPlannotatorSession({ scriptPath, stateFile = "", pid =
 }
 
 /**
+ * Whose file and whose terminal an annotation is between, read together at the click: either can change while a copy is made.
+ * An adapter's `terminalMachine` is null for this computer, a name for another, undefined when it can't tell, which counts as another.
+ */
+export function annotateRoute(adapter) {
+  const terminal = adapter.terminal?.() ?? "";
+  const here = !terminal || (!isRemoteTerminal(terminal) && (!adapter.terminalMachine || adapter.terminalMachine() === null));
+  return { machine: adapter.machine?.() ?? null, terminal, here, cwd: adapter.cwd?.() ?? "" };
+}
+
+/**
  * Execute one of the built-in actions for `node`.
  * @param {string} actionId
  * @param {any} node
@@ -141,13 +152,15 @@ export async function stopPlannotatorSession({ scriptPath, stateFile = "", pid =
  *   cx: any,
  *   adapter: any,
  *   scriptPath?: string,
+ *   route?: ReturnType<typeof annotateRoute>,
  *   onCopied?: () => void,
  *   onAnnotateBusy?: (busy: boolean) => void
  * }} ctx
  */
 export async function runDefaultAction(actionId, node, ctx) {
   const { mod, cx, adapter } = ctx;
-  const machine = adapter.machine?.() ?? null;
+  const route = ctx.route ?? annotateRoute(adapter);
+  const machine = route.machine;
   const isUrl = node.kind === "url";
 
   if (actionId === "copy") {
@@ -202,10 +215,10 @@ export async function runDefaultAction(actionId, node, ctx) {
         scriptPath,
         target,
         title: node.name,
-        terminal: adapter.terminal?.() ?? "",
-        cwd: machine ? "" : (adapter.cwd?.() ?? ""),
+        terminal: route.terminal,
+        cwd: machine || !route.here ? "" : route.cwd,
         stateDir: adapter.plannotatorStateDir?.() ?? "",
-        ...(machine && !isUrl ? { feedbackLabel: remoteFeedbackLabel(node.path) } : {}),
+        ...(!route.here || (machine && !isUrl) ? { feedbackLabel: isUrl ? "" : remoteFeedbackLabel(node.path) } : {}),
       });
       if (!session.ok) {
         notify({ title: "Couldn't open Plannotator", body: session.error, level: "warning" });

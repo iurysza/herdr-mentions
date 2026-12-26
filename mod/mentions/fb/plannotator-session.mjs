@@ -218,12 +218,14 @@ function cmdRun(args) {
   const id = args.id || "";
   const stateFile = args.state || "";
   const target = args.target || "";
-  const terminal = args.terminal || "";
+  const terminal = String(args.terminal || "");
+  // `machine/tN` is another machine's terminal, whatever the caller passed: nothing of this one's goes there.
+  const terminalMachine = terminal.includes("/") ? terminal.split("/")[0] : "";
   const title = args.title || "";
   const mode = args.mode === "review" ? "review" : "annotate";
   const commit = typeof args.commit === "string" ? args.commit : "";
   const machine = typeof args.machine === "string" ? args.machine : "";
-  // Present, even as "", means the target is a copy of another machine's file.
+  // Present, even as "", means the file or the agent is on another machine.
   const feedbackLabel = mode === "annotate" && Object.hasOwn(args, "feedback-label") ? safeFeedbackLabel(args["feedback-label"]) : null;
   const env = enrichedEnv();
   // A remote repo's path need not exist here: git runs there through hc exec.
@@ -233,19 +235,22 @@ function cmdRun(args) {
   const absTarget = (p) => (!p || /^https?:\/\//i.test(p) || isAbsolute(p) ? p : resolve(cwd, p));
   const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
   const targetLine = (recordTarget) => {
+    if (terminalMachine && mode === "review") return feedbackTargetLine({ mode, commit, cwd: machine === terminalMachine ? gitCwd : "" });
+    if ((terminalMachine || feedbackLabel !== null) && /^https?:\/\//i.test(target)) return `URL: ${target}`;
+    if (terminalMachine && feedbackLabel === null) return "";
     if (feedbackLabel !== null) return feedbackLabel && `${isDir(absTarget(target)) ? "Folder" : "File"}: ${feedbackLabel}`;
     const value = typeof recordTarget === "string" && recordTarget ? absTarget(recordTarget) : absTarget(target);
     return feedbackTargetLine({ mode, recordTarget: Array.isArray(recordTarget) ? recordTarget : value, target: value, commit, cwd: gitCwd, isFolder: isDir(value) });
   };
 
   const outgoing = (message) => {
-    if (feedbackLabel === null) return message;
+    if (feedbackLabel === null && !terminalMachine) return message;
     const tmp = tmpdir();
     let account = "";
     try { account = userInfo().homedir; } catch { /* no account entry */ }
     return withoutLocalPaths(message, {
-      target: absTarget(target), label: feedbackLabel, home: homedir(),
-      roots: [homedir(), account, typeof args["app-home"] === "string" ? args["app-home"] : "", env.PLANNOTATOR_DATA_DIR || "",
+      target: absTarget(target), label: feedbackLabel ?? "", home: homedir(),
+      roots: [homedir(), account, machine ? "" : gitCwd, typeof args["app-home"] === "string" ? args["app-home"] : "", env.PLANNOTATOR_DATA_DIR || "",
         join(tmp, "plannotator"), /^(\/private)?\/tmp\/?$/.test(tmp) ? "" : tmp],
     });
   };

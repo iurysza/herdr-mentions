@@ -12,7 +12,7 @@ import { button } from "./fb/button.js";
 import { TEXT, RADIUS, ROW, BADGE } from "./fb/tokens.js";
 import { badge, blank, clearButton, count, field, rowFill, sectionHead, sectionLabel, segmented } from "./fb/parts.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
-import { remoteFeedbackLabel } from "./fb/fb-model.js";
+import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
@@ -1278,6 +1278,14 @@ export default class Mentions extends View {
   // The linked machine the shown session runs on ("jetson-nano"), or null when it is this Mac.
   machine() { return this.state?.machine ?? null; }
 
+  // The machine a mentioned file is on. An open preview outlives a failed refresh, which clears the session's machine
+  // and may already be about another terminal, so its file keeps the machine it was opened from.
+  machineOf(r) {
+    const p = this.previewItem;
+    if (p && this.previewOn !== undefined && (p === r || (r.path && p.path === r.path))) return this.previewOn;
+    return this.machine() ?? splitAddress(this.state?.terminal).machine;
+  }
+
   // A mentioned file as a local path: itself here; for a remote session, a copy pulled once into the cache
   // (`hc exec --on M head -c 8MB`, bytes as they are), or null when the file is gone or unreachable.
   localCopy(path, on = this.machine()) {
@@ -2080,6 +2088,7 @@ export default class Mentions extends View {
     const seq = ++this.previewSeq;
     const kind = r.previewKind ?? previewKind(r);
     this.releasePreviewState();
+    this.previewOn = this.machineOf(r);
     this.previewItem = r;
     const liveWeb = kind === "html" || kind === "url";
     this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audio: null };
@@ -2166,10 +2175,11 @@ export default class Mentions extends View {
     const seq = ++this.previewSeq;
     const terminal = this.state.terminal || this.last || "";
     const agentTitle = this.state.title || AGENTS[this.state.agent]?.label || "agent";
-    // Read once: a refresh that fails while the copy is made clears the state, and a remote file must not turn local.
-    const on = this.machine();
-    const cwd = on ? "" : (this.state.cwd || this.state.data?.cwd || "");
+    // Read together, before any wait: either can change while the copy is made.
+    const on = this.machineOf(r), away = isRemoteTerminal(terminal);
+    const cwd = on || away ? "" : (this.state.cwd || this.state.data?.cwd || "");
     this.releasePreviewState();
+    this.previewOn = on;
     this.previewItem = r;
     const plannotator = { id: null, pid: null, url: null, stateFile: null, terminal, agentTitle, detached: false, stopped: false };
     this.previewState = { loading: true, kind: "plannotator", mode: "preview", plannotator, text: null, editor: null, error: null };
@@ -2196,8 +2206,9 @@ export default class Mentions extends View {
           terminal,
           cwd,
           appHomeDir: appHome(),
-          // The agent on the linked machine is told the file's own name there, never where this Mac's copy is.
-          ...(on && !r.isUrl ? { feedbackLabel: remoteFeedbackLabel(r.path) } : {}),
+          // With the file or the agent on another machine, the notes give the file's own name, never a path on this Mac.
+          // A URL is always named as it is; "" only has the rest of the notes cleaned.
+          ...(away || (on && !r.isUrl) ? { feedbackLabel: r.isUrl ? "" : remoteFeedbackLabel(r.path) } : {}),
         });
         if (this.closed || this.previewSeq !== seq) {
           if (data?.stateFile || data?.pid) this.stopPlannotator({ stateFile: data.stateFile, pid: data.pid, detached: false, stopped: false });
