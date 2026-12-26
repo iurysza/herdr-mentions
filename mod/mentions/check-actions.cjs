@@ -16,7 +16,7 @@ const fbSource = parts + [
   "fb/fb-model.js",
   "fb/fb-actions.js",
   "fb/fb-view.js",
-].map(strip).join("\n") + "\nglobalThis.__fb = { FileBrowser, DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotatorSession };";
+].map(strip).join("\n") + "\nglobalThis.__fb = { FileBrowser, DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotatorSession, remoteFeedbackLabel };";
 const plain = (x) => JSON.parse(JSON.stringify(x));
 // model.js's pure helpers, as main.js imports them.
 const model = (() => {
@@ -48,7 +48,7 @@ function fakeInput() {
   };
 }
 
-function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "" } = {}) {
+function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "", appDir = "/app" } = {}) {
   const calls = [], launched = [], notices = [], kept = {}, written = [];
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
@@ -56,7 +56,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   const host = {
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
     props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}),
-    home: () => "/Users/u", appHome: () => "/app", checking: () => false,
+    home: () => "/Users/u", appHome: () => appDir, checking: () => false,
     focused: () => null, agents: () => [], nextCommand: () => new Promise(() => {}), closeOverlay: () => {},
     theme: () => ({ background: "#141416", chrome: "#141416", raised: "#1e1e22", border: "#303036", input: "#303036", foreground: "#f0f0f2", muted: "#b0b0b8", dim: "#888890", solid: "#ffffff", solid_foreground: "#141416", accent: "#4c8dff", ansi3: "#d4a656", ansi4: "#4c8dff", ansi5: "#b37feb", working: "#4c8dff" }),
     Input: { new: element }, InputState: { new: fakeInput }, ScrollHandle: { new: () => ({ scroll_to_item() {}, release() {} }) },
@@ -1056,6 +1056,150 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     await Promise.all(jobs);
     assert.deepEqual(sent, []);
     assert.match(mod.previewState.error, /no longer on disk/i);
+  });
+
+  // Mentions' own code, the vendored starter and the real runner, with a fake `plannotator` and a fake `hc` that records
+  // what the agent would get. A temp HOME puts both first on the runner's PATH, so nothing real is ever sent.
+  async function annotateRun({ machine = null, file, press, decision = "annotated", copyFails = false, duringCopy = () => {} }) {
+    const { spawn } = require("node:child_process");
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "mentions-ann-")));
+    try {
+      const homeDir = path.join(root, "Users", "macuser"), bin = path.join(homeDir, ".local", "bin"), appDir = path.join(homeDir, ".config", "herdr-app");
+      const sentFile = path.join(root, "sent.json"), ranFile = path.join(root, "ran.json");
+      fs.mkdirSync(bin, { recursive: true });
+      fs.mkdirSync(path.join(appDir, "mods"), { recursive: true });
+      fs.symlinkSync(__dirname, path.join(appDir, "mods", "mentions"));
+      const script = (name, body) => fs.writeFileSync(path.join(bin, name), `#!${process.execPath}\nconst fs = require("fs"), a = process.argv.slice(2);\n${body}`, { mode: 0o755 });
+      script("hc", `fs.writeFileSync(${JSON.stringify(sentFile)}, JSON.stringify(a));`);
+      // Plannotator names the file it opened in its record and in the text, as the real one does for edits and images.
+      script("plannotator", `const target = a[a.indexOf("annotate") + 1];
+fs.writeFileSync(${JSON.stringify(ranFile)}, JSON.stringify(a));
+process.stderr.write("ready: http://localhost:55999\\n");
+const message = ${JSON.stringify(decision)} === "annotated" ? "# File Feedback\\n\\nSee " + target + " and file://" + target + "\\n[image] ${homeDir}/.plannotator/shot.png\\n\\nFix line 4" : "";
+setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringify(decision)}, message, target })), 400);`);
+      const localFile = machine ? file : path.join(homeDir, "dev", file);
+      if (!machine) { fs.mkdirSync(path.dirname(localFile), { recursive: true }); fs.writeFileSync(localFile, "# doc"); }
+
+      const env = { ...process.env, HOME: homeDir };
+      const { mod, launched, notices } = make({ appDir, result: (cmd, args) => {
+        if (args?.some?.((x) => String(x).endsWith("plannotator-session.mjs"))) {
+          return new Promise((done) => {
+            const p = spawn(process.execPath, args, { env });
+            let stdout = "", stderr = "";
+            p.stdout.on("data", (c) => { stdout += c; });
+            p.stderr.on("data", (c) => { stderr += c; });
+            p.on("close", (code) => done({ code, stdout, stderr }));
+          });
+        }
+        if (/exec --on "\$1" head -c/.test(args?.[1] ?? "")) {
+          duringCopy(mod);
+          if (copyFails) return { code: 1, stdout: "", stderr: "" };
+          fs.mkdirSync(path.dirname(args[6]), { recursive: true });
+          fs.writeFileSync(args[6], "# doc");
+          return { code: 0, stdout: "ok", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      } });
+      const { cx, tasks } = makeCx();
+      mod.init({}, cx);
+      tasks.length = 0;
+      Object.assign(mod, { browserOpen() {}, browserPause() {}, cacheArtifacts() {} });
+      const now = Date.UTC(2026, 11, 14, 15, 0, 0), cwd = path.dirname(localFile);
+      const data = {
+        cwd, home: machine ? "/home/remote" : homeDir, now, roots: { wt: { label: "app", tag: "workspace" } },
+        turns: [{ id: "t1", ts: now - 60000, time: "14:59", label: "work", full: "work" }],
+        entries: [{ fk: localFile, path: localFile, name: path.basename(localFile), dir: "", root: "wt", kind: "M", isUrl: false, img: false, ts: now - 1000, turn: "t1", line: 1 }],
+      };
+      const terminal = machine ? `${machine}/t9` : "t9";
+      mod.show(terminal, { session: { key: "s1", agent: "pi", title: "Pi", cwd, on: machine, home: data.home }, data, time: "14:59" }, cx);
+      press(mod, cx);
+      for (let i = 0; i < tasks.length; i++) await tasks[i];
+      const stateDir = path.join(appDir, "data", "fb-plannotator");
+      const start = launched.find((c) => c.args?.includes?.("start"));
+      let state = null;
+      for (let i = 0; start && i < 200 && state?.status !== "done"; i++) {
+        await new Promise((done) => setTimeout(done, 25));
+        const f = (fs.existsSync(stateDir) ? fs.readdirSync(stateDir) : []).find((x) => x.endsWith(".json"));
+        if (f) state = JSON.parse(fs.readFileSync(path.join(stateDir, f), "utf8"));
+      }
+      const read = (f) => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null);
+      return { sent: read(sentFile), ran: read(ranFile), start, state, notices, terminal, localFile, homeDir, appDir, preview: mod.previewState };
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+  // The two ways into an annotation: Mentions' own `a` (cards, turns, preview) and the Files tree through its adapter.
+  const entryPoints = {
+    "Artifacts": (mod, cx) => { mod.setView("artifacts", cx); assert.equal(mod.act("a", mod.view().rows.find((r) => r.path), cx), true); },
+    "Files": (mod, cx) => { mod.setView("files", cx); mod.browser.key("l", cx); mod.browser.key("j", cx); assert.equal(mod.browser.key("a", cx), true); },
+  };
+  const labelArgs = (start) => start.args.filter((x) => String(x).startsWith("--feedback-label"));
+
+  for (const [name, press] of Object.entries(entryPoints)) {
+    await check(`${name}: a remote agent gets the file's own name and nothing about this Mac`, async () => {
+      const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/my plan.md", press });
+      assert.equal(r.state?.sent, true);
+      assert.deepEqual(r.sent.slice(0, 2), ["send", "jetson-nano/t9"]);
+      assert.equal(r.sent.length, 3);
+      assert.match(r.sent[2], /^# File Feedback\n\nFile: my plan\.md\n/);
+      assert.match(r.sent[2], /Fix line 4/);
+      const payload = JSON.stringify(r.sent);
+      for (const leak of [r.homeDir, r.appDir, "macuser", "/Users/", "herdr-app", "cache/mentions", "-remote", "my_plan.md", require("node:os").homedir(), require("node:os").userInfo().username]) {
+        assert.ok(!payload.includes(leak), `payload has ${leak}: ${payload}`);
+      }
+      const opened = r.ran[r.ran.indexOf("annotate") + 1];
+      assert.ok(opened.startsWith(`${r.appDir}/cache/mentions/`), "Plannotator still opens the copy, never the label");
+    });
+
+    await check(`${name}: an unsafe remote name is left out, never replaced by the copy's path`, async () => {
+      const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/bad\u0007name.md", press });
+      assert.deepEqual(labelArgs(r.start), ["--feedback-label="]);
+      assert.equal(r.state?.sent, true);
+      assert.ok(!/^(File|Folder|Files|URL): /m.test(r.sent[2]), r.sent[2]);
+      assert.ok(!/macuser|cache\/mentions|bad.name/.test(JSON.stringify(r.sent)), JSON.stringify(r.sent));
+    });
+
+    await check(`${name}: with no copy, nothing is annotated and the remote path is never opened here`, async () => {
+      const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press, copyFails: true });
+      assert.equal(r.start, undefined);
+      assert.equal(r.sent, null);
+      assert.match(r.preview.error, /no longer on disk/);
+    });
+
+    await check(`${name}: a local file has no label and the agent still gets its full path`, async () => {
+      const r = await annotateRun({ file: "plan.md", press });
+      assert.deepEqual(labelArgs(r.start), []);
+      assert.equal(r.start.args[r.start.args.indexOf("--cwd") + 1], path.dirname(r.localFile));
+      assert.deepEqual(r.sent, ["send", "t9", `# File Feedback\n\nFile: ${r.localFile}\n\nSee ${r.localFile} and file://${r.localFile}\n[image] ${r.homeDir}/.plannotator/shot.png\n\nFix line 4`]);
+    });
+  }
+
+  await check("a session that drops while the copy is made stays remote", async () => {
+    const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press: entryPoints.Artifacts,
+      duringCopy: (mod) => { mod.state = { terminal: "jetson-nano/t9", error: "gone" }; } });
+    assert.deepEqual(labelArgs(r.start), ["--feedback-label=plan.md"]);
+    assert.ok(!r.start.args.includes("--cwd"));
+    assert.ok(!/macuser/.test(JSON.stringify(r.sent)));
+  });
+
+  await check("closing or approving a remote annotation sends the agent nothing", async () => {
+    for (const decision of ["dismissed", "approved"]) {
+      const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press: entryPoints.Artifacts, decision });
+      assert.equal(r.state?.decision, decision);
+      assert.equal(r.state.shouldSend, false);
+      assert.equal(r.sent, null);
+    }
+  });
+
+  await check("a URL opened from a remote session keeps its URL and gets no label", async () => {
+    const { mod, launched } = make({ result: (_c, args) => ({ code: 0, stdout: args.includes("start") ? '{"ok":true,"url":"http://localhost:1","stateFile":"/tmp/x.json"}' : "", stderr: "" }) });
+    const { cx, tasks } = makeCx();
+    Object.assign(mod, { externalDomains: [], previewSeq: 0, state: { terminal: "jetson-nano/t9", machine: "jetson-nano" }, ui: { view: "artifacts" }, browserOpen() {}, browserPause() {} });
+    mod.openPlannotator({ id: "u", isUrl: true, url: "https://example.com/docs", name: "docs", previewKind: "url" }, cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    const start = launched.find((c) => c.args.includes("start"));
+    assert.equal(start.args[start.args.indexOf("--target") + 1], "https://example.com/docs");
+    assert.deepEqual(labelArgs(start), []);
   });
 
   console.log(`\n${passed} action checks passed`);

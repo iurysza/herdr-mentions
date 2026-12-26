@@ -8,9 +8,9 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Kept inline (mirroring fb-model.js) so Node runs this .mjs script without MODULE_TYPELESS_PACKAGE_JSON warnings.
@@ -61,11 +61,45 @@ function withFeedbackTarget(message, line) {
   return rest ? `${lines[0]}\n\n${line}\n\n${rest}` : `${lines[0]}\n\n${line}`;
 }
 
+function safeFeedbackLabel(value) {
+  if (typeof value !== "string" || !value.trim() || value.length > 255 || value === "." || value === "..") return "";
+  return /[/\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value) ? "" : value;
+}
+
+// Plannotator writes paths of its own into the feedback (linked documents, attached images, edits). For another machine's agent,
+// the annotated copy reads as `label` and any other path under `roots` as its base name. One pass, so a replacement is never re-read.
+function withoutLocalPaths(message, { target, label, roots, home }) {
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  const forms = (p) => {
+    const paths = [p, real(p)].flatMap((x) => [x, ...(x.startsWith(`${home}/`) ? [`~${x.slice(home.length)}`] : [])])
+      .flatMap((x) => [x, x.normalize("NFC"), x.normalize("NFD")]);
+    return paths.flatMap((x) => [x, encodeURI(x), encodeURIComponent(x)]);
+  };
+  const any = (list) => [...new Set(list)].sort((a, b) => b.length - a.length).map(esc).join("|");
+  const isPath = isAbsolute(target);
+  const dirs = [...roots, ...(isPath ? [dirname(target)] : [])].filter((p) => p && isAbsolute(p)).map((p) => p.replace(/\/+$/, "")).filter(Boolean);
+  const before = "(?:file://(?:localhost)?)?(?:/private)?", end = "(?![\\w-]|\\.\\w)";
+  const names = isPath ? [target, real(target)].map((p) => basename(p)).filter((n) => n && n !== label) : [];
+  const parts = [
+    isPath ? `(?<file>${before}(?:${any(forms(target))})${end})` : "",
+    `${before}(?:${any(dirs.flatMap(forms))})(?:(?<tail>(?:/|%2F)[^\\s"'\`<>()\\[\\]]*)|${end})`,
+    names.length ? `(?<name>(?<![\\w.-])(?:${any(names)})${end})` : "",
+  ].filter(Boolean);
+  return String(message ?? "").replace(new RegExp(parts.join("|"), "giu"), (...m) => {
+    const g = m.at(-1);
+    if (g.file || g.name) return label || "this file";
+    return (g.tail ?? "").split(/\/|%2F/i).filter(Boolean).pop() || "this folder";
+  });
+}
+
 function parseArgs(argv) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) {
+    if (a.startsWith("--feedback-label=")) {
+      out["feedback-label"] = a.slice("--feedback-label=".length);
+    } else if (a.startsWith("--")) {
       const k = a.slice(2);
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) { out[k] = next; i++; }
@@ -144,6 +178,9 @@ async function cmdStart(args) {
   if (args.terminal) runArgs.push("--terminal", args.terminal);
   if (args.title) runArgs.push("--title", args.title);
   if (args.cwd) runArgs.push("--cwd", args.cwd);
+  if (mode === "annotate" && Object.hasOwn(args, "feedback-label")) {
+    runArgs.push("--app-home", appHome, `--feedback-label=${safeFeedbackLabel(args["feedback-label"])}`);
+  }
 
   const child = spawn(process.execPath, runArgs, {
     detached: true,
@@ -186,6 +223,8 @@ function cmdRun(args) {
   const mode = args.mode === "review" ? "review" : "annotate";
   const commit = typeof args.commit === "string" ? args.commit : "";
   const machine = typeof args.machine === "string" ? args.machine : "";
+  // Present, even as "", means the target is a copy of another machine's file.
+  const feedbackLabel = mode === "annotate" && Object.hasOwn(args, "feedback-label") ? safeFeedbackLabel(args["feedback-label"]) : null;
   const env = enrichedEnv();
   // A remote repo's path need not exist here: git runs there through hc exec.
   const gitCwd = typeof args.cwd === "string" ? args.cwd : "";
@@ -194,8 +233,21 @@ function cmdRun(args) {
   const absTarget = (p) => (!p || /^https?:\/\//i.test(p) || isAbsolute(p) ? p : resolve(cwd, p));
   const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
   const targetLine = (recordTarget) => {
+    if (feedbackLabel !== null) return feedbackLabel && `${isDir(absTarget(target)) ? "Folder" : "File"}: ${feedbackLabel}`;
     const value = typeof recordTarget === "string" && recordTarget ? absTarget(recordTarget) : absTarget(target);
     return feedbackTargetLine({ mode, recordTarget: Array.isArray(recordTarget) ? recordTarget : value, target: value, commit, cwd: gitCwd, isFolder: isDir(value) });
+  };
+
+  const outgoing = (message) => {
+    if (feedbackLabel === null) return message;
+    const tmp = tmpdir();
+    let account = "";
+    try { account = userInfo().homedir; } catch { /* no account entry */ }
+    return withoutLocalPaths(message, {
+      target: absTarget(target), label: feedbackLabel, home: homedir(),
+      roots: [homedir(), account, typeof args["app-home"] === "string" ? args["app-home"] : "", env.PLANNOTATOR_DATA_DIR || "",
+        join(tmp, "plannotator"), /^(\/private)?\/tmp\/?$/.test(tmp) ? "" : tmp],
+    });
   };
 
   let patch = "";
@@ -291,7 +343,7 @@ function cmdRun(args) {
     }
 
     const parsed = parsePlannotatorResult(stdout);
-    const message = parsed.shouldSend ? withFeedbackTarget(parsed.message, targetLine(parsed.target)) : "";
+    const message = parsed.shouldSend ? withFeedbackTarget(outgoing(parsed.message), targetLine(parsed.target)) : "";
     let sent = false;
     let sendError = "";
     if (parsed.shouldSend && terminal) {

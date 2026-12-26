@@ -12,6 +12,7 @@ import { button } from "./fb/button.js";
 import { TEXT, RADIUS, ROW, BADGE } from "./fb/tokens.js";
 import { badge, blank, clearButton, count, field, rowFill, sectionHead, sectionLabel, segmented } from "./fb/parts.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
+import { remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 const TAIL = 2000000;
@@ -1279,8 +1280,7 @@ export default class Mentions extends View {
 
   // A mentioned file as a local path: itself here; for a remote session, a copy pulled once into the cache
   // (`hc exec --on M head -c 8MB`, bytes as they are), or null when the file is gone or unreachable.
-  localCopy(path) {
-    const on = this.machine();
+  localCopy(path, on = this.machine()) {
     if (!on || !path) return Promise.resolve(path || null);
     const key = `${on}\n${path}`;
     if (!this.remoteCopies.has(key)) {
@@ -2166,6 +2166,9 @@ export default class Mentions extends View {
     const seq = ++this.previewSeq;
     const terminal = this.state.terminal || this.last || "";
     const agentTitle = this.state.title || AGENTS[this.state.agent]?.label || "agent";
+    // Read once: a refresh that fails while the copy is made clears the state, and a remote file must not turn local.
+    const on = this.machine();
+    const cwd = on ? "" : (this.state.cwd || this.state.data?.cwd || "");
     this.releasePreviewState();
     this.previewItem = r;
     const plannotator = { id: null, pid: null, url: null, stateFile: null, terminal, agentTitle, detached: false, stopped: false };
@@ -2176,8 +2179,8 @@ export default class Mentions extends View {
     cx.spawn(async (cx) => {
       try {
         let target = r.isUrl ? r.url : r.path;
-        if (!r.isUrl && this.machine()) {
-          target = await this.localCopy(r.path);
+        if (!r.isUrl && on) {
+          target = await this.localCopy(r.path, on);
           if (this.closed || this.previewSeq !== seq) return;
           if (!target) {
             this.previewState = { ...this.previewState, loading: false, error: "This file is no longer on disk." };
@@ -2191,8 +2194,10 @@ export default class Mentions extends View {
           target,
           title: r.name,
           terminal,
-          cwd: !this.machine() ? (this.state.cwd || this.state.data?.cwd || "") : "",
+          cwd,
           appHomeDir: appHome(),
+          // The agent on the linked machine is told the file's own name there, never where this Mac's copy is.
+          ...(on && !r.isUrl ? { feedbackLabel: remoteFeedbackLabel(r.path) } : {}),
         });
         if (this.closed || this.previewSeq !== seq) {
           if (data?.stateFile || data?.pid) this.stopPlannotator({ stateFile: data.stateFile, pid: data.pid, detached: false, stopped: false });

@@ -169,6 +169,17 @@ export function feedbackTargetLine({ mode = "annotate", recordTarget = undefined
   return `${isFolder ? "Folder" : "File"}: ${value}`;
 }
 
+/** A name fit to show another machine's agent: one plain file name, else "" (nothing is named). Never a path to open. */
+export function safeFeedbackLabel(value) {
+  if (typeof value !== "string" || !value.trim() || value.length > 255 || value === "." || value === "..") return "";
+  return /[/\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value) ? "" : value;
+}
+
+/** The `feedbackLabel` for a file on another machine: the base name of its path there, never of the copy made here. */
+export function remoteFeedbackLabel(remotePath) {
+  return safeFeedbackLabel(typeof remotePath === "string" ? remotePath.split("/").pop() : "");
+}
+
 /** Put `line` under the feedback's `# …` title (Pi's Plannotator card reads that title first), or on top without one. */
 export function withFeedbackTarget(message, line) {
   const text = String(message ?? "");

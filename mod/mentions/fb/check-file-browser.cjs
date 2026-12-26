@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const modelSrc = fs.readFileSync(path.join(__dirname, "fb-model.js"), "utf8").replace(/^export /gm, "");
 const ctx = vm.createContext({ Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map });
 vm.runInContext(
-  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, feedbackTargetLine, withFeedbackTarget, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
+  modelSrc + "\nglobalThis.fb = { sortKey, naturalCompare, extOf, codeFenceLang, previewKind, isTextKind, htmlTitle, humanBytes, canAnnotateNode, extractPlannotatorUrl, parsePlannotatorResult, feedbackTargetLine, withFeedbackTarget, safeFeedbackLabel, remoteFeedbackLabel, shortPath, buildTreeFromPaths, buildRows, findNodeById, leafRows, initialState, keyIntent, reduce, previewGroupOf, previewSequence };",
   ctx,
 );
 const fb = ctx.fb;
@@ -242,6 +242,11 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   assert.equal(fb.withFeedbackTarget("# Markdown Annotations\n\nFile: /a.md\n\nx", "File: /a.md"), "# Markdown Annotations\n\nFile: /a.md\n\nx", "named once");
   assert.equal(fb.withFeedbackTarget("Target: Q3", "File: /a.md"), "File: /a.md\n\nTarget: Q3", "the person's own words never hide the path");
   assert.equal(fb.withFeedbackTarget("x", ""), "x");
+
+  eq(["/home/me/docs/notes.md", "/x/--state", "/x/my notes (1).md"].map(fb.remoteFeedbackLabel), ["notes.md", "--state", "my notes (1).md"]);
+  eq(["/x/a\nb.md", "/x/a\u001b[2J", "/x/\u202egpj.md", "/x/a\\b.md", "/x/..", "/x/.", "/x/", "/x/  ", "", undefined, null].map(fb.remoteFeedbackLabel),
+    Array(11).fill(""), "an unsafe name is no name");
+  eq(["a/b.md", "/etc/passwd", true, 7].map(fb.safeFeedbackLabel), ["", "", "", ""]);
 }
 
 // 5c. The runner end to end: the message `hc send` gets. A temp HOME puts the fake `plannotator` and `hc` first on the runner's PATH.
@@ -287,6 +292,54 @@ const eq = (a, b, msg) => (msg ? assert.deepEqual(plain(a), plain(b), msg) : ass
   assert.equal(run(JSON.stringify({ decision: "annotated", message: "# Code Review\n\nnit" }), ["--mode", "review", "--commit", sha, "--cwd", repo]),
     `# Code Review\n\nCommit: ${sha} in ${repo}\n\nnit`, "review mode names the commit");
   assert.equal(run(JSON.stringify({ decision: "dismissed", target: doc }), ["--target", doc]), null, "dismissed sends nothing");
+
+  // A copy of another machine's file: no path of this machine in what its agent gets, wherever Plannotator put one.
+  const user = os.userInfo();
+  const appDir = path.join(tmp, "Herdr App");
+  const cacheDir = path.join(appDir, "cache", "mentions", "v1-remote", "box");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const copy = path.join(cacheDir, "0badcafe-notes.md");
+  fs.writeFileSync(copy, "# Notes\n");
+  const remote = (label) => ["--target", copy, "--app-home", appDir, `--feedback-label=${label}`];
+  const secrets = [tmp, fs.realpathSync(tmp), encodeURI(appDir), encodeURIComponent(tmp), "Herdr App", "v1-remote", "0badcafe", user.homedir, user.username, os.tmpdir(), ".plannotator"];
+  const clean = (text, why) => { for (const s of secrets) assert.ok(!text.toLowerCase().includes(s.toLowerCase()), `${why}: ${s} in ${text}`); };
+  const leaky = [
+    "# File Feedback", "", `File: ${copy}`, `real ${fs.realpathSync(copy)}, upper ${copy.toUpperCase()}.`, `[x](file://${encodeURI(copy)})`, `q=${encodeURIComponent(copy)}`,
+    `name 0badcafe-notes.md`, `## ${cacheDir}/other.md`, `- [shot] \`${os.tmpdir()}/plannotator/shot-1.png\``, `home ${tmp} and ${user.homedir}/.plannotator/x.json`,
+    `~/Herdr App/cache/mentions/v1-remote/box/0badcafe-notes.md`, "> keep /home/me/docs/notes.md and /tmp/build.log",
+  ].join("\n");
+  for (const target of [undefined, copy, [copy, `${cacheDir}/b.md`]]) {
+    const got = run(JSON.stringify({ decision: "annotated", feedback: leaky, target }), remote("notes.md"));
+    clean(got, "labelled");
+    assert.equal(got.split("\n").filter((l) => l === "File: notes.md").length, 1, "the remote name, once");
+    assert.ok(got.includes("## other.md") && got.includes("- [shot] `shot-1.png`"), "other local files keep their base name");
+    assert.ok(got.includes("> keep /home/me/docs/notes.md and /tmp/build.log"), "the other machine's paths stay");
+  }
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback, target: copy }), remote("notes.md")),
+    `# File Feedback\n\nFile: notes.md\n\n## 1. Feedback on: "x"\n> fix it`);
+  assert.equal(run("fix the intro", remote("--state")), "File: --state\n\nfix the intro", "a name like a flag");
+  for (const bad of ["", "a/b.md", "..", "a\\b", "a\nb", "a\u001bb"]) {
+    assert.equal(run(JSON.stringify({ decision: "annotated", feedback, target: copy }), remote(bad)), feedback, `no usable name, no line: ${JSON.stringify(bad)}`);
+    clean(run(leaky, remote(bad)), "unnamed");
+  }
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback }), ["--target", copy, "--feedback-label"]), feedback, "a bare flag still means remote");
+  assert.equal(run(JSON.stringify({ decision: "dismissed", target: copy }), remote("notes.md")), null);
+  assert.equal(run(JSON.stringify({ decision: "approved", target: copy }), remote("notes.md")), null);
+  assert.equal(run(JSON.stringify({ decision: "approved", message: `ok ${copy}`, target: copy }), remote("notes.md")), "File: notes.md\n\nok notes.md", "approved with notes");
+  assert.equal(run(JSON.stringify({ decision: "annotated", feedback: `see ${copy}` }), ["--target", copy]), `File: ${copy}\n\nsee ${copy}`, "no label: unchanged");
+
+  // The whole way through `start`: "" survives both hops, and a title that looks like the flag doesn't replace it.
+  fs.writeFileSync(path.join(bin, "plannotator"), `#!/bin/sh\necho "http://127.0.0.1:43210/" >&2\nsleep 0.3\ncat "${outFile}"\n`, { mode: 0o755 });
+  for (const [label, want] of [["", feedback], ["notes.md", feedback.replace("\n\n", "\n\nFile: notes.md\n\n")]]) {
+    fs.writeFileSync(outFile, JSON.stringify({ decision: "annotated", feedback, target: copy }));
+    fs.rmSync(sentFile, { force: true });
+    const r = spawnSync(process.execPath, [script, "start", "--app-home", appDir, "--target", copy, "--title", "--feedback-label=evil", "--terminal", "w/1", `--feedback-label=${label}`],
+      { encoding: "utf8", timeout: 20000, env: { ...process.env, HOME: tmp } });
+    const { stateFile } = JSON.parse(r.stdout);
+    const done = spawnSync("sh", ["-c", 'i=0; until grep -q \'"done"\' "$1"; do i=$((i+1)); [ $i -lt 200 ] || exit 1; sleep 0.05; done', "sh", stateFile]);
+    assert.equal(done.status, 0, "the runner finished");
+    assert.equal(fs.readFileSync(sentFile, "utf8"), want, `start with label ${JSON.stringify(label)}`);
+  }
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -353,7 +406,7 @@ const viewCheck = (() => {
     const local = path.join(__dirname, name);
     return fs.readFileSync(fs.existsSync(local) ? local : path.join(__dirname, "..", name), "utf8");
   };
-  const src = kit.bundle(read, "fb-view.js") + "\nglobalThis.FileBrowser = FileBrowser;";
+  const src = kit.bundle(read, "fb-view.js") + "\nglobalThis.FileBrowser = FileBrowser; globalThis.runDefaultAction = runDefaultAction;";
   const vctx = vm.createContext({
     Number, String, Array, Object, Math, JSON, RegExp, Boolean, Set, Map, Promise, Date, console,
     div: () => element("div"), svg: (s) => element("svg", s), image: (s) => element("image", s),
@@ -414,6 +467,22 @@ const viewCheck = (() => {
     assert.equal(ab.state.preview?.id, md.id, "and opens the preview");
     const head = kit.walk(ab.renderPreviewPane(lt, md, ab.state.preview, cx)).filter((n) => n.style.role === "button").map((n) => n.key);
     eq(head, ["fba-pv-back", "fba-pv-source", "fba-pv-annotate", "fba-pv-nvim", "fba-pv-open", "fba-pv-copy", "fba-pv-expand"], "the preview's buttons");
+
+    // The shared Annotate: a remote file goes by its name there; without a copy nothing starts; a local file and a URL carry no label.
+    const annotate = async (n, adapter) => {
+      execs.length = 0;
+      await vctx.runDefaultAction("annotate", n, { mod: "mods/x", cx, adapter });
+      return kit.plain(execs).find(([, a]) => a[1] === "start")?.[1] ?? null;
+    };
+    const far = node("notes.md", { path: "/home/me/notes.md" }), label = (a) => a.filter((x) => x.startsWith("--feedback-label"));
+    let sent = await annotate(far, { machine: () => "box", localPath: async () => "/app/cache/1-notes.md" });
+    eq([sent[sent.indexOf("--target") + 1], label(sent)], ["/app/cache/1-notes.md", ["--feedback-label=notes.md"]]);
+    sent = await annotate({ ...far, path: "/home/me/a\nb.md" }, { machine: () => "box", localPath: async () => "/app/cache/1-a_b.md" });
+    eq(label(sent), ["--feedback-label="], "an unsafe name still marks it remote");
+    assert.equal(await annotate(far, { machine: () => "box", localPath: async () => null }), null, "never this machine's file at that path");
+    sent = await annotate(far, { machine: () => null, localPath: async () => null });
+    eq([sent[sent.indexOf("--target") + 1], label(sent)], ["/home/me/notes.md", []]);
+    eq(label(await annotate({ id: "u", name: "u", kind: "url", url: "https://x.dev" }, { machine: () => "box" })), []);
 
     // 9. Images: linked under appHome() once and shown by that relative path; Prev/Next over images only.
     const imgs = [node("a.png"), node("b.svg"), node("c.jpg"), node("broken.png")];

@@ -1,6 +1,6 @@
 // Side effects for the shared Herdr file browser: Preview, Annotate, Neovim, Default app, Copy path.
 import { exec, run, notify, appHome } from "herdr";
-import { canAnnotateNode, previewKind, isTextKind } from "./fb-model.js";
+import { canAnnotateNode, previewKind, isTextKind, remoteFeedbackLabel, safeFeedbackLabel } from "./fb-model.js";
 
 /** @type {Array<{ id: string, label: string, key: string, keyLabel: string, icon: string, primary?: boolean, run?: (node: any, ctx: any) => any }>} */
 export const DEFAULT_ACTIONS = [
@@ -87,8 +87,10 @@ export async function openInBrowser(target, { on = null } = {}) {
 /**
  * Start a detached Plannotator session via `plannotator-session.mjs`: annotate `target`, or with mode "review"
  * a code review of `commit` read in `cwd` (on `machine` when set). Never blocks the mod.
+ * `feedbackLabel`: undefined for a file here or a URL. For a copy of another machine's file, remoteFeedbackLabel(its path there):
+ * the feedback names that instead of `target`, or nothing when it's "", and no path of this machine reaches the agent.
  */
-export async function startPlannotatorSession({ scriptPath, target = "", title, terminal = "", cwd = "", appHomeDir = appHome(), stateDir = "", mode = "annotate", commit = "", machine = "" }) {
+export async function startPlannotatorSession({ scriptPath, target = "", title, terminal = "", cwd = "", appHomeDir = appHome(), stateDir = "", mode = "annotate", commit = "", machine = "", feedbackLabel = undefined }) {
   const node = await resolveNodeBin();
   const cliArgs = [scriptPath, "start", "--app-home", appHomeDir];
   if (mode === "review") {
@@ -101,6 +103,8 @@ export async function startPlannotatorSession({ scriptPath, target = "", title, 
   if (terminal) cliArgs.push("--terminal", terminal);
   if (cwd) cliArgs.push("--cwd", cwd);
   if (stateDir) cliArgs.push("--state-dir", stateDir);
+  // Last, and one argument: a title that looks like this flag can't replace it, and "" or a leading "--" gets through.
+  if (feedbackLabel !== undefined && mode !== "review") cliArgs.push(`--feedback-label=${safeFeedbackLabel(feedbackLabel)}`);
 
   const res = await exec(node, cliArgs, { timeout: 15000 }).catch((e) => ({
     code: -1,
@@ -184,7 +188,9 @@ export async function runDefaultAction(actionId, node, ctx) {
       adapter.onAnnotate(node, cx);
       return;
     }
-    const target = isUrl ? node.url : ((await adapter.localPath?.(node)) ?? node.path);
+    const local = isUrl ? null : await adapter.localPath?.(node);
+    // Without a copy, another machine's path would open whatever has that path here.
+    const target = isUrl ? node.url : machine ? local : local ?? node.path;
     if (!target) {
       notify({ title: "Couldn't annotate", body: "File is not available locally.", level: "warning" });
       return;
@@ -199,6 +205,7 @@ export async function runDefaultAction(actionId, node, ctx) {
         terminal: adapter.terminal?.() ?? "",
         cwd: machine ? "" : (adapter.cwd?.() ?? ""),
         stateDir: adapter.plannotatorStateDir?.() ?? "",
+        ...(machine && !isUrl ? { feedbackLabel: remoteFeedbackLabel(node.path) } : {}),
       });
       if (!session.ok) {
         notify({ title: "Couldn't open Plannotator", body: session.error, level: "warning" });
