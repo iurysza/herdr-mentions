@@ -1,8 +1,9 @@
-// Mentions: files and URLs the focused agent touched or mentioned.
+// Artifacts (the mod id stays `mentions`): a project's saved artifacts, and the files and URLs the focused agent touched or
+// mentioned this session, any of which can be saved to the project.
 // Supports Pi, Antigravity CLI (agy), Claude Code, Codex, Cursor and OpenCode.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, TextView } from "gpui-base";
-import { focused, agents, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile, writeTextFile } from "herdr";
+import { focused, agents, terminals, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile, writeTextFile } from "herdr";
 import net from "net";
 
 import { slotInFront, watchPanelFocus } from "./panel-focus.js";
@@ -14,6 +15,8 @@ import { badge, blank, clearButton, count, field, rowFill, sectionHead, sectionL
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
 import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+
+import { ARTIFACT_KINDS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -629,6 +632,20 @@ async function load(s) {
   return { data, time };
 }
 
+// $1 ~/.projects, $2 a file inside each project, then the projects to read (none: all). "\x1e<slug>\x1f<file>" for each one there is.
+const READ_PROJECTS = `# READ_PROJECTS
+cd "$1" 2>/dev/null || exit 0; f=$2; shift 2; [ $# -gt 0 ] || set -- *
+for s; do [ -f "$s/$f" ] && [ -r "$s/$f" ] && { printf '\\036%s\\037' "$s"; cat "$s/$f"; }; done; exit 0`;
+// "ok", then every path that is not on disk (a bundle is a folder), NUL-ended.
+const MISSING_PATHS = `# MISSING_PATHS
+printf 'ok\\0'; for p; do [ -e "$p" ] || printf '%s\\0' "$p"; done; exit 0`;
+const CATALOG_MS = 60000, ON_DISK_MS = 30000;
+const NEXUS_WAIT = 20000;
+// The Project list draws this many rows at first, and as many more each time it is scrolled near its end.
+const PROJECT_PAGE = 60;
+// How long Remove waits for its second press.
+const ARM_MS = 4000;
+
 const MOD = "mods/mentions";
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
 const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
@@ -801,6 +818,19 @@ export default class Mentions extends View {
     this.scroll = ScrollHandle.new();
     this.artScroll = ScrollHandle.new();
     this.artRows = ART_PAGE_ROWS;
+    // The two scopes. Project outlives sessions: its filters, selection and open preview stay when the terminal changes.
+    this.scope = "project";
+    this.pui = freshProjectUI();
+    this.at = { slug: null };
+    this.catalog = [];
+    this.catalogAt = 0;
+    this.index = { slug: null, loaded: false, raw: null, artifacts: [], problems: [] };
+    this.saved = new Set();
+    this.busy = new Set();
+    this.armed = null;
+    this.projectRows = PROJECT_PAGE;
+    this.projectScroll = ScrollHandle.new();
+    this.projectInput = InputState.new({ placeholder: "Search saved artifacts…" });
     this.filterInput = InputState.new({ placeholder: "Filter files and links…" });
     this.dialogInput = InputState.new({ placeholder: "" });
     this.dialogInput.on("submit", () => this.answerBrowserDialog(true));
@@ -827,7 +857,12 @@ export default class Mentions extends View {
     this.filterInput.on("submit", () => { this.usingKeys = true; this.listFocus.focus(); });
     this.filterInput.on("focus", (_e, cx) => { this.filterFocused = true; cx.notify(); });
     this.filterInput.on("blur", (_e, cx) => { this.filterFocused = false; cx.notify(); });
+    this.projectInput.on("change", (_e, cx) => this.setProjectUI({ q: this.projectInput.value() }, cx));
+    this.projectInput.on("submit", () => { this.usingKeys = true; this.listFocus.focus(); });
+    this.projectInput.on("focus", (_e, cx) => { this.filterFocused = true; cx.notify(); });
+    this.projectInput.on("blur", (_e, cx) => { this.filterFocused = false; cx.notify(); });
     this.refresh(cx);
+    this.refreshProject(cx);
     cx.spawn(async (cx) => {
       for (;;) this.command(await nextCommand(), cx);
     });
@@ -843,6 +878,7 @@ export default class Mentions extends View {
         return;
       }
       this.refresh(cx);
+      this.refreshProject(cx);
     });
   }
 
@@ -865,7 +901,7 @@ export default class Mentions extends View {
   }
 
   activeFocus() {
-    if (this.ui?.view === "files" && this.browser?.listFocus && this.browser.roots.length > 0) {
+    if (this.inFiles() && this.browser?.listFocus && this.browser.roots.length > 0) {
       return this.browser.listFocus;
     }
     return this.listFocus;
@@ -878,10 +914,12 @@ export default class Mentions extends View {
       pane: () => this.lastPane ?? null,
       cwd: () => this.state?.cwd || this.state?.data?.cwd || "",
       homeDir: () => this.state?.home ?? home(),
+      extraActions: [{ id: "save", label: "Save", key: "s", keyLabel: "s", icon: "bookmark", run: (node, { cx }) => this.save(node?.data ?? node, cx) }],
       localPath: async (node) => (node?.path ? this.localCopy(node.path) : null),
       canAct: (actionId, node) => {
         const r = node?.data ?? node;
         if (!r || node?.kind === "folder") return false;
+        if (actionId === "save") return this.canSave(r) && !this.isSaved(r);
         if (actionId === "preview") return this.isExternal(r) ? false : undefined;
         if (actionId === "annotate") return !r.gone && this.canAnnotate(r);
         return undefined;
@@ -955,6 +993,7 @@ export default class Mentions extends View {
           if (this.previewState?.kind === "plannotator" && k === "a") return true;
           return false;
         }
+        if (k === "0") { this.setScope("project", cx); return true; }
         if (k === "1") { this.setView("artifacts", cx); return true; }
         if (k === "2" || k === "t") { this.setView("turn", cx); return true; }
         if (k === "3" || k === "f" || k === "r") { this.setView("files", cx); return true; }
@@ -1096,6 +1135,8 @@ export default class Mentions extends View {
     try { this.browserFocus?.release(); } catch { /* ignore */ }
     try { this.scroll?.release(); } catch { /* ignore */ }
     try { this.artScroll?.release(); } catch { /* ignore */ }
+    try { this.projectScroll?.release(); } catch { /* ignore */ }
+    try { this.projectInput?.release(); } catch { /* ignore */ }
     try { this.filterInput?.release(); } catch { /* ignore */ }
     try { this.dialogInput?.release(); } catch { /* ignore */ }
     try { this.domainInput?.release(); } catch { /* ignore */ }
@@ -1153,11 +1194,14 @@ export default class Mentions extends View {
         this.browser.filterInput?.set_value("");
         this.browser.state = { ...this.browser.state, query: "" };
       }
-      this.browser?.closePreview(cx);
-      this.browserPause();
-      this.releasePreviewState();
-      this.previewItem = null;
-      this.previewState = null;
+      // A saved artifact on screen belongs to its project, not to the session that just changed.
+      if (!this.previewItem?.artifact) {
+        this.browser?.closePreview(cx);
+        this.browserPause();
+        this.releasePreviewState();
+        this.previewItem = null;
+        this.previewState = null;
+      }
     }
     this.state = {
       data, time, terminal, key: session.key, file: session.file ?? null, cwd: session.cwd ?? data?.cwd ?? "",
@@ -1202,7 +1246,7 @@ export default class Mentions extends View {
     this.syncBrowserRoots(cx);
     if (reveal && v.selId) this.revealSelection(v);
     this.cacheImages(v, cx);
-    if (v.view === "artifacts") this.cacheArtifacts(v, cx);
+    if (v.view === "artifacts" && !this.inProject()) this.cacheArtifacts(v, cx);
     cx.notify();
   }
 
@@ -1216,27 +1260,30 @@ export default class Mentions extends View {
   syncBrowserRoots(cx) {
     if (!this.browser) return;
     const data = this.state.data;
-    if (this.ui.view !== "files" && this.browser.roots.length) { this.browserRootsStale = true; return; }
+    if (!this.inFiles() && this.browser.roots.length) { this.browserRootsStale = true; return; }
     if (!this.browserRootsStale && this.browserRootsData === data) return;
     this.browserRootsData = data;
     this.browserRootsStale = false;
     this.browser.setRoots(buildFileBrowserRoots(data), cx);
   }
 
-  async ensureCachedImage(filePath, name) {
+  // The cached copy's key: a saved artifact is this Mac's file, which a linked machine's file may share its path with.
+  imageKey(r) { return r?.artifact ? `artifact\n${r.path}` : r?.path; }
+
+  async ensureCachedImage(filePath, name, on = this.machine(), key = filePath) {
     if (!filePath) return null;
-    if (this.cached.has(filePath)) return this.cached.get(filePath);
+    if (this.cached.has(key)) return this.cached.get(key);
     const dir = `${appHome()}/${CACHE}`;
     const safeName = `${this.cacheId}-${++this.cacheSerial}-${String(name || baseName(filePath)).replace(/[^\w.-]/g, "_").slice(-80)}`;
-    const src = await this.localCopy(filePath);
+    const src = await this.localCopy(filePath, on);
     const out = src ? await sh('mkdir -p "$1" && [ -f "$2" ] && { ln -f "$2" "$1/$3" 2>/dev/null || cp -f "$2" "$1/$3"; } && printf ok', [dir, src, safeName]) : { stdout: "" };
-    if (out.stdout.trim() === "ok") this.cached.set(filePath, `${CACHE}/${safeName}`);
-    return this.cached.get(filePath) ?? null;
+    if (out.stdout.trim() === "ok") this.cached.set(key, `${CACHE}/${safeName}`);
+    return this.cached.get(key) ?? null;
   }
 
   cacheImages(v, cx) {
     const paths = new Map();
-    if (this.previewItem?.isImg && this.previewItem?.path) paths.set(this.previewItem.path, this.previewItem.name);
+    if (this.previewItem?.isImg && this.previewItem.path && !this.previewItem.artifact) paths.set(this.previewItem.path, this.previewItem.name);
     for (const r of [v.cur, ...v.rows]) {
       if (r?.isImg && r.path && !r.gone) paths.set(r.path, r.name);
       if (paths.size === 32) break;
@@ -1251,7 +1298,8 @@ export default class Mentions extends View {
         while (!this.closed && this.wanted !== this.processedImages) {
           const want = this.processedImages = this.wanted;
           const stale = [];
-          for (const [path, name] of this.cached) if (!want.has(path)) { stale.push(name); this.cached.delete(path); }
+          const open = this.previewItem?.artifact ? this.imageKey(this.previewItem) : null;
+          for (const [path, name] of this.cached) if (!want.has(path) && path !== open) { stale.push(name); this.cached.delete(path); }
           await remove(stale);
           if (this.closed) break;
           const todo = [...want].filter(([p]) => !this.cached.has(p));
@@ -1280,7 +1328,9 @@ export default class Mentions extends View {
 
   // The machine a mentioned file is on. An open preview outlives a failed refresh, which clears the session's machine
   // and may already be about another terminal, so its file keeps the machine it was opened from.
+  // A saved artifact is always on this Mac, whichever machine the focused agent runs on.
   machineOf(r) {
+    if (r?.artifact) return null;
     const p = this.previewItem;
     if (p && this.previewOn !== undefined && (p === r || (r.path && p.path === r.path))) return this.previewOn;
     return this.machine() ?? splitAddress(this.state?.terminal).machine;
@@ -1308,8 +1358,8 @@ export default class Mentions extends View {
 
   // QuickLook's picture of a file. With `fill`, it is cropped to the card's THUMB_W x THUMB_H shape (top kept), so
   // the card draws it edge to edge; the large preview asks for the whole picture.
-  async generateQuickLook(path, size = 480, fill = false) {
-    const src = await this.localCopy(path);
+  async generateQuickLook(path, size = 480, fill = false, on = this.machine()) {
+    const src = await this.localCopy(path, on);
     if (!src) return null;
     const dir = `${appHome()}/${CACHE}`;
     const tmp = `${dir}/${this.cacheId}-ql`;
@@ -1500,14 +1550,220 @@ export default class Mentions extends View {
   // A batch is capped, so the next one starts when it ends: each card is tried once (a failure is kept as null/""),
   // so this stops once every card in view has its thumbnail and title.
   moreArtifacts(cx) {
-    if (this.closed) return;
+    if (this.closed || this.inProject()) return;
     const v = this.view();
     if (v.view === "artifacts") this.cacheArtifacts(v, cx);
   }
 
+  // ---- the Project scope: this project's saved artifacts ----
+
+  inProject() { return this.scope === "project"; }
+  // The Session scope's Files tree, which keeps its own keyboard, filter and preview.
+  inFiles() { return !this.inProject() && this.ui?.view === "files"; }
+
+  setScope(scope, cx) {
+    if (scope !== this.scope) {
+      if (this.previewItem) this.closePreview(cx);
+      this.scope = scope;
+    }
+    this.sync(cx, true);
+    if (scope === "project") this.refreshProject(cx);
+    this.activeFocus()?.focus();
+  }
+
+  setProjectUI(patch, cx) {
+    this.pui = { ...this.pui, ...patch };
+    this.projectRows = PROJECT_PAGE;
+    cx.notify();
+  }
+
+  // The project a terminal works in, or null: none, or a linked machine's terminal, whose projects are not this Mac's.
+  projectOf(address) {
+    if (!address || splitAddress(address).machine) return null;
+    const term = terminals().find((x) => x.address === address), agent = agents().find((a) => a.address === address);
+    return detectProject({
+      label: typeof term?.labels?.project === "string" ? term.labels.project.trim() : "", spaceName: agent?.space_name ?? "",
+      cwd: term?.cwd || (this.state?.terminal === address ? this.state.cwd : "") || "", projects: this.catalog ?? [], root: `${home()}/.projects`,
+    });
+  }
+
+  // Follow the focused terminal's project (a shell's too); true when it changed. With the panel focused, the last one stays.
+  followProject() {
+    const terminal = focused()?.terminal || this.at.terminal || this.last || null;
+    const slug = this.projectOf(terminal), moved = slug !== this.at.slug;
+    this.at = { terminal, slug };
+    // A tag, a selection or a half-pressed Remove of one project means nothing in the next.
+    if (moved) { this.pui = { ...this.pui, tag: null, sel: null }; this.armed = null; }
+    return moved;
+  }
+
+  projectName(slug) { return this.catalog.find((p) => p.slug === slug)?.name ?? slug; }
+
+  async readProjects(file, slugs = []) {
+    const r = await sh(READ_PROJECTS, [`${home()}/.projects`, file, ...slugs]);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot read ~/.projects.");
+    return r.stdout;
+  }
+
+  // Read the index again. Asked for while a read is under way, it runs once more after it, so a change just made always shows.
+  refreshProject(cx) {
+    if (this.closed) return;
+    this.projectReadAt = Date.now();
+    if (this.readingProject) { this.readProjectAgain = true; return; }
+    this.readingProject = true;
+    cx.spawn(async (cx) => {
+      try {
+        do {
+          this.readProjectAgain = false;
+          await this.readProject(cx);
+        } while (this.readProjectAgain && !this.closed);
+      } catch { /* keep what is shown; the next tick reads again */ } finally { this.readingProject = false; }
+    });
+  }
+
+  async readProject(cx) {
+    if (Date.now() - this.catalogAt > CATALOG_MS) {
+      this.catalog = parseCatalog(splitFiles(await this.readProjects("project.json")));
+      this.catalogAt = Date.now();
+    }
+    this.followProject();
+    const slug = this.at.slug, was = this.index;
+    const raw = await this.readProjects("artifacts/index.json", slug ? [slug] : []);
+    if (this.closed) return;
+    // The terminal moved to another project meanwhile: that one is read instead.
+    if (this.at.slug !== slug) { this.readProjectAgain = true; return; }
+    const same = was.loaded && was.slug === slug && was.raw === raw;
+    if (same && Date.now() - was.checkedAt < ON_DISK_MS) return;
+    const { artifacts, problems } = same ? was : mergeIndexes(splitFiles(raw));
+    const checked = await this.onDisk(artifacts);
+    if (this.closed) return;
+    if (this.at.slug !== slug) { this.readProjectAgain = true; return; }
+    if (was.slug !== slug) this.projectRows = PROJECT_PAGE;
+    // From here the index itself says what is saved there (nexus may have removed something since).
+    if (!same) for (const key of [...this.saved]) if (!slug || key.startsWith(`${slug}\n`)) this.saved.delete(key);
+    this.index = { slug, loaded: true, raw, artifacts: checked, problems, checkedAt: Date.now() };
+    cx.notify();
+  }
+
+  // `exists` in the index is from its last write, so ask the disk. What it can't answer keeps the recorded value.
+  async onDisk(artifacts) {
+    const paths = [...new Set(artifacts.filter((a) => a.path).map((a) => a.path))], known = new Set(), missing = new Set();
+    for (let i = 0; i < paths.length; i += 400) {
+      const part = paths.slice(i, i + 400), r = await sh(MISSING_PATHS, part).catch(() => null);
+      const [ok, ...gone] = (r?.code === 0 ? r.stdout : "").split("\0");
+      if (ok !== "ok") continue;
+      for (const p of part) known.add(p);
+      for (const p of gone) if (p) missing.add(p);
+    }
+    return artifacts.map((a) => (a.path && known.has(a.path) && a.exists === missing.has(a.path) ? { ...a, exists: !missing.has(a.path) } : a));
+  }
+
+  // The Project rows for the filters as they stand; rebuilt when the index or a filter changes, and each minute for the ages.
+  projectView() {
+    // Another project's artifacts never show under this one's name.
+    const artifacts = this.index.slug === this.at.slug ? this.index.artifacts : [];
+    const ui = this.pui, minute = Math.floor(Date.now() / 60000), m = this.projectMemo;
+    if (m && m.artifacts === artifacts && m.ui === ui && m.minute === minute) return m.v;
+    const base = buildProjectRows(artifacts, ui, Date.now());
+    const cur = base.rows.find((r) => r.id === ui.sel) ?? base.rows[0] ?? null;
+    const v = { ...base, view: "project", cur, selId: cur?.id ?? null, empty: !base.rows.length };
+    this.projectMemo = { artifacts, ui, minute, v };
+    return v;
+  }
+
+  // Remember the row a preview or a click is on, in the scope it belongs to.
+  choose(r) {
+    if (r.artifact) this.pui = { ...this.pui, sel: r.id };
+    else this.ui = pickRow(r, this.ui);
+  }
+
+  // One `nexus artifact` call at a time per target, then the index is read again. True when it worked.
+  async nexus(key, args, problem, cx) {
+    if (this.busy.has(key)) return false;
+    this.busy.add(key);
+    cx.notify();
+    try {
+      const r = await exec("nexus", args, { timeout: NEXUS_WAIT }).catch((e) => ({ code: -1, stdout: "", stderr: String(e?.message ?? e) }));
+      if (r.code !== 0) { notify({ title: problem, body: nexusError(r), level: "error" }); return false; }
+      return true;
+    } finally {
+      this.busy.delete(key);
+      if (!this.closed) { this.refreshProject(cx); cx.notify(); }
+    }
+  }
+
+  // A preview keeps the row it was opened from; the index may have changed since.
+  liveArtifact(r) {
+    return this.index?.artifacts.find((a) => a.id === r.artifact.id && a.project === r.artifact.project) ?? r.artifact;
+  }
+
+  togglePin(r, cx) {
+    const a = this.liveArtifact(r);
+    cx.spawn((cx) => this.nexus(r.id, pinArgs(a), a.pinned ? "Couldn't unpin this artifact" : "Couldn't pin this artifact", cx));
+  }
+
+  // Off the list only: `nexus artifact rm` never touches the file. The first press asks, as its tags and pin go with it.
+  removeArtifact(r, cx) {
+    if (this.armed !== r.id) {
+      this.armed = r.id;
+      cx.notify();
+      cx.timer.after(ARM_MS, (cx) => { if (!this.closed && this.armed === r.id) { this.armed = null; cx.notify(); } });
+      return;
+    }
+    this.armed = null;
+    cx.spawn(async (cx) => {
+      if (await this.nexus(r.id, removeArgs(r.artifact), "Couldn't remove this artifact", cx)) this.saved.delete(targetKey(r.artifact.project, r.artifact));
+    });
+  }
+
+  // A linked machine's files and projects are not this Mac's, so nothing of theirs can be saved here.
+  canSave(r) { return canSaveRow(r) && !this.machineOf(r); }
+
+  // The shown session's project. Every card asks on every frame, so the answer holds for a second.
+  sessionProject() {
+    const terminal = this.state?.terminal ?? null, m = this.sessionProjectMemo;
+    if (m && m.terminal === terminal && m.catalog === this.catalog && Date.now() - m.at < 1000) return m.slug;
+    const slug = this.projectOf(terminal);
+    this.sessionProjectMemo = { terminal, catalog: this.catalog, at: Date.now(), slug };
+    return slug;
+  }
+
+  isSaved(r) {
+    const slug = this.sessionProject();
+    if (!slug) return false;
+    const artifacts = this.index?.artifacts;
+    if (artifacts && this.savedMemo?.artifacts !== artifacts) this.savedMemo = { artifacts, keys: savedKeys(artifacts) };
+    const key = targetKey(slug, r);
+    return Boolean(this.saved?.has(key) || this.savedMemo?.keys.has(key));
+  }
+
+  // Save a session's file or link to the project its terminal works in.
+  save(r, cx) {
+    if (!this.canSave(r) || this.isSaved(r)) return;
+    const slug = this.projectOf(this.state.terminal);
+    if (!slug) {
+      notify({ title: "No project to save to", body: "This terminal isn't in a project. Focus one that is, then save again.", level: "warning" });
+      return;
+    }
+    const key = targetKey(slug, r);
+    cx.spawn(async (cx) => {
+      if (await this.nexus(key, addArgs(slug, r), "Couldn't save this artifact", cx)) { this.saved.add(key); cx.notify(); }
+    });
+  }
+
+  // The rows behind a preview: what Prev and Next step through.
+  shownRows() { return this.inProject() ? this.projectView().rows : this.view().rows; }
+
   pick(r, cx, reveal = false) {
     if (!r) return;
-    this.ui = pickRow(r, this.ui);
+    this.choose(r);
+    if (r.artifact) {
+      const i = this.projectView().rows.findIndex((x) => x.id === r.id);
+      if (i >= this.projectRows) this.projectRows = i + PROJECT_PAGE;
+      if (reveal) this.projectScroll?.scroll_to_item(i);
+      cx.notify();
+      return;
+    }
     this.sync(cx, reveal);
   }
 
@@ -1526,7 +1782,12 @@ export default class Mentions extends View {
     this.sync(cx, true);
   }
 
+  // One of the Session scope's three views.
   setView(view, cx) {
+    if (this.inProject()) {
+      if (this.previewItem) this.closePreview(cx);
+      this.scope = "session";
+    }
     if (this.ui.view === "files" && view !== "files" && this.browser?.isPreviewOpen()) {
       this.browser.closePreview(cx);
     }
@@ -1560,11 +1821,11 @@ export default class Mentions extends View {
     if (this.lastPane) run("pane.focus", { pane: this.lastPane });
   }
 
-  openDefault(absPath) {
-    if (this.machine()) {
-      return this.localCopy(absPath).then((local) => local
+  openDefault(absPath, on = this.machine()) {
+    if (on) {
+      return this.localCopy(absPath, on).then((local) => local
         ? exec("/usr/bin/open", ["--", local]).then(r => { if (r.code !== 0) throw new Error(r.stderr.trim() || `open exited with code ${r.code}`); })
-        : Promise.reject(new Error(`Couldn't copy it from ${this.machine()}.`)))
+        : Promise.reject(new Error(`Couldn't copy it from ${on}.`)))
         .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
     }
     return exec("/usr/bin/open", ["--", absPath])
@@ -2080,27 +2341,30 @@ export default class Mentions extends View {
     this.browserFocus?.focus();
   }
 
+  // A card's picture, when it shows this very file (a saved artifact is not a linked machine's file of the same path).
+  thumbOf(r) { return (r.artifact && this.machine() ? null : this.qlThumbs?.get(r.path)) ?? null; }
+
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
     if (this.isExternal(r)) { this.openExternally(r.url); return; }
     this.bPausedForHide = false;
-    this.ui = pickRow(r, this.ui);
+    this.choose(r);
     const seq = ++this.previewSeq;
     const kind = r.previewKind ?? previewKind(r);
     this.releasePreviewState();
-    this.previewOn = this.machineOf(r);
+    const on = this.previewOn = this.machineOf(r);
     this.previewItem = r;
     const liveWeb = kind === "html" || kind === "url";
-    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.qlThumbs?.get(r.path) ?? null, audio: null };
+    this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.thumbOf(r), audio: null };
     if (liveWeb) this.browserFocus?.focus();
     else { this.browserPause(); this.activeFocus()?.focus(); }
     cx.notify();
     if (liveWeb) {
-      if (r.isUrl || !this.machine()) this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
+      if (r.isUrl || !on) this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx);
       else {
         // A remote page shows from its local copy (its own relative files stay on the linked machine).
         cx.spawn(async (cx) => {
-          const local = await this.localCopy(r.path);
+          const local = await this.localCopy(r.path, on);
           if (this.closed || this.previewSeq !== seq) return;
           if (local) this.browserOpen(fileUrl(local), cx);
           else { this.previewState = { ...this.previewState, kind: "text", mode: "preview", loading: false, error: "This file is no longer on disk." }; cx.notify(); }
@@ -2108,7 +2372,7 @@ export default class Mentions extends View {
       }
       if (kind === "html" && r.path) {
         cx.spawn(async (cx) => {
-          const text = await readTextFile(r.path, { on: this.machine() }).catch(() => null);
+          const text = await readTextFile(r.path, { on }).catch(() => null);
           if (this.closed || this.previewSeq !== seq) return;
           this.previewState = { ...this.previewState, text };
           cx.notify();
@@ -2118,8 +2382,8 @@ export default class Mentions extends View {
     }
     cx.spawn(async (cx) => {
       if (kind === "audio") {
-        const local = await this.localCopy(r.path);
-        const exists = local && (this.machine() || (await sh('[ -f "$1" ] && printf ok', [local])).stdout.trim() === "ok");
+        const local = await this.localCopy(r.path, on);
+        const exists = local && (on || (await sh('[ -f "$1" ] && printf ok', [local])).stdout.trim() === "ok");
         if (this.closed || this.previewSeq !== seq) return;
         if (!exists) {
           this.previewState = { ...this.previewState, loading: false, error: "This file is no longer on disk." };
@@ -2143,25 +2407,25 @@ export default class Mentions extends View {
         return;
       }
       if (kind === "image") {
-        if (r.path) await this.ensureCachedImage(r.path, r.name);
+        if (r.path) await this.ensureCachedImage(r.path, baseName(r.path), on, this.imageKey(r));
         if (this.closed || this.previewSeq !== seq) return;
-        this.previewState = { ...this.previewState, loading: false, error: this.cached.has(r.path) ? null : "Image preview unavailable." };
+        this.previewState = { ...this.previewState, loading: false, error: this.cached.has(this.imageKey(r)) ? null : "Image preview unavailable." };
         cx.notify();
         return;
       }
       if (kind === "markdown" || kind === "text") {
         let text = null, error = null;
-        try { text = await readTextFile(r.path, { on: this.machine() }); }
+        try { text = await readTextFile(r.path, { on }); }
         catch (e) { error = readProblemMessage(e); }
         if (this.closed || this.previewSeq !== seq) return;
         if (text === null && !error) error = "This file is no longer on disk.";
-        const editor = !error && kind === "text" ? makeReadonlyEditor(r.name, text, theme()) : null;
+        const editor = !error && kind === "text" ? makeReadonlyEditor(baseName(r.path ?? r.name), text, theme()) : null;
         this.previewState = { ...this.previewState, loading: false, text, editor, error };
         cx.notify();
         return;
       }
       // video or pdf
-      const ql = await this.generateQuickLook(r.path, 1024);
+      const ql = await this.generateQuickLook(r.path, 1024, false, on);
       if (this.closed || this.previewSeq !== seq) return;
       this.previewState = { ...this.previewState, loading: false, qlLarge: ql || this.previewState.qlLarge };
       cx.notify();
@@ -2171,7 +2435,7 @@ export default class Mentions extends View {
   openPlannotator(r, cx) {
     if (!r || r.isHeader || !this.canAnnotate(r)) return;
     this.bPausedForHide = false;
-    this.ui = pickRow(r, this.ui);
+    this.choose(r);
     const seq = ++this.previewSeq;
     const terminal = this.state.terminal || this.last || "";
     const agentTitle = this.state.title || AGENTS[this.state.agent]?.label || "agent";
@@ -2277,7 +2541,7 @@ export default class Mentions extends View {
     this.releasePreviewState();
     this.previewItem = null;
     this.previewState = null;
-    if (this.ui?.view === "files" && this.browser?.isPreviewOpen()) {
+    if (this.inFiles() && this.browser?.isPreviewOpen()) {
       this.browser.closePreview(cx);
       return;
     }
@@ -2289,14 +2553,15 @@ export default class Mentions extends View {
     const st = this.previewState, r = this.previewItem;
     if (!st || !r || st.text == null) return;
     const next = st.mode === "source" ? "preview" : "source";
-    if (next === "source" && !st.editor) st.editor = makeReadonlyEditor(r.name, st.text, theme());
+    if (next === "source" && !st.editor) st.editor = makeReadonlyEditor(baseName(r.path ?? r.name), st.text, theme());
     this.previewState = { ...st, mode: next };
     if (st.kind === "html") {
       if (next === "source") { this.browserPause(); this.activeFocus()?.focus(); }
       else {
         this.browserFocus?.focus();
-        if (!this.machine()) this.browserOpen(fileUrl(r.path), cx);
-        else this.localCopy(r.path).then((local) => { if (local && !this.closed) this.browserOpen(fileUrl(local), cx); });
+        const on = this.machineOf(r);
+        if (!on) this.browserOpen(fileUrl(r.path), cx);
+        else this.localCopy(r.path, on).then((local) => { if (local && !this.closed) this.browserOpen(fileUrl(local), cx); });
       }
     }
     cx.notify();
@@ -2307,15 +2572,15 @@ export default class Mentions extends View {
   previewNav() {
     const r = this.previewItem;
     if (!r || this.previewState?.kind === "plannotator") return null;
-    const inFiles = this.ui?.view === "files" && this.browser?.isPreviewOpen();
-    return previewSequence(inFiles ? this.browser.rows : this.view().rows, r, { skip: (it) => this.isExternal(it) });
+    const inFiles = this.inFiles() && this.browser?.isPreviewOpen();
+    return previewSequence(inFiles ? this.browser.rows : this.shownRows(), r, { skip: (it) => this.isExternal(it) });
   }
 
   stepPreview(delta, cx) {
     const nav = this.previewNav();
     const target = delta < 0 ? nav?.prev : nav?.next;
     if (!target) return false;
-    if (this.ui?.view === "files" && this.browser?.isPreviewOpen()) this.browser.openPreview(target.id, cx);
+    if (this.inFiles() && this.browser?.isPreviewOpen()) this.browser.openPreview(target.id, cx);
     else this.openPreview(target, cx);
     return true;
   }
@@ -2327,14 +2592,18 @@ export default class Mentions extends View {
       this.toggle(r.gid, cx);
       return true;
     }
+    if (r.artifact && key === "p") { this.togglePin(r, cx); return true; }
+    if (r.artifact && r.gone && ["enter", "o", "e"].includes(key)) return true; // nothing on disk to open
+    if (r.artifact && key === "x") { this.removeArtifact(r, cx); return true; }
+    if (key === "s" && this.canSave(r)) { this.save(r, cx); return true; }
     if (key === "enter" || key === "p") {
       if (this.isExternal(r)) this.openExternally(r.url);
       else this.openPreview(r, cx);
-    } else if (key === "a" && this.canAnnotate(r)) this.openPlannotator(r, cx);
-    else if (key === "e" && !r.isUrl && !r.isImg && previewKind(r) !== "audio" && !this.machine()) this.nvim(r); // Neovim opens on this Mac only
+    } else if (key === "a" && this.canAnnotate(r) && !(r.artifact && r.gone)) this.openPlannotator(r, cx);
+    else if (key === "e" && !r.isUrl && !r.isImg && previewKind(r) !== "audio" && !this.machineOf(r)) this.nvim(r); // Neovim opens on this Mac only
     else if (key === "o") {
       if (r.isUrl) this.openExternally(r.url);
-      else this.openDefault(r.path);
+      else this.openDefault(r.path, this.machineOf(r));
     } else if (key === "y") {
       cx.write_to_clipboard(r.url ?? r.path);
       const seq = ++this.copiedSeq;
@@ -2346,7 +2615,7 @@ export default class Mentions extends View {
   }
 
   key(key, cx) {
-    if (this.ui?.view === "files" && this.browser && this.browser.roots.length > 0) {
+    if (this.inFiles() && this.browser && this.browser.roots.length > 0) {
       return this.browser.key(key, cx);
     }
     if (this.previewItem) {
@@ -2356,10 +2625,10 @@ export default class Mentions extends View {
       if (key === "s") { this.togglePreviewSource(cx); return true; }
       if (key === "o") {
         if (this.previewItem.isUrl) exec("open", [this.previewItem.url]);
-        else this.openDefault(this.previewItem.path);
+        else this.openDefault(this.previewItem.path, this.machineOf(this.previewItem));
         return true;
       }
-      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && this.previewState?.kind !== "audio" && !this.machine()) { this.nvim(this.previewItem); return true; }
+      if (key === "e" && !this.previewItem.isUrl && !this.previewItem.isImg && this.previewState?.kind !== "audio" && !this.machineOf(this.previewItem)) { this.nvim(this.previewItem); return true; }
       if (key === "y") return this.act("y", this.previewItem, cx);
       if (this.previewState?.kind === "audio" && !this.previewState.error) {
         if (key === "space" || key === " ") { this.audioToggle(cx); return true; }
@@ -2377,11 +2646,18 @@ export default class Mentions extends View {
       if (key === "escape") this.closeSettings(cx);
       return true;
     }
-    if (key === "/") { this.filterInput.focus(); return true; }
+    if (key === "/") { (this.inProject() ? this.projectInput : this.filterInput).focus(); return true; }
     if (key === "escape") { this.back(); return true; }
+    if (key === "0") { this.setScope("project", cx); return true; }
     if (key === "1") { this.setView("artifacts", cx); return true; }
     if (key === "2" || key === "t") { this.setView("turn", cx); return true; }
     if (key === "3" || key === "f" || key === "r") { this.setView("files", cx); return true; }
+    if (this.inProject()) {
+      const v = this.projectView(), move = stepKey(key, v.rows, v.selId);
+      if (!move) return this.act(key, v.cur, cx);
+      this.pick(v.rows.find((r) => r.id === move.sel), cx, true);
+      return true;
+    }
     const v = this.view(), move = stepKey(key, v.rows, v.selId, this.ui.opened, Boolean(this.ui.q.trim()));
     if (!move) return this.act(key, v.cur, cx);
     if (move.toggle) this.toggle(move.toggle, cx);
@@ -2390,8 +2666,14 @@ export default class Mentions extends View {
     return true;
   }
 
+  // Key bindings and scripts name these: the view-* ones are from before there were scopes, and open the Session scope.
   command(c, cx) {
-    if (c === "view-turn" || c === "view-files" || c === "view-root" || c === "view-artifacts") {
+    if (c === "scope-project" || c === "scope-session") this.setScope(c.slice(6), cx);
+    else if (this.inProject() && c.startsWith("filter:")) {
+      this.projectInput.set_value(c.slice(7));
+      this.setProjectUI({ q: c.slice(7) }, cx);
+    } else if (this.inProject() && /^select:\d+$/.test(c)) this.pick(this.projectView().rows[Number(c.slice(7))], cx, true);
+    else if (c === "view-turn" || c === "view-files" || c === "view-root" || c === "view-artifacts") {
       this.setView(c === "view-turn" ? "turn" : c === "view-artifacts" ? "artifacts" : "files", cx);
     } else if (c.startsWith("filter:")) {
       const q = c.slice(7);
@@ -2412,37 +2694,75 @@ export default class Mentions extends View {
   // "remote: jetson-nano" beside the title when the agent runs on a linked machine.
   remoteBadge(t) {
     const on = this.machine();
-    if (!on) return null;
+    if (!on || this.inProject()) return null;
     return badge(t, undefined, `remote: ${on}`, { icon: `${MOD}/icons/globe.svg`, mono: true, ruled: true })
       .tooltip(`This agent runs on ${on}. Previews and Open in app use a copy on this Mac.`);
   }
 
   header(v, t) {
-    const overlay = Boolean(props()?.overlay);
+    const overlay = Boolean(props()?.overlay), project = this.inProject();
     const title = this.last ? sessionTitle(this.lastAgent, null, this.state.sessionTitle || this.state.agentLabel) : "No agent session";
     const agent = this.state.agentLabel || this.lastAgent?.program?.name || "";
     const countText = v.count > 0 ? `${v.count} ${v.count === 1 ? "item" : "items"}` : "";
-    const tipText = this.last ? [title, agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : "", countText].filter(Boolean).join(" · ") : "";
-    const iconEl = this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
-    const keyed = { artifacts: "1", turn: "2", files: "3" };
-    const switcher = segmented(t, "m-views", {
-      items: [{ key: "artifacts", label: "Artifacts" }, { key: "turn", label: "Turns" }, { key: "files", label: "Files" }],
-      value: v.view, cellId: (view) => `m-btn-${view}`,
-      pick: (view, cx) => { this.usingKeys = false; this.setView(view, cx); },
-      wrap: (cell, { key, label: name }) => cell.accessibility_label(`${name} (${keyed[key]})`).tooltip(`${name} (${keyed[key]})`),
+    const where = project ? (this.at.slug ? this.projectName(this.at.slug) : "All projects") : title;
+    const tipText = project ? (this.at.slug ? `Saved artifacts of ${where}` : "Saved artifacts of every project. Focus a project's terminal to see only its own.")
+      : this.last ? [title, agent, this.state.time && this.state.time !== "—" ? `started ${this.state.time}` : "", countText].filter(Boolean).join(" · ") : "";
+    const iconEl = !project && this.last ? programIcon(this.lastAgent?.program, 14, t.muted) : null;
+    const scopes = segmented(t, "m-scopes", {
+      items: [{ key: "project", label: "Project" }, { key: "session", label: "Session" }],
+      value: project ? "project" : "session", cellId: (scope) => `m-scope-${scope}`,
+      pick: (scope, cx) => { this.usingKeys = false; this.setScope(scope, cx); },
+      wrap: (cell, { key }) => cell.tooltip(key === "project" ? "Saved artifacts, kept across sessions (0)" : "What this session's agent touched or mentioned (1, 2, 3)"),
     });
     return v_flex().flex_none().px(12).pt(overlay ? 8 : 6).pb(6).gap(6).border_b(1).border_color(alpha(t.foreground, "12"))
       .child(h_flex().items_center().gap(8).min_h(24)
         .child(h_flex().flex_1().min_w(0).items_center().gap(6)
           .when(Boolean(tipText), (e) => e.tooltip(tipText))
+          .child(div().flex_none().text_size(TEXT.title).font_semibold().text_color(t.foreground).child("Artifacts"))
           .when(Boolean(iconEl), (e) => e.child(iconEl))
-          .child(label(title).flex_1().text_size(TEXT.body).font_medium().text_color(this.last ? t.foreground : t.dim))
-          .when(Boolean(this.machine()), (e) => e.child(this.remoteBadge(t))))
-        .child(switcher)
-        .child(button(t, "m-settings-btn", { icon: `${MOD}/icons/settings.svg`, label: "Mentions settings", on: Boolean(this.settingsDlg), act: (cx) => this.openSettings(cx) })
-          .tooltip("Mentions settings"))
-        .when(overlay, (e) => e.child(button(t, "m-close", { icon: `${MOD}/icons/x.svg`, label: "Close Mentions", act: () => this.back() }))))
-      .when(v.view !== "files", (el) => el.child(this.toolbar(t)));
+          .child(label(where).flex_1().text_size(TEXT.body).text_color(project || this.last ? t.muted : t.dim))
+          .when(!project && Boolean(this.machine()), (e) => e.child(this.remoteBadge(t))))
+        .child(scopes)
+        .child(button(t, "m-settings-btn", { icon: `${MOD}/icons/settings.svg`, label: "Artifacts settings", on: Boolean(this.settingsDlg), act: (cx) => this.openSettings(cx) })
+          .tooltip("Artifacts settings"))
+        .when(overlay, (e) => e.child(button(t, "m-close", { icon: `${MOD}/icons/x.svg`, label: "Close Artifacts", act: () => this.back() }))))
+      .child(project ? this.projectToolbar(v, t) : h_flex().items_center().gap(8).min_w(0)
+        .child(this.viewSwitcher(v, t))
+        .when(v.view !== "files", (el) => el.child(div().flex_1().min_w(0).child(this.toolbar(t)))));
+  }
+
+  // The Session scope's three views of the same mentions.
+  viewSwitcher(v, t) {
+    const keyed = { artifacts: "1", turn: "2", files: "3" };
+    return segmented(t, "m-views", {
+      items: [{ key: "artifacts", label: "Cards" }, { key: "turn", label: "Turns" }, { key: "files", label: "Files" }],
+      value: v.view, cellId: (view) => `m-btn-${view}`,
+      pick: (view, cx) => { this.usingKeys = false; this.setView(view, cx); },
+      wrap: (cell, { key, label: name }) => cell.accessibility_label(`${name} (${keyed[key]})`).tooltip(`${name} (${keyed[key]})`),
+    });
+  }
+
+  projectToolbar(v, t) {
+    const ui = this.pui, input = this.projectInput;
+    const search = field(t, "m-project-search", { icon: `${MOD}/icons/search.svg`, focused: this.filterFocused })
+      .on_mouse_down("left", (_e, cx) => { input.focus(); cx.stop_propagation(); })
+      .on_key_down((e, cx) => {
+        if (!["escape", "enter", "down", "ArrowDown"].includes(e.key)) return;
+        this.usingKeys = true;
+        this.listFocus.focus();
+        cx.stop_propagation();
+      })
+      .child(Input.new(input).flex_1().min_w(0).h_full().text_size(TEXT.body).text_color(t.foreground).accessibility_label("Search saved artifacts"))
+      .when(Boolean(ui.q), (el) => el.child(clearButton(t, "m-project-clear", `${MOD}/icons/x.svg`, "Clear search",
+        (cx) => { input.set_value(""); this.setProjectUI({ q: "" }, cx); this.listFocus.focus(); })))
+      .when(!ui.q && !this.filterFocused, (el) => el.child(div().id("m-project-key").flex_none().cursor_pointer()
+        .on_click(() => input.focus()).child(keycap("/", t))));
+    const toggle = (id, icon, name, tip, on, act) => button(t, id, { icon: `${MOD}/icons/${icon}.svg`, text: name, on, size: "compact", label: tip, act }).tooltip(tip);
+    return h_flex().items_center().gap(4).min_w(0)
+      .child(div().flex_1().min_w(0).child(search))
+      .child(toggle("m-pinned", "pin", "Pinned", ui.pinned ? "Show all artifacts" : "Show only pinned artifacts", ui.pinned, (cx) => this.setProjectUI({ pinned: !ui.pinned }, cx)))
+      .child(toggle("m-tags", "tag", "Tags", ui.tagsOpen ? "Hide tags" : "Filter by tag", ui.tagsOpen || Boolean(ui.tag),
+        (cx) => this.setProjectUI({ tagsOpen: !ui.tagsOpen }, cx)));
   }
 
   toolbar(t) {
@@ -2537,9 +2857,9 @@ export default class Mentions extends View {
     const st = this.state;
     if (st.error) return st.problem ?? describeProblem(st.error, st.home ?? home());
     if (filtered) return { icon: "search", title: filtered, help: "Clear the filter to see everything." };
-    if (st.data) return { icon: what === "files" ? "folder-open" : "image", title: what === "files" ? "Nothing mentioned yet" : "No artifacts yet", help: what === "files" ? "Files and links the agent mentions show up here." : "Images, pages and documents the agent mentions show up here." };
+    if (st.data) return { icon: what === "files" ? "folder-open" : "image", title: "Nothing mentioned yet", help: what === "files" ? "Files and links the agent mentions show up here." : "Images, pages and documents the agent mentions show up here." };
     if (this.last) return { tone: "wait", icon: "refresh-cw", title: "Reading session\u2026", help: "" };
-    return { icon: "app-window", title: "No agent in focus", help: what === "files" ? "Focus an agent to see its mentions." : "Focus an agent to see its artifacts." };
+    return { icon: "app-window", title: "No agent in focus", help: what === "files" ? "Focus an agent to see its mentions." : "Focus an agent to see what it touches." };
   }
 
   list(v, t) {
@@ -2559,13 +2879,17 @@ export default class Mentions extends View {
   }
 
   categoryBar(v, t) {
-    const counts = v.counts ?? {};
-    return h_flex().id("m-art-cats").flex_none().flex_wrap().items_center().gap(4).px(12).pt(6).pb(4)
-      .children(ARTIFACT_CATEGORIES.map(({ id, label: name }) => {
-        const active = v.category === id;
+    return this.pills(t, "m-art-cats", "m-cat", ARTIFACT_CATEGORIES, v.category, v.counts ?? {}, (id, cx) => this.setCategory(id, cx));
+  }
+
+  // A row of filter pills, one lit; pressing the lit one goes back to All.
+  pills(t, id, cell, items, value, counts, pick) {
+    return h_flex().id(id).flex_none().flex_wrap().items_center().gap(4).px(12).pt(6).pb(4)
+      .children(items.map(({ id, label: name }) => {
+        const active = value === id;
         const n = counts[id] ?? 0;
         const isAll = id === "all";
-        const pill = h_flex().id(`m-cat-${id}`).h(BADGE.md.h).px(BADGE.md.px).gap(4).flex_none().items_center().rounded(RADIUS.sm)
+        const pill = h_flex().id(`${cell}-${id}`).h(BADGE.md.h).px(BADGE.md.px).gap(4).flex_none().items_center().rounded(RADIUS.sm)
           .border_1().text_size(BADGE.md.text).cursor_pointer().role("button").accessibility_label(`${name} (${n})`)
           .when(active, (el) => el.bg(alpha(t.foreground, "18")).border_color(alpha(t.foreground, "22")).text_color(t.foreground).font_medium())
           .when(!active && isAll, (el) => el.bg(alpha(t.foreground, "06")).border_color(alpha(t.foreground, "14")).text_color(t.muted)
@@ -2575,7 +2899,7 @@ export default class Mentions extends View {
           .on_click((_e, cx) => {
             this.usingKeys = false;
             this.listFocus.focus();
-            this.setCategory(active && !isAll ? "all" : id, cx);
+            pick(active && !isAll ? "all" : id, cx);
           })
           .child(div().flex_none().child(name));
         if (n > 0 && (isAll || active)) {
@@ -2583,6 +2907,101 @@ export default class Mentions extends View {
         }
         return pill;
       }));
+  }
+
+  tagBar(v, t) {
+    const tag = this.pui.tag;
+    if (!this.pui.tagsOpen && !tag) return null;
+    // The chosen tag stays in reach even when the other filters leave it nothing.
+    const tags = [...(tag && !v.tags.some((x) => x.name === tag) ? [{ name: tag, n: 0 }] : []), ...v.tags]
+      .filter((x, i) => (this.pui.tagsOpen && i < 24) || x.name === tag);
+    return h_flex().id("m-tag-bar").flex_none().flex_wrap().items_center().gap(4).px(12).pb(4)
+      .when(!tags.length, (el) => el.child(div().text_size(TEXT.label).text_color(t.dim).child("No tags here")))
+      .children(tags.map(({ name, n }) => h_flex().id(`m-tag-${name}`).h(BADGE.md.h).max_w(180).px(BADGE.md.px).gap(4).flex_none().items_center().rounded(RADIUS.sm)
+        .text_size(BADGE.md.text).cursor_pointer().role("button").accessibility_label(`Tag ${name} (${n})`)
+        .bg(alpha(t.foreground, name === tag ? "18" : "08")).text_color(name === tag ? t.foreground : t.muted)
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setProjectUI({ tag: name === tag ? null : name }, cx); })
+        .child(label(`#${name}`))
+        .child(count(t, n))));
+  }
+
+  projectRow(r, v, t) {
+    const a = r.artifact, selected = v.selId === r.id, ringed = selected && this.usingKeys && this.listFocus?.is_focused();
+    const dim = (s) => div().flex_none().text_size(TEXT.label).text_color(t.dim).child(s);
+    return rowFill(t, selected, v_flex().id(`m-saved-${r.id}`).flex_none().w_full().min_w(0).px(8).py(6).gap(4).rounded(RADIUS.md).border_1())
+      .border_color(ringed ? t.accent : "#00000000").cursor_pointer()
+      .accessibility_label([r.name, r.kindLabel, a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
+      .on_click((e, cx) => {
+        this.usingKeys = false;
+        this.listFocus.focus();
+        this.pick(r, cx);
+        if (e?.click_count >= 2 && !r.gone) this.openPreview(r, cx);
+      })
+      .child(h_flex().min_w(0).gap(6).items_center()
+        .when(a.pinned, (el) => el.child(svg(`${MOD}/icons/pin.svg`).size(12).flex_none().text_color(t.accent)))
+        .child(label(r.name).flex_1().text_size(TEXT.body).font_medium().text_color(r.gone ? t.muted : t.foreground))
+        .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(r.age))))
+      .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
+        .child(badge(t, undefined, r.kindLabel))
+        .when(r.gone, (el) => el.child(badge(t, `m-missing-${r.id}`, "Missing file", { color: t.ansi3 })))
+        .when(!this.at.slug, (el) => el.child(dim(this.projectName(a.project))))
+        .when(Boolean(a.cardId), (el) => el.child(mono(dim(a.cardId.length > 12 ? `crd…${a.cardId.slice(-6)}` : a.cardId))))
+        .when(a.tags.length > 0, (el) => el.child(label(a.tags.map((x) => `#${x}`).join("  ")).flex_1().text_size(TEXT.label).text_color(t.dim))));
+  }
+
+  projectEmpty(v, t) {
+    const slug = this.at.slug, bad = this.index.problems[0];
+    if (!this.index.loaded || this.index.slug !== slug) return emptyState(t, { icon: "refresh-cw", title: "Reading artifacts\u2026", help: "" });
+    if (v.total > 0) return emptyState(t, { icon: "search", title: "Nothing matches these filters", help: "Clear them to see everything." },
+      button(t, "m-project-reset", { variant: "outline", text: "Clear filters", surface: "card", act: (cx) => { this.projectInput.set_value(""); this.setProjectUI(freshProjectUI(), cx); } }));
+    if (bad) return emptyState(t, { icon: "file", title: "Can't read the artifact index", help: this.indexProblem(bad), detail: `~/.projects/${bad.slug}/artifacts/index.json` });
+    return emptyState(t, { icon: "bookmark", title: "No saved artifacts yet", help: "Save a file or link from the Session tab, or add one with nexus:", detail: `nexus artifact add ${slug ?? "<project>"} <path|url>` },
+      button(t, "m-project-session", { variant: "outline", text: "Open Session", surface: "card", act: (cx) => this.setScope("session", cx) }));
+  }
+
+  indexProblem({ problem }) {
+    return problem === "version" ? "It was written by a newer nexus than this panel knows." : "The file isn't a valid index. nexus will say what's wrong with it.";
+  }
+
+  projectList(v, t) {
+    const rows = v.rows.slice(0, this.projectRows), more = v.rows.length - rows.length, problems = v.empty && !v.total ? [] : this.index.problems;
+    return v_flex().flex_1().min_h(0).w_full()
+      .child(this.pills(t, "m-kinds", "m-kind", ARTIFACT_KINDS, v.kind, v.counts, (kind, cx) => this.setProjectUI({ kind }, cx)))
+      .when(this.pui.tagsOpen || Boolean(this.pui.tag), (el) => el.child(this.tagBar(v, t)))
+      .child(v_flex().id("m-project-list").flex_1().min_h(0).w_full().px(6).py(4).gap(1).overflow_y_scrollbar().track_scroll(this.projectScroll)
+        .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
+        .on_scroll_wheel((_e, cx) => this.growProjectList(v, cx))
+        .children(v.empty ? [this.projectEmpty(v, t)] : rows.map((r) => this.projectRow(r, v, t)))
+        .when(more > 0, (el) => el.child(div().flex_none().py(8).text_size(TEXT.label).text_color(t.dim).text_center().child(`${more} more\u2026`)))
+        .children(problems.map((p) => div().flex_none().px(8).py(6).text_size(TEXT.label).text_color(t.dim).whitespace_normal()
+          .child(`${this.projectName(p.slug)} is left out. ${this.indexProblem(p)}`))));
+  }
+
+  growProjectList(v, cx) {
+    const h = this.projectScroll;
+    if (v.rows.length <= this.projectRows || !h?.offset || h.offset().y + h.viewport_size().height * 2 < h.content_size().height) return;
+    this.projectRows += PROJECT_PAGE;
+    cx.notify();
+  }
+
+  projectInspector(v, t) {
+    const r = v.cur;
+    if (!r) return null;
+    const a = r.artifact, busy = this.busy.has(r.id), armed = this.armed === r.id;
+    const act = (key, text, icon, shown = key) => actionButton(t, { id: `saved-${key}`, text, icon, key: shown, primary: key === "enter", onClick: (_e, cx) => this.act(key, r, cx) });
+    return v_flex().id("m-project-detail").flex_none().gap(6).px(12).py(10)
+      .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "05")).text_size(TEXT.body)
+      .child(label(r.name).font_semibold().text_size(TEXT.title).text_color(t.foreground))
+      .when(Boolean(a.summary), (el) => el.child(div().max_h(51).overflow_hidden().whitespace_normal().line_height("17px").text_color(t.muted).child(a.summary)))
+      .child(mono(label(r.isUrl ? r.url : shortPath(r.path, home(), 64)).text_size(TEXT.label).text_color(t.dim)).tooltip(r.url ?? r.path))
+      .when(r.gone, (el) => el.child(div().text_size(TEXT.label).text_color(t.muted).child("The file is no longer on disk.")))
+      .child(h_flex().flex_wrap().items_center().gap(4)
+        .when(!r.gone, (el) => el.child(act("enter", "Open", this.isExternal(r) ? "external-link" : "eye", "↵")))
+        .when(!r.gone && this.canAnnotate(r), (el) => el.child(act("a", "Annotate", "plannotator")))
+        .child(act("p", a.pinned ? "Unpin" : "Pin", a.pinned ? "pin-off" : "pin").when(busy, (el) => el.opacity(0.64)))
+        .child(act("x", armed ? "Press again to remove" : "Remove", "trash-2").when(busy, (el) => el.opacity(0.64))
+          .tooltip("Remove from Artifacts. The file stays on disk.")));
   }
 
   // The thumbnail box's width, from the grid's own sums (grid px 10, gap 8, card p 6 + border 1).
@@ -2760,6 +3179,7 @@ export default class Mentions extends View {
     const ringed = selected && this.usingKeys && this.listFocus?.is_focused();
     const external = this.isExternal(r);
     const annotatable = !external && !r.gone && this.canAnnotate(r);
+    const savable = this.canSave(r), saved = savable && this.isSaved(r);
     const thumb = this.artifactThumb(r, t);
     const showCorner = this.hoverCard === r.id || selected;
     const face = external && showCorner
@@ -2780,13 +3200,22 @@ export default class Mentions extends View {
           // The icon draws in currentColor: give the svg its own colour, or it comes out blank.
           .child(svg(`${MOD}/icons/plannotator.svg`).size(12).flex_none().text_color(t.foreground)))
         : thumb;
+    // Beside the corner mark, when there is one. A saved card keeps its check.
+    if (savable && (showCorner || saved)) {
+      face.child(h_flex().id(`m-art-save-${r.id}`).absolute().top(6).right(showCorner && (external || annotatable) ? 30 : 6).size(BADGE.md.h).items_center().justify_center().rounded(RADIUS.sm)
+        .bg(alpha(t.background, "eb")).border_1().border_color(alpha(t.foreground, "28"))
+        .role("button").accessibility_label(saved ? "Saved to the project" : "Save to the project").tooltip(saved ? "Saved to the project" : "Save to the project (s)")
+        .when(!saved, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(t.accent, "33")).border_color(t.accent)))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.usingKeys = false; this.save(r, cx); })
+        .child(svg(`${MOD}/icons/${saved ? "check" : "bookmark"}.svg`).size(12).flex_none().text_color(t.foreground)));
+    }
 
     return v_flex().id(`m-art-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(RADIUS.lg).border_1().cursor_pointer()
       .border_color(ringed ? t.accent : selected ? alpha(t.foreground, "26") : alpha(t.foreground, "10"))
       .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
       .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
       .on_click((_e, cx) => { this.usingKeys = false; this.openPreview(r, cx); })
-      .when(external || annotatable, (el) => el.on_hover((on, cx) => {
+      .when(external || annotatable || savable, (el) => el.on_hover((on, cx) => {
         const next = on ? r.id : this.hoverCard === r.id ? null : this.hoverCard;
         if (next !== this.hoverCard) { this.hoverCard = next; cx.notify(); }
       }))
@@ -2804,7 +3233,7 @@ export default class Mentions extends View {
     const children = [], limit = Math.max(this.artRows ?? ART_PAGE_ROWS, this.artRowsFor(v) + 2);
     let cardRows = 0, hidden = 0;
     if (v.empty) {
-      const filtered = this.ui.q ? "No artifact matches that filter" : null;
+      const filtered = this.ui.q ? "Nothing matches that filter" : null;
       const info = !st.error && !filtered && st.data && v.category !== "all"
         ? { icon: "search", title: `No ${v.category} in this session`, help: "Pick another category above." }
         : this.emptyInfo("artifacts", filtered);
@@ -2886,13 +3315,13 @@ export default class Mentions extends View {
 
   browserViewport(t, r, st, openExternal) {
     if (this.bError) {
-      const ql = st.qlLarge || this.qlThumbs.get(r.path);
+      const ql = st.qlLarge || this.thumbOf(r);
       return v_flex().size_full().p(16).gap(10).items_center().justify_center().bg(t.background)
         .when(Boolean(ql), (el) => el.child(h_flex().flex_1().min_h(140).w_full().items_center().justify_center().overflow_hidden()
           .rounded(RADIUS.lg).border_1().border_color(alpha(t.foreground, "16")).bg(t.chrome).child(image(ql).max_w_full().max_h_full())))
         .child(div().text_size(TEXT.label).text_color(t.ansi1).text_center().whitespace_normal().child(this.bError))
         .child(h_flex().gap(6)
-          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machine() ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
+          .child(actionButton(t, { id: "b-retry", text: "Retry", icon: "refresh-cw", onClick: (_e, cx) => st.kind === "plannotator" ? (st.plannotator?.url ? this.browserOpen(st.plannotator.url, cx) : this.openPlannotator(r, cx)) : r.isUrl || !this.machineOf(r) ? this.browserOpen(r.isUrl ? r.url : fileUrl(r.path), cx) : this.openPreview(r, cx) }))
           .child(actionButton(t, { id: "b-ext", text: "Open in Browser", icon: "external-link", primary: true, onClick: openExternal })));
     }
     const layer = (f) => image(f.file).absolute().top(0).left(0).w_full().h_full();
@@ -2999,7 +3428,7 @@ export default class Mentions extends View {
         if (st.plannotator) st.plannotator.detached = true;
         exec("open", [plannotatorUrl]);
       } else if (r.isUrl) exec("open", [this.bNav.url || r.url]);
-      else this.openDefault(r.path);
+      else this.openDefault(r.path, this.machineOf(r));
     };
     const nav = this.previewNav();
     const showNav = Boolean(nav && nav.index >= 0 && nav.total > 1);
@@ -3009,7 +3438,7 @@ export default class Mentions extends View {
 
     const topBar = v_flex().relative().flex_none().border_b(1).border_color(alpha(t.foreground, "12"))
       .child(h_flex().h(36).px(8).gap(4).items_center()
-        .child(button(t, "m-preview-back", { text: "Back", icon: `${MOD}/icons/arrow-left.svg`, label: "Back to Mentions", act: (cx) => this.closePreview(cx) }))
+        .child(button(t, "m-preview-back", { text: "Back", icon: `${MOD}/icons/arrow-left.svg`, label: "Back to Artifacts", act: (cx) => this.closePreview(cx) }))
         .when(isLiveWeb, (el) => el
           .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
           .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
@@ -3028,8 +3457,16 @@ export default class Mentions extends View {
         .when(isLiveWeb, (el) => el.child(mono(button(t, "m-p-zoom", { text: `${Math.round(this.bZoom * 100)}%`, label: "Page zoom", size: "micro", on: this.bZoom !== 1, act: (cx) => this.cycleBrowserZoom(cx) }))
           .tooltip("Cycle page scale (⌘- / ⌘+ / ⌘0)")))
         .when(canToggleSource, (el) => el.child(iconBtn("mode", st.mode === "source" ? "eye" : "code-xml", st.mode === "source" ? "Show preview (s)" : "View source (s)", false, (_e, cx) => this.togglePreviewSource(cx))))
+        .when(!isPlannotator && Boolean(r.artifact), (el) => {
+          const pinned = this.liveArtifact(r).pinned;
+          return el.child(iconBtn("pin", pinned ? "pin-off" : "pin", pinned ? "Unpin" : "Pin", false, (_e, cx) => this.togglePin(r, cx)));
+        })
+        .when(!isPlannotator && this.canSave(r), (el) => {
+          const saved = this.isSaved(r);
+          return el.child(iconBtn("save", saved ? "check" : "bookmark", saved ? "Saved to the project" : "Save to the project", saved, (_e, cx) => this.save(r, cx)));
+        })
         .when(!isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
-        .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machine(), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
+        .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machineOf(r), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
         .when(!isPlannotator || Boolean(plannotatorUrl), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || kind === "url" ? "external-link" : "app-window", isPlannotator || kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))
         .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx)))
         .when(inBrowser, (el) => el.child(iconBtn("expand", expanded ? "minimize-2" : "maximize-2", expanded ? "Split view (f)" : "Expand preview (f)", false, (_e, cx) => this.browser?.setExpanded(!expanded, cx)))))
@@ -3051,7 +3488,7 @@ export default class Mentions extends View {
     } else if (kind === "audio") {
       body = this.audioPreview(t, r, st);
     } else if (kind === "image") {
-      const cached = this.cached.get(r.path);
+      const cached = this.cached.get(this.imageKey(r));
       const pillBtn = (id, icon, text, disabled, delta) => h_flex().id(`m-p-pill-${id}`).h(24).px(8).gap(4).flex_none().items_center().rounded_full()
         .role("button").accessibility_label(text).text_size(TEXT.label).font_medium()
         .text_color(disabled ? alpha(t.foreground, "30") : t.muted)
@@ -3121,6 +3558,7 @@ export default class Mentions extends View {
         h_flex().flex_wrap().items_center().gap(4)
           .when(!r?.gone, (el) => el.child(actBtn(this.isExternal(r) ? "Open" : "Preview", "enter", this.isExternal(r) ? "external-link" : "eye", "↵")))
           .when(!r?.gone && this.canAnnotate(r), (el) => el.child(actBtn("Annotate", "a", "plannotator")))
+          .when(this.canSave(r), (el) => el.child(this.isSaved(r) ? badge(t, "m-saved-mark", "Saved", { size: "md", icon: `${MOD}/icons/check.svg` }) : actBtn("Save", "s", "bookmark")))
           .when(!r?.gone && !d.isUrl && !d.isImg && previewKind(r) !== "audio" && !this.machine(), (el) => el.child(actBtn("Neovim", "e", "square-pen")))
           .when(!r?.gone, (el) => el.child(actBtn("Default app", "o", "app-window")))
           .child(actBtn(this.copied ? "Copied" : "Copy path", "y", this.copied ? "check" : "copy")));
@@ -3153,8 +3591,9 @@ export default class Mentions extends View {
         }
       }
       if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);
+      if (this.followProject() || Date.now() - this.projectReadAt > 4000) this.refreshProject(cx);
     }
-    const t = theme(), v = this.view(), overlay = Boolean(props()?.overlay);
+    const t = theme(), project = this.inProject(), v = project ? this.projectView() : this.view(), overlay = Boolean(props()?.overlay);
     const inFiles = v.view === "files";
     const hasBrowser = inFiles && Boolean(this.browser?.roots?.length);
     const browserExpanded = hasBrowser && this.browser.isExpanded();
@@ -3177,6 +3616,14 @@ export default class Mentions extends View {
     if (!hasBrowser && this.previewItem) return el.child(this.previewView(t));
     if (this.settingsDlg) el.relative();
     if (!browserExpanded) el.child(this.header(v, t));
+    if (project) {
+      return el.child(this.projectList(v, t))
+        .when(Boolean(v.cur), (s) => s.child(this.projectInspector(v, t)))
+        .child(div().flex_none().px(12).py(7)
+          .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
+          .child(this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])))
+        .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
+    }
     if (inFiles) {
       return el
         .child(hasBrowser
@@ -3189,7 +3636,7 @@ export default class Mentions extends View {
       return el.child(this.artifactsGrid(v, t))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.hints(t, [[["↵"], "preview"], [["j", "k"], "move"], [["1", "2", "3"], "view"], [["esc"], "terminal"]])))
+          .child(this.hints(t, [[["↵"], "preview"], [["s"], "save"], [["1", "2", "3"], "view"], [["0"], "project"], [["esc"], "terminal"]])))
         .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     el.child(this.list(v, t));
@@ -3197,7 +3644,7 @@ export default class Mentions extends View {
     if (detail) el.child(detail);
     return el.child(div().flex_none().px(12).py(7)
       .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["↵"], "preview"], [["1", "2", "3"], "view"], [["esc"], "terminal"]])))
+      .child(this.hints(t, [[["j", "k"], "move"], [["h", "l"], "fold"], [["↵"], "preview"], [["s"], "save"], [["0"], "project"], [["esc"], "terminal"]])))
       .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
   }
 }

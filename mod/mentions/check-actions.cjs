@@ -22,9 +22,12 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage };", c);
+    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf };", c);
   return c.m;
 })();
+// artifact-index.js as main.js imports it, in a scope of its own over the same model.
+const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } = model;
+${strip("artifact-index.js")}; return { ARTIFACT_KINDS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R", name: "relatório's draft.txt" };
 
@@ -48,7 +51,7 @@ function fakeInput() {
   };
 }
 
-function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "", appDir = "/app" } = {}) {
+function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "", appDir = "/app", homeDir = "/Users/u", focus = () => null, terms = () => [] } = {}) {
   const calls = [], launched = [], notices = [], kept = {}, written = [];
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
@@ -56,8 +59,8 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
   const host = {
     View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
     props: () => overlay ? { overlay: "o" } : {}, layout: () => ({}), settings: () => ({}),
-    home: () => "/Users/u", appHome: () => appDir, checking: () => false,
-    focused: () => null, agents: () => [], nextCommand: () => new Promise(() => {}), closeOverlay: () => {},
+    home: () => homeDir, appHome: () => appDir, checking: () => false,
+    focused: focus, agents: () => [], terminals: terms, nextCommand: () => new Promise(() => {}), closeOverlay: () => {},
     theme: () => ({ background: "#141416", chrome: "#141416", raised: "#1e1e22", border: "#303036", input: "#303036", foreground: "#f0f0f2", muted: "#b0b0b8", dim: "#888890", solid: "#ffffff", solid_foreground: "#141416", accent: "#4c8dff", ansi3: "#d4a656", ansi4: "#4c8dff", ansi5: "#b37feb", working: "#4c8dff" }),
     Input: { new: element }, InputState: { new: fakeInput }, ScrollHandle: { new: () => ({ scroll_to_item() {}, release() {} }) },
     Popup: { new: (_id, child) => element().child(child) }, keys: () => [], window: () => ({ platform: "macos" }),
@@ -79,6 +82,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
     ...host,
     ...fbCtx.__fb,
     ...model,
+    ...saved,
     extractHtmlTitle: () => "T",
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
@@ -289,10 +293,10 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
       return out;
     };
     assert.deepEqual(collectIds(rendered), [
-      { id: "m-btn-artifacts", label: "Artifacts (1)", text: "Artifacts" },
+      { id: "m-btn-artifacts", label: "Cards (1)", text: "Cards" },
       { id: "m-btn-turn", label: "Turns (2)", text: "Turns" },
       { id: "m-btn-files", label: "Files (3)", text: "Files" },
-    ], "header switcher order is Artifacts (1), Turns (2), Files (3)");
+    ], "the Session switcher is Cards (1), Turns (2), Files (3)");
 
     // 1/2/3 (plus t/f/r) switch views cleanly from Files, Turns, and Artifacts without colliding with `a` (Annotate).
     assert.equal(mod.browser.key("1", cx), true, "1 switches to Artifacts from Files");
@@ -319,12 +323,14 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.ui.view, "files");
   });
 
-  await check("a fresh terminal opens on the Artifacts tab, refreshes keep the chosen tab, and switching sessions resets to Artifacts", async () => {
+  await check("in the Session scope a fresh terminal opens on Cards, refreshes keep the chosen tab, and switching sessions resets to Artifacts", async () => {
     const { mod, launched } = make();
     const { cx, tasks } = makeCx();
     mod.init({}, cx);
     tasks.length = 0; // ignore init's background nextCommand() loop
-    assert.equal(mod.ui.view, "artifacts", "freshUI defaults to Artifacts");
+    assert.equal(mod.scope, "project", "the panel opens on the Project scope");
+    mod.setScope("session", cx);
+    assert.equal(mod.ui.view, "artifacts", "freshUI defaults to Cards");
     assert.equal(model.buildView({ turns: [], entries: [] }).view, "artifacts", "buildView defaults to Artifacts");
     const now = Date.UTC(2026, 11, 14, 15, 0, 0);
     const cwd = "/Users/u/dev/app";
@@ -1228,6 +1234,236 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
     const near = await annotateRun({ file: "plan.md", press });
     assert.deepEqual(labelArgs(near.start), []);
     assert.ok(near.sent[2].includes(`${near.homeDir}/.plannotator/shot.png`), "a local agent can still open the image");
+  });
+
+  // ---- Project scope ----
+  const T = new Proxy({}, { get: () => "#808080" });
+  const findId = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? findId(c, id), null);
+  const rec = (n, o = {}) => ({ id: `art_0000000${n}`, project: "app", title: `Doc ${n}`, kind: "report", source: "file", path: `/none/doc${n}.md`, relPath: null, url: null,
+    previewMode: "markdown", exists: true, bytes: 1, tags: [], summary: null, pinned: false, cardId: null, taskId: null, author: null, sessionId: null,
+    createdAt: "2026-12-01T00:00:00Z", updatedAt: `2026-12-0${n}T00:00:00Z`, ...o });
+  const indexText = (...artifacts) => JSON.stringify({ schemaVersion: 1, project: "app", updatedAt: "2026-12-01T00:00:00Z", artifacts });
+  const settle = async (tasks) => { for (let i = 0; i < tasks.length; i++) await tasks[i]; tasks.length = 0; };
+
+  // A real ~/.projects in a temp home, read by the mod's real shell scripts; `nexus` is recorded and answered by `nexus`.
+  async function projectView(files, fn, { nexus = () => ({ code: 0, stdout: "{}", stderr: "" }), terminal = "t1", labels = { project: "app" } } = {}) {
+    const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "artifacts-")));
+    const at = { terminal, labels };
+    const write = (slug, body) => {
+      const dir = path.join(homeDir, ".projects", slug, "artifacts");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "..", "project.json"), JSON.stringify({ slug, name: slug.toUpperCase(), folders: [{ path: `${homeDir}/dev/${slug}` }] }));
+      if (body != null) fs.writeFileSync(path.join(dir, "index.json"), body);
+    };
+    try {
+      for (const [slug, body] of Object.entries(files)) write(slug, body);
+      const ran = [];
+      const h = make({ homeDir, focus: () => ({ terminal: at.terminal, pane: "p1" }), terms: () => [{ address: at.terminal, labels: at.labels, cwd: "/elsewhere" }],
+        result: (cmd, args) => {
+          if (cmd === "nexus") { ran.push(plain(args)); return nexus(args, { write, homeDir }); }
+          if (cmd === "sh" && /# (READ_PROJECTS|MISSING_PATHS)/.test(args[1])) {
+            const r = require("node:child_process").spawnSync("sh", args, { encoding: "utf8" });
+            return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        } });
+      const { cx, tasks } = makeCx();
+      h.mod.refresh = () => {};
+      h.mod.init({}, cx);
+      tasks.shift(); // refreshProject's read; the command loop below it never ends
+      const reload = async () => { tasks.length = 0; h.mod.readingProject = false; h.mod.refreshProject(cx); await settle(tasks); };
+      await reload();
+      await fn({ ...h, cx, tasks, ran, write, at, homeDir, reload, names: () => plain(h.mod.projectView().rows.map((r) => r.name)) });
+    } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+  }
+
+  await check("Project is the default scope and lists the focused project's index, with missing files marked from the disk", async () => {
+    await projectView({ app: indexText(rec(1), rec(2, { pinned: true, tags: ["perf"], cardId: "crd_01ABCDEFGHIJ" })), other: indexText(rec(3)) }, async ({ mod, cx, names }) => {
+      assert.equal(mod.scope, "project");
+      assert.deepEqual(names(), ["Doc 2", "Doc 1"]);
+      const words = texts(mod.render(cx));
+      for (const w of ["Artifacts", "Project", "Session", "APP", "Report", "#perf", "Missing file", "crd…EFGHIJ"]) assert.ok(words.includes(w), `${w} in ${JSON.stringify(words)}`);
+      assert.ok(!words.some((w) => /Mentions/.test(w)), "no visible Mentions");
+      assert.ok(!words.includes("Open"), "a missing file offers no Open");
+      assert.ok(words.includes("Remove") && words.includes("Unpin"));
+      assert.equal(mod.act("enter", mod.projectView().cur, cx), true);
+      assert.equal(mod.previewItem, null, "and Enter opens nothing");
+    });
+  });
+
+  await check("without a project every index is shown together; a corrupt one is left out and said so", async () => {
+    await projectView({ app: indexText(rec(1)), bad: "{ nope", other: indexText(rec(3)), none: null }, async ({ mod, cx, names }) => {
+      assert.equal(mod.at.slug, null);
+      assert.deepEqual(names(), ["Doc 3", "Doc 1"]);
+      const words = texts(mod.render(cx));
+      assert.ok(words.includes("All projects") && words.includes("OTHER"), "each row names its project");
+      assert.ok(words.some((w) => w.startsWith("BAD is left out.")));
+    }, { labels: {} });
+  });
+
+  await check("no index, an empty one and a corrupt one each draw a quiet state", async () => {
+    for (const [body, title] of [[null, "No saved artifacts yet"], [indexText(), "No saved artifacts yet"], ["garbage", "Can't read the artifact index"], ['{"schemaVersion":2,"artifacts":[]}', "Can't read the artifact index"]]) {
+      await projectView({ app: body }, async ({ mod, cx }) => {
+        const words = texts(mod.render(cx));
+        assert.ok(words.includes(title), `${title} in ${JSON.stringify(words)}`);
+        if (title.startsWith("No")) assert.ok(words.includes("nexus artifact add app <path|url>"));
+      });
+    }
+  });
+
+  await check("kind, tag, pinned and search filters narrow the list and Clear filters brings it back", async () => {
+    await projectView({ app: indexText(rec(1, { tags: ["perf"] }), rec(2, { kind: "spec", pinned: true }), rec(3, { summary: "Sync queue" })) }, async ({ mod, cx, names }) => {
+      const press = (id) => { const el = findId(mod.render(cx), id); assert.ok(el, `${id} drawn`); el.ops.on_click({}, cx); };
+      press("m-kind-spec");
+      assert.deepEqual(names(), ["Doc 2"]);
+      press("m-kind-spec");
+      assert.equal(names().length, 3, "the lit pill goes back to All");
+      press("m-pinned");
+      assert.deepEqual(names(), ["Doc 2"]);
+      press("m-pinned");
+      press("m-tags");
+      press("m-tag-perf");
+      assert.deepEqual(names(), ["Doc 1"]);
+      press("m-tag-perf");
+      mod.command("filter:sync", cx);
+      assert.deepEqual(names(), ["Doc 3"]);
+      mod.command("filter:zzz", cx);
+      press("m-project-reset");
+      assert.equal(names().length, 3);
+    });
+  });
+
+  await check("Pin and Remove call nexus with the project and id; Remove needs a second press and leaves the file", async () => {
+    let doc;
+    await projectView({ app: null }, async ({ mod, cx, tasks, ran, write, homeDir, reload, names }) => {
+      doc = path.join(homeDir, "doc.md");
+      fs.writeFileSync(doc, "# doc");
+      write("app", indexText(rec(1, { path: doc })));
+      await reload();
+      assert.equal(mod.key("p", cx), true);
+      await settle(tasks);
+      assert.deepEqual(ran.splice(0), [["artifact", "pin", "app", "art_00000001", "--json"]]);
+      assert.equal(mod.projectView().cur.artifact.pinned, true, "the list is read again");
+      mod.key("p", cx);
+      await settle(tasks);
+      assert.deepEqual(ran.splice(0), [["artifact", "unpin", "app", "art_00000001", "--json"]]);
+      mod.key("x", cx);
+      await settle(tasks);
+      assert.deepEqual(ran, [], "the first press only asks");
+      assert.ok(texts(mod.render(cx)).includes("Press again to remove"));
+      mod.key("x", cx);
+      await settle(tasks);
+      assert.deepEqual(ran, [["artifact", "rm", "app", "art_00000001", "--json"]]);
+      assert.deepEqual(names(), []);
+      assert.ok(fs.existsSync(doc), "the file stays");
+    }, { nexus: ([, verb], { write }) => { write("app", verb === "rm" ? indexText() : indexText(rec(1, { path: doc, pinned: verb === "pin" }))); return { code: 0, stdout: "{}", stderr: "" }; } });
+  });
+
+  await check("a failed nexus call says why and changes nothing", async () => {
+    await projectView({ app: indexText(rec(1)) }, async ({ mod, cx, tasks, notices, names }) => {
+      mod.key("p", cx);
+      await settle(tasks);
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0].title, "Couldn't pin this artifact");
+      assert.match(notices[0].body, /no artifact command yet/);
+      assert.equal(mod.busy.size, 0, "the button works again");
+      assert.deepEqual(names(), ["Doc 1"]);
+    }, { nexus: () => ({ code: 2, stdout: "", stderr: 'Error [USAGE]: unknown subcommand "artifact". Next: Run `nexus --help`' }) });
+  });
+
+  const sessionData = (cwd, names) => ({ cwd, home: "/Users/u", now: Date.now(), roots: { wt: { label: "app", tag: "workspace" } }, turns: [{ id: "t1", ts: 1, time: "14:59", label: "w", full: "w" }],
+    entries: names.map((name) => ({ fk: `${cwd}/${name}`, path: `${cwd}/${name}`, name, dir: "", root: "wt", kind: "M", isUrl: false, img: false, ts: 1, turn: "t1", line: 1 })) });
+
+  await check("Save adds a session's file to the terminal's project, once, and it shows in the Project scope", async () => {
+    const file = "/w/retry-plan.md";
+    await projectView({ app: null }, async ({ mod, cx, tasks, ran, names }) => {
+      mod.cacheArtifacts = () => {};
+      mod.show("t1", { session: { key: "s1", agent: "pi", title: "Pi", cwd: "/w" }, data: sessionData("/w", ["retry-plan.md"]), time: "14:59" }, cx);
+      mod.setScope("session", cx);
+      const card = mod.view().rows[0];
+      mod.hoverCard = card.id;
+      findId(mod.render(cx), `m-art-save-${card.id}`).ops.on_click({}, cx);
+      await settle(tasks);
+      assert.deepEqual(ran, [["artifact", "add", "app", file, "--title", "Retry Plan", "--json"]]);
+      assert.equal(mod.isSaved(card), true);
+      assert.equal(mod.key("s", cx), true);
+      await settle(tasks);
+      assert.equal(ran.length, 1, "a saved file isn't sent twice");
+      mod.setView("files", cx);
+      assert.equal(mod.browser.canAct("save", { kind: "file", data: card }), false, "Files offers no Save for it either");
+      mod.setScope("project", cx);
+      await settle(tasks);
+      assert.deepEqual(names(), ["Retry Plan"]);
+    }, { nexus: (args, { write }) => { write("app", indexText(rec(1, { path: args[3], title: args[5] }))); return { code: 0, stdout: "{}", stderr: "" }; } });
+  });
+
+  await check("nothing is saved without a project, or from a linked machine", async () => {
+    const row = { id: "a", name: "a.md", path: "/w/a.md", isUrl: false };
+    await projectView({ app: indexText() }, async ({ mod, cx, tasks, ran, notices }) => {
+      mod.state = { terminal: "t1", cwd: "/w" };
+      mod.save(row, cx);
+      await settle(tasks);
+      assert.equal(notices[0]?.title, "No project to save to");
+      mod.state = { terminal: "jetson-nano/t9", machine: "jetson-nano" };
+      assert.equal(mod.canSave(row), false);
+      mod.save(row, cx);
+      await settle(tasks);
+      assert.deepEqual(ran, []);
+    }, { labels: {} });
+  });
+
+  await check("scopes switch by key, tab and the old commands; a saved preview survives a session change, a session's does not", async () => {
+    await projectView({ app: indexText(rec(1)) }, async ({ mod, cx, tasks }) => {
+      Object.assign(mod, { cacheArtifacts() {}, browserOpen() {}, browserPause() {} });
+      const show = (key) => mod.show("t1", { session: { key, agent: "pi", title: "Pi", cwd: "/w" }, data: sessionData("/w", ["a.md"]), time: "14:59" }, cx);
+      show("s1");
+      assert.equal(mod.scope, "project", "a session arriving doesn't take the view");
+      assert.equal(mod.key("1", cx), true);
+      assert.deepEqual([mod.scope, mod.ui.view], ["session", "artifacts"]);
+      assert.equal(mod.key("0", cx), true);
+      assert.equal(mod.scope, "project");
+      for (const [c, view] of [["view-turn", "turn"], ["view-files", "files"], ["view-root", "files"], ["view-artifacts", "artifacts"]]) {
+        mod.command("scope-project", cx);
+        mod.command(c, cx);
+        assert.deepEqual([mod.scope, mod.ui.view], ["session", view], c);
+      }
+      findId(mod.render(cx), "m-scope-project").ops.on_click({}, cx);
+      assert.equal(mod.scope, "project");
+      const saved = { ...mod.projectView().rows[0], gone: false };
+      mod.openPreview(saved, cx);
+      show("s2");
+      assert.equal(mod.previewItem, saved);
+      mod.setScope("session", cx);
+      assert.equal(mod.previewItem, null, "changing scope closes it");
+      mod.openPreview(mod.view().rows[0], cx);
+      show("s3");
+      assert.equal(mod.previewItem, null);
+      await settle(tasks);
+    });
+  });
+
+  await check("another project's terminal swaps the list and drops the tag; its rows never show under the wrong name", async () => {
+    await projectView({ app: indexText(rec(1, { tags: ["x"] })), other: indexText(rec(3)) }, async ({ mod, cx, tasks, at, names }) => {
+      mod.setProjectUI({ tag: "x" }, cx);
+      at.labels = { project: "other" };
+      mod.render(cx);
+      assert.deepEqual(names(), [], "not the last project's rows while the new ones are read");
+      await settle(tasks);
+      assert.deepEqual(names(), ["Doc 3"]);
+      assert.equal(mod.pui.tag, null);
+    });
+  });
+
+  await check("a saved artifact opens from this Mac even when the focused agent is remote, and its notes carry no local path", async () => {
+    const file = "/Users/macuser/.projects/app/artifacts/secret-plan.md";
+    const saving = saved.buildProjectRows(saved.mergeIndexes([{ slug: "app", raw: indexText(rec(1, { path: file, title: "Plan" })) }]).artifacts).rows[0];
+    const r = await annotateRun({ machine: "jetson-nano", file: "/home/remote/dev/plan.md", press: (mod, cx) => assert.equal(mod.act("a", saving, cx), true) });
+    assert.equal(r.ran[r.ran.indexOf("annotate") + 1], file, "the file itself, not one pulled from the other machine");
+    assert.deepEqual(labelArgs(r.start), ["--feedback-label=secret-plan.md"]);
+    assert.ok(!r.start.args.includes("--cwd"));
+    assert.equal(r.sent[1], "jetson-nano/t9");
+    assert.match(r.sent[2], /^# File Feedback\n\nFile: secret-plan\.md\n/);
+    assert.ok(!/macuser|\/Users\/|\.projects/.test(JSON.stringify(r.sent)), JSON.stringify(r.sent));
   });
 
   console.log(`\n${passed} action checks passed`);

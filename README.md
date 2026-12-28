@@ -15,6 +15,15 @@
 
 Herdr Mentions is a mod for [Herdr App](https://herdr.dev) that watches the focused agent terminal and lists every file, image and URL touched or referenced in the active session. It runs as a standalone `480x740` overlay window or docks into the right panel of [Herdr Inbox](https://github.com/iurysza/herdr-inbox).
 
+In Herdr the panel is called **Artifacts**. The repository, the mod id and its commands keep the name `mentions`, so existing symlinks and key bindings still work.
+
+## Project and Session
+
+- **Project** (the default, `0`) lists the artifacts saved to the focused terminal's project. They stay when sessions end. With no project in focus it lists every project's. Filter by kind, tag, **Pinned** or search, then open, annotate, pin or remove. Remove takes the entry off the list and never deletes the file.
+- **Session** (`1`, `2`, `3`) shows what the focused agent touched or mentioned, as **Cards**, **Turns** or **Files**. Press `s` or the bookmark to save an item to the project.
+
+The list comes from `~/.projects/<slug>/artifacts/index.json` (schema version 1). Every change goes through the `nexus artifact` command, so saving, pinning and removing need a `nexus` that has it. Items from a linked machine can't be saved.
+
 ## Why this exists
 
 Long agent sessions bury modified files, screenshots and documentation links hundreds of lines up in scrollback. Mentions reads the active session transcript directly, verifies text-scanned paths on disk and groups them by turn or by folder so you can jump straight to any artifact with one key.
@@ -31,7 +40,7 @@ flowchart LR
 
 Mentions refreshes every 4 seconds and reads up to 30 recent turns from the last 2 MB of the active session transcript. It paints from the newest 128 KB of records first and fills in the rest right after. Each poll reads only the complete lines the agent appended since the last one, and returning to a terminal shows its last list at once. Tool output and Pi bookkeeping records never leave the session's Mac, and reads from a linked Mac travel gzipped:
 
-- Switch between **Turns** (`1` / `t`), **Files** (`2` / `f`) and **Artifacts** (`3`) while keeping selection on the active item.
+- In the Session scope, switch between **Cards** (`1`), **Turns** (`2` / `t`) and **Files** (`3` / `f`) while keeping selection on the active item.
 - **Turns** groups items chronologically, placing written files first and 4-up image thumbnail strips after regular files.
 - **Files** builds compacted folder trees split by root (active worktree with git branch, `~/.config/herdr-app` live setup, scratch folders and links), collapsing single-child folders and shortening UUIDs.
 - Priority ranks written (`M`), read (`R`), command (`$`) and text (`"`) mentions, deduplicating per turn and showing occurrence counts (`×N`) in **Files**.
@@ -63,7 +72,7 @@ mkdir -p ~/.config/herdr-app/mods
 ln -s "$(pwd)/herdr-mentions/mod/mentions" ~/.config/herdr-app/mods/mentions
 ```
 
-Open **Mentions** from the Herdr command palette or bind `mod.open:mentions` in `~/.config/herdr-app/keys.json`.
+Open **Artifacts** from the Herdr command palette or bind `mod.open:mentions` in `~/.config/herdr-app/keys.json`.
 
 ### Herdr Inbox right panel
 
@@ -104,7 +113,10 @@ That list is the default when the key is missing. An empty list turns it off.
 | `Home` / `G`, `End` | Jump to first or last row |
 | `]` / `[` | Jump to next or previous top-level group |
 | `h`, `Left` / `l`, `Right` | Fold or unfold a group or step through nested folders |
-| `1` / `2` / `3` | Switch between **Turns**, **Files** and **Artifacts** views (`t` / `f` aliases in list mode) |
+| `0` | Show the **Project** scope |
+| `1` / `2` / `3` | Show the Session scope's **Cards**, **Turns** or **Files** view (`t` / `f` aliases in the Session scope) |
+| `s` | Save the selected session item to the project (in a preview of a page or Markdown file, `s` shows its source) |
+| `p` / `x` | In Project, pin or unpin, or remove from the list (press `x` twice) |
 | `/` | Focus the live filter (`Enter`, `Down` or `Esc` returns to the list) |
 | `Enter` | Fold a folder, open an inline split/expandable preview or open a sign-in URL in your browser |
 | `a` | Annotate the selected file or URL in Plannotator |
@@ -125,6 +137,8 @@ Run the pure Node test suite and validate the mod with Herdr App:
 ```sh
 ./scripts/check.sh
 ```
+
+To see the panel in a private Herdr with synthetic data, run `scripts/demo.sh up`, then `scripts/demo.sh down`. It needs a `herdr-inbox` checkout.
 
 ## Licence
 

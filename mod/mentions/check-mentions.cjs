@@ -1171,7 +1171,7 @@ check("buildFileBrowserRoots maps workspace, URLs, M/R/$ badges, ×N repeat coun
   // A cut by a fixed length is only fine on text that is known to be ASCII.
   check("no bare fixed-length cuts creep back in", () => {
     const ok = [/toISOString\(\)\.slice\(/, /seg\.slice\(0, 8\)/, /raw\.slice\(0, 40\)/, /m\[7\]\.slice\(0, 3\)/, /m\[1\]\.slice\(0, 2\)/, /hex\.slice\(0, 6\)/, /blocks\.slice\(0, 8\)/, /rows\.slice\(0, 6\)/, /lines\.slice\(0, 7\)/, /split\([^)]*\)\.slice\(0, 8\)/];
-    for (const f of ["model.js", "main.js"]) {
+    for (const f of ["model.js", "artifact-index.js", "main.js"]) {
       fs.readFileSync(path.join(__dirname, f), "utf8").split("\n").forEach((l, i) => {
         if (/\.(?:slice|substring|substr)\(0, *(?:\d+|\w*[mM]ax\b)/.test(l)) assert.ok(ok.some((re) => re.test(l)), `${f}:${i + 1} use safeSlice: ${l.trim()}`);
       });

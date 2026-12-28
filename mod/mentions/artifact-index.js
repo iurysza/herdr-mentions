@@ -1,0 +1,198 @@
+// A project's persistent artifacts, the logic with no Herdr in it: read `~/.projects/<slug>/artifacts/index.json` (schema v1,
+// owned by the `nexus artifact` CLI), filter and sort it, find the project a terminal belongs to, and word the CLI calls that
+// change it. The index is only ever read here: every write goes through `nexus`, which locks and replaces it atomically.
+import { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } from "./model.js";
+
+export const INDEX_SCHEMA = 1;
+/** The Project view's kind filter: `label` names the pill, `one` the chip on a row. */
+export const ARTIFACT_KINDS = [
+  { id: "all", label: "All", one: "" },
+  { id: "report", label: "Reports", one: "Report" },
+  { id: "studio", label: "Studios", one: "Studio" },
+  { id: "spec", label: "Specs", one: "Spec" },
+  { id: "media", label: "Media", one: "Media" },
+  { id: "diff", label: "Diffs", one: "Diff" },
+  { id: "link", label: "Links", one: "Link" },
+  { id: "other", label: "Other", one: "Other" },
+];
+const KIND_IDS = new Set(ARTIFACT_KINDS.map((k) => k.id).filter((id) => id !== "all"));
+const kindName = (id) => ARTIFACT_KINDS.find((k) => k.id === id)?.one ?? "Other";
+
+const text = (v) => (typeof v === "string" && v.trim() ? v : null);
+const list = (v) => (Array.isArray(v) ? v : []);
+const isWeb = (url) => /^https?:\/\/[^/?#\s]/i.test(url ?? "");
+/** A project's folder name, safe as a path segment and as a CLI word. */
+export const isSlug = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
+
+export const freshProjectUI = () => ({ q: "", kind: "all", tag: null, pinned: false, tagsOpen: false, sel: null });
+
+// One record as the view uses it, or null when it can't be opened or named to the CLI. `project` is the folder it was read
+// from, whatever the record says.
+function record(raw, project) {
+  if (!raw || typeof raw !== "object" || !/^art_[0-9a-f]{8}$/.test(raw.id ?? "")) return null;
+  const url = isWeb(raw.url) ? raw.url : null;
+  const path = !url && typeof raw.path === "string" && raw.path.startsWith("/") ? raw.path : null;
+  if (!url && !path) return null;
+  return {
+    id: raw.id, project, path, url,
+    title: text(raw.title) ?? (url || baseName(path)),
+    kind: KIND_IDS.has(raw.kind) ? raw.kind : "other",
+    source: url ? "url" : raw.source === "bundle" ? "bundle" : "file",
+    previewMode: text(raw.previewMode) ?? "",
+    exists: raw.exists !== false,
+    tags: [...new Set(list(raw.tags).filter((x) => text(x)))],
+    summary: text(raw.summary), pinned: raw.pinned === true, cardId: text(raw.cardId),
+    updatedAt: text(raw.updatedAt) ?? text(raw.createdAt) ?? "",
+  };
+}
+
+/**
+ * One index.json: `{ artifacts, problem }`. `problem` is null, "missing" (no file, or an empty one), "corrupt" (not JSON, or
+ * not an index) or "version" (a schema this build doesn't know). A bad record is dropped on its own; the rest still show.
+ */
+export function parseArtifactIndex(raw, project) {
+  if (raw == null || !String(raw).trim()) return { artifacts: [], problem: "missing" };
+  let doc;
+  try { doc = parseJson(raw); } catch { return { artifacts: [], problem: "corrupt" }; }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { artifacts: [], problem: "corrupt" };
+  if (doc.schemaVersion !== INDEX_SCHEMA) return { artifacts: [], problem: doc.schemaVersion === undefined ? "corrupt" : "version" };
+  if (doc.artifacts != null && !Array.isArray(doc.artifacts)) return { artifacts: [], problem: "corrupt" };
+  return { artifacts: list(doc.artifacts).map((r) => record(r, project)).filter(Boolean), problem: null };
+}
+
+/** Pinned first, then the newest update, then the id. Timestamps are UTC RFC 3339 of one width, but parse them anyway. */
+export function sortArtifacts(items) {
+  const at = (a) => Date.parse(a.updatedAt) || 0;
+  return [...items].sort((a, b) => Number(b.pinned) - Number(a.pinned) || at(b) - at(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** Several projects' files (`[{ slug, raw }]`) as one sorted list, with the ones that could not be read named in `problems`. */
+export function mergeIndexes(files) {
+  const artifacts = [], problems = [];
+  for (const { slug, raw } of files) {
+    const r = parseArtifactIndex(raw, slug);
+    artifacts.push(...r.artifacts);
+    if (r.problem && r.problem !== "missing") problems.push({ slug, problem: r.problem });
+  }
+  return { artifacts: sortArtifacts(artifacts), problems };
+}
+
+/** "\x1e<slug>\x1f<file>" blocks, as main.js's shell reads print them. */
+export function splitFiles(out) {
+  return String(out ?? "").split("\x1e").slice(1).flatMap((part) => {
+    const cut = part.indexOf("\x1f"), slug = part.slice(0, cut);
+    return cut > 0 && isSlug(slug) ? [{ slug, raw: part.slice(cut + 1) }] : [];
+  });
+}
+
+// ---- which project ----
+
+/** The projects on this Mac, from their project.json files: slug, name, folders and the space each works in. */
+export function parseCatalog(files) {
+  return files.map(({ slug, raw }) => {
+    let d = null;
+    try { d = parseJson(raw); } catch { /* the slug alone still names it */ }
+    return {
+      slug, name: text(d?.name) ?? slug, space: text(d?.herdr?.spaceName),
+      folders: list(d?.folders).map((f) => (typeof f === "string" ? f : f?.path)).filter((p) => typeof p === "string" && p.startsWith("/")),
+    };
+  });
+}
+
+/**
+ * The project a terminal works in: its `project` label, else the project whose space it is in, else the one whose folder holds
+ * its folder (the deepest). The order herdr-inbox's Project page uses. Null: none, and the view shows every project.
+ */
+export function detectProject({ label = "", spaceName = "", cwd = "", projects = [], root = "" }) {
+  if (isSlug(label)) return label;
+  const named = spaceName ? projects.find((p) => p.space === spaceName || p.name === spaceName) : null;
+  if (named) return named.slug;
+  let best = null;
+  for (const p of projects) {
+    for (const dir of [...p.folders, `${root}/${p.slug}`]) {
+      const d = dir.replace(/\/+$/, "");
+      if (d && (cwd === d || cwd.startsWith(d + "/")) && (!best || d.length > best.len)) best = { slug: p.slug, len: d.length };
+    }
+  }
+  return best?.slug ?? null;
+}
+
+// ---- rows ----
+
+const MODE_KIND = { markdown: "markdown", json: "text", text: "text", image: "image", browser: "html", link: "url" };
+
+/** An artifact as a row the preview, Plannotator and the keyboard already know how to use. A bundle opens its index.html. */
+export function artifactRow(a, now) {
+  const path = a.source === "bundle" && !/\.html?$/i.test(a.path) ? `${a.path.replace(/\/+$/, "")}/index.html` : a.path;
+  const base = { path, url: a.url, isUrl: Boolean(a.url), name: a.title };
+  // "binary" says nothing about how to show it, so a PDF, a video or audio goes by its extension.
+  const kind = a.url ? "url" : MODE_KIND[a.previewMode] ?? previewKind(base);
+  const at = Date.parse(a.updatedAt);
+  return {
+    ...base, id: `${a.project}|${a.id}`, fk: `artifact:${a.project}|${a.id}`, artifact: a, depth: 0, isHeader: false, isFolder: false,
+    isImg: kind === "image", gone: !a.exists, previewKind: kind, category: artifactCategory(base), typeLabel: fileTypeLabel(base),
+    kindLabel: kindName(a.kind), age: Number.isFinite(at) ? ageOf(now - at) : "",
+  };
+}
+
+const hay = (a) => [a.title, a.summary, a.tags.join(" "), a.path, a.url, a.cardId].filter(Boolean).join("\n").toLowerCase();
+
+/**
+ * The rows for the filters in `ui`, in the order given (sortArtifacts). Every word of the search must match the title, summary,
+ * tags, path or URL, or card. Each count is what its pill would show with the other filters kept.
+ */
+export function buildProjectRows(artifacts, { q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now()) {
+  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const found = artifacts.filter((a) => {
+    if (!words.length) return true;
+    const h = hay(a);
+    return words.every((w) => h.includes(w));
+  });
+  const active = KIND_IDS.has(kind) ? kind : "all";
+  const inKind = (a) => active === "all" || a.kind === active, inTag = (a) => !tag || a.tags.includes(tag), inPin = (a) => !pinned || a.pinned;
+  const counts = Object.fromEntries(ARTIFACT_KINDS.map((k) => [k.id, 0])), tagCount = new Map();
+  for (const a of found) {
+    if (inTag(a) && inPin(a)) { counts.all++; counts[a.kind]++; }
+    if (inKind(a) && inPin(a)) for (const x of a.tags) tagCount.set(x, (tagCount.get(x) ?? 0) + 1);
+  }
+  const tags = [...tagCount].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1));
+  const rows = found.filter((a) => inKind(a) && inTag(a) && inPin(a)).map((a) => artifactRow(a, now));
+  return { rows, counts, tags, kind: active, total: artifacts.length, filtered: Boolean(words.length || active !== "all" || tag || pinned) };
+}
+
+// ---- saving a session's mention, and the CLI ----
+
+/** What two addresses of one page or file share, as nexus deduplicates them. */
+export const targetKey = (project, { path, url }) => `${project}\n${url
+  ? url.trim().replace(/^(https?:\/\/)([^/?#]*)/i, (_m, scheme, host) => scheme.toLowerCase() + host.toLowerCase()).replace(/^(https?:\/\/[^/?#]*)\/$/, "$1")
+  : path}`;
+/** The `targetKey`s already in the index. */
+export const savedKeys = (artifacts) => new Set(artifacts.map((a) => targetKey(a.project, a)));
+
+/** Whether a mention can become an artifact: a file on this Mac's disk, or a web page. */
+export const canSaveRow = (r) => Boolean(r) && !r.isHeader && !r.isFolder && !r.gone && !r.artifact && (r.isUrl ? isWeb(r.url) : Boolean(r.path?.startsWith("/")));
+
+/** A mention's title: the caption it was linked with, else its file name in words ("retry-plan.md" → "Retry Plan"). */
+export function saveTitle(r) {
+  const base = r.isUrl ? "" : baseName(r.path);
+  let title = r.name && r.name !== base ? r.name : "";
+  if (r.isUrl && (!title || r.url.includes(title))) title = linkCard(r.url).title || title || r.url;
+  if (!title) title = base.replace(/(.)\.[A-Za-z][A-Za-z0-9]{0,8}$/, "$1").split(/[-_\s]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || base;
+  // A leading dash would read as another flag.
+  return title.replace(/\s+/g, " ").trim().replace(/^-+\s*/, "") || base || r.url;
+}
+
+export const addArgs = (slug, r) => ["artifact", "add", slug, r.isUrl ? r.url : r.path, "--title", saveTitle(r), "--json"];
+export const pinArgs = (a) => ["artifact", a.pinned ? "unpin" : "pin", a.project, a.id, "--json"];
+export const removeArgs = (a) => ["artifact", "rm", a.project, a.id, "--json"];
+
+/** Why a nexus call failed, in one sentence. */
+export function nexusError(res) {
+  const out = `${res?.stderr ?? ""}\n${res?.stdout ?? ""}`.trim();
+  if (/unknown (sub)?command "artifact"/i.test(out)) return "This nexus has no artifact command yet. Update nexus, then try again.";
+  if (res?.code === -1 && /not found|no such file|ENOENT/i.test(out)) return "nexus isn't on Herdr's PATH.";
+  let line = "";
+  try { const d = JSON.parse(res?.stdout || res?.stderr); line = d?.error?.message ?? (typeof d?.error === "string" ? d.error : ""); } catch { /* plain text */ }
+  line ||= out.split("\n").find((l) => /^Error\b/.test(l)) ?? out.split("\n")[0] ?? "";
+  return line.replace(/^Error( \[[A-Z_]+\])?:\s*/, "").replace(/\s*Next:.*$/, "").trim() || `nexus exited with code ${res?.code ?? "?"}.`;
+}

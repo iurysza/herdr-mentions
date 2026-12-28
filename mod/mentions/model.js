@@ -373,30 +373,30 @@ export function describeProblem(error, homeDir = "") {
   const detail = (s) => shortPath(s, homeDir);
   let m;
   if ((m = /^Session file not found:\s*(.+)$/i.exec(msg))) {
-    return { tone: "wait", icon: "refresh-cw", title: "Waiting for this session…", help: "The agent hasn't written its session file yet. Mentions checks again in a few seconds.", detail: detail(m[1].trim()) };
+    return { tone: "wait", icon: "refresh-cw", title: "Waiting for this session…", help: "The agent hasn't written its session file yet. Artifacts checks again in a few seconds.", detail: detail(m[1].trim()) };
   }
   if (/^no Pi session within/i.test(msg) || /^no Pi session dir/i.test(msg)) {
-    return { tone: "wait", icon: "refresh-cw", title: "Waiting for this session…", help: "Pi starts its session file with the first message. Mentions checks again in a few seconds.", detail: detail(pathIn(msg)) };
+    return { tone: "wait", icon: "refresh-cw", title: "Waiting for this session…", help: "Pi starts its session file with the first message. Artifacts checks again in a few seconds.", detail: detail(pathIn(msg)) };
   }
   if ((m = /^Unsupported agent in (\S+) \((.*)\)\.?$/.exec(msg))) {
-    return { tone: "error", icon: "app-window", title: "Agent not supported", help: "Mentions reads Pi, Claude Code, Codex, Cursor, OpenCode and Antigravity sessions.", detail: `${m[1]} runs ${m[2]}` };
+    return { tone: "error", icon: "app-window", title: "Agent not supported", help: "Artifacts reads Pi, Claude Code, Codex, Cursor, OpenCode and Antigravity sessions.", detail: `${m[1]} runs ${m[2]}` };
   }
   if (/not an agent/i.test(msg)) {
     return { tone: "error", icon: "app-window", title: "No agent in this terminal", help: "Focus a terminal that runs an agent to see what it mentions.", detail: "" };
   }
   if (/OpenCode/i.test(msg) && /cannot read|sqlite|database|locked|no such table/i.test(msg)) {
-    return { tone: "error", icon: "file", title: "Can't read OpenCode's database", help: "OpenCode may be busy writing. Mentions tries again on the next sync.", detail: detail(pathIn(msg) || "~/.local/share/opencode/opencode.db") };
+    return { tone: "error", icon: "file", title: "Can't read OpenCode's database", help: "OpenCode may be busy writing. Artifacts tries again on the next sync.", detail: detail(pathIn(msg) || "~/.local/share/opencode/opencode.db") };
   }
   if ((m = /^No (.+?) (?:session|transcript) found(?: for (.+?))?\.?$/i.exec(msg))) {
-    return { tone: "error", icon: "search", title: `No ${m[1]} session found`, help: "Send the agent a message, then Mentions picks up its session.", detail: m[2] ? detail(m[2]) : "" };
+    return { tone: "error", icon: "search", title: `No ${m[1]} session found`, help: "Send the agent a message, then Artifacts picks up its session.", detail: m[2] ? detail(m[2]) : "" };
   }
   if (/^hc get failed/i.test(msg)) {
     return { tone: "error", icon: "app-window", title: "Can't reach this terminal", help: "It may have closed. Focus another agent.", detail: safeSlice(msg.replace(/^hc get failed:\s*/i, "").split("\n")[0], 120) };
   }
   if (/^Cannot read/i.test(msg) || /permission denied|operation not permitted/i.test(msg)) {
-    return { tone: "error", icon: "file", title: "Can't read this session", help: "Mentions couldn't open the agent's session file.", detail: detail(pathIn(msg) || safeSlice(msg.split("\n")[0], 120)) };
+    return { tone: "error", icon: "file", title: "Can't read this session", help: "Artifacts couldn't open the agent's session file.", detail: detail(pathIn(msg) || safeSlice(msg.split("\n")[0], 120)) };
   }
-  return { tone: "error", icon: "file", title: "Something went wrong", help: "Mentions tries again on the next sync.", detail: detail(safeSlice(msg.split("\n")[0], 160)) };
+  return { tone: "error", icon: "file", title: "Something went wrong", help: "Artifacts tries again on the next sync.", detail: detail(safeSlice(msg.split("\n")[0], 160)) };
 }
 
 // A preview's problem: { icon, title, help, detail } for a file that is gone, too large, binary or unreadable.

@@ -23,6 +23,14 @@ flowchart TB
 
 `mod/mentions/model.js` imports no `herdr` or `gpui-kit` APIs so `check-mentions.cjs` runs it directly in Node without a Herdr runtime.
 
+## Project scope
+
+`mod/mentions/artifact-index.js` holds the pure logic: parsing the v1 index, sorting, filters, project detection and the `nexus` arguments. `main.js` reads the index every 4 seconds and after each change, and checks on disk which files still exist. It never writes the index: pin, remove and save run `nexus artifact`.
+
+- **Which project**: the focused terminal's `project` label, then its space, then the deepest project folder that holds its working folder. None, or a linked machine's terminal, shows every project on this Mac.
+- **Saved files are local**: `machineOf()` returns null for an artifact, so it opens from this Mac even while the focused agent is remote. Its notes to that agent still carry only the file's name.
+- **Failures**: a missing index is an empty state, an unreadable one is named, and one bad record is dropped alone.
+
 ## Session resolution
 
 Every refresh cycle checks `focused()` for the active terminal, inspects Herdr metadata and foreground process arguments via `hc`, and classifies the agent with `detectAgent()`. Resolution follows an explicit priority waterfall per harness:
