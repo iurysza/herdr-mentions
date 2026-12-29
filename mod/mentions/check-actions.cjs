@@ -51,7 +51,7 @@ function fakeInput() {
   };
 }
 
-function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "", appDir = "/app", homeDir = "/Users/u", focus = () => null, terms = () => [] } = {}) {
+function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, overlay = false, readText = async () => "", appDir = "/app", homeDir = "/Users/u", focus = () => null, terms = () => [], exists = async () => false } = {}) {
   const calls = [], launched = [], notices = [], kept = {}, written = [];
   const forbidden = () => { throw new Error("Actions must not read or mutate panel state"); };
   // Only the keyboard request is shared: the panel's own record (t3.panels) stays the layout's.
@@ -65,7 +65,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
     Input: { new: element }, InputState: { new: fakeInput }, ScrollHandle: { new: () => ({ scroll_to_item() {}, release() {} }) },
     Popup: { new: (_id, child) => element().child(child) }, keys: () => [], window: () => ({ platform: "macos" }),
     Editor: { new: element }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: element },
-    readTextFile: readText, writeTextFile: async (p, content) => { written.push({ path: p, content }); },
+    exists, readTextFile: readText, writeTextFile: async (p, content) => { written.push({ path: p, content }); },
     Date, Set, Map, Math, Array, Object, String, Number, Boolean, Promise, RegExp, JSON,
     spaces: forbidden, shared: only((k) => kept[k]), setShared: only((k, v) => { kept[k] = plain(v); }),
     run: (...args) => calls.push(plain(args)),
@@ -507,6 +507,53 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     for (let i = 0; i < tasks.length; i++) await tasks[i];
     assert.deepEqual(shot, [urls[1]]);
     assert.deepEqual(urls.map((u) => mod.qlThumbs.get(u)), names.map((n) => `cache/mentions/thumbs/${n}`));
+  });
+
+  await check("links share one Chrome, a dead link isn't tried twice, one the batch never reached is, and a kept picture isn't shot", async () => {
+    const urls = ["https://a.test/", "https://b.test/", "https://c.test/", "https://d.test/"], name = `link-${"0".repeat(32)}.png`;
+    const { mod, launched } = make({ result: (cmd, args) => {
+      if (/# LINK_LOOKUP/.test(args?.[1] ?? "")) return { code: 0, stdout: `hit\t${name}\nmiss\t\nmiss\t\nmiss\t\n`, stderr: "" };
+      if (args?.includes("--shots")) return { code: 0, stdout: "fail 1\nok 0\n", stderr: "" };
+      return { code: 0, stdout: "ok", stderr: "" };
+    } });
+    Object.assign(mod, { externalDomains: [], qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), pdfPages: new Map(), closed: false, cacheId: "c", cacheSerial: 0, state: {} });
+    mod.view = () => ({ view: "artifacts", rows: urls.map((url) => ({ url, previewKind: "url", isUrl: true })) });
+    const single = [];
+    mod.generateLinkShot = async (u) => { single.push(u); return "cache/one.png"; };
+    const { cx, tasks } = makeCx();
+    mod.cacheArtifacts(mod.view(), cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    const batches = launched.filter((c) => c.args.includes("--shots"));
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0].args.filter((a) => /^https:/.test(a)), urls.slice(1), "the kept one isn't asked for");
+    assert.equal(mod.qlThumbs.get(urls[0]), `cache/mentions/thumbs/${name}`);
+    assert.match(mod.qlThumbs.get(urls[1]), /^cache\/mentions\/c-web-\d+\.png$/);
+    assert.equal(mod.qlThumbs.get(urls[2]), null);
+    assert.deepEqual(single, [urls[3]]);
+  });
+
+  await check("a batch's picture is drawn when its file appears, before the slowest page is done, and closing stops the asking", async () => {
+    let finish, asked = 0;
+    const { mod } = make({ exists: async (p) => { asked++; return p.endsWith("/c-web-1.png"); }, result: (cmd, args) => args?.includes("--shots")
+      ? new Promise((r) => { finish = () => r({ code: 0, stdout: "ok 0\nfail 1\n", stderr: "" }); }) : { code: 0, stdout: "ok", stderr: "" } });
+    Object.assign(mod, { externalDomains: [], qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), pdfPages: new Map(), closed: false, cacheId: "c", cacheSerial: 0, state: {} });
+    const rows = ["https://a.test/", "https://b.test/"].map((url) => ({ url, previewKind: "url", isUrl: true }));
+    mod.view = () => ({ view: "artifacts", rows });
+    const tasks = [], timers = [];
+    const cx = { notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); }, timer: { after(_ms, fn) { timers.push(fn); } } };
+    const turn = () => new Promise((r) => setImmediate(r));
+    mod.cacheArtifacts(mod.view(), cx);
+    while (!finish) await turn();
+    timers.shift()(cx); await turn();
+    assert.equal(mod.qlThumbs.get(rows[0].url), "cache/mentions/c-web-1.png", "drawn while the batch still runs");
+    assert.equal(mod.qlThumbs.has(rows[1].url), false);
+    mod.closed = true;
+    const before = asked;
+    timers.shift()(cx); await turn();
+    assert.equal(asked, before);
+    assert.equal(timers.length, 0);
+    finish();
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
   });
 
   await check("cards fill their box: pictures are cropped to the card shape and laid over it like object-fit cover", async () => {

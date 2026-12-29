@@ -5,6 +5,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Editor, EditorState, TextView } from "gpui-base";
 import { focused, agents, terminals, hc, exec, home, appHome, theme, settings, run, notify, checking, closeOverlay, props, nextCommand, readTextFile, writeTextFile } from "herdr";
 import net from "net";
+import { exists } from "fs/promises";
 
 import { slotInFront, watchPanelFocus } from "./panel-focus.js";
 import { FileBrowser } from "./fb/fb-view.js";
@@ -681,6 +682,7 @@ const DOC_LINE = { h1: { size: TEXT.label, lh: 15 }, h2: { size: TEXT.micro, lh:
 const ART_PAGE_ROWS = 12;
 // Card pictures shared by every view and kept across restarts, named by what they show (see lookupThumbs).
 const THUMBS = "cache/mentions/thumbs";
+const SHOT_POLL_MS = 60; // how often a running batch is asked which pictures are ready
 // $1 the cache folder, then kind path pairs. One line per pair: "hit|miss<TAB>name", or "miss<TAB>" when it is gone.
 const THUMB_LOOKUP = `# THUMB_LOOKUP
 PATH=$PATH:/sbin # md5's home, which a short PATH leaves out
@@ -1451,6 +1453,32 @@ export default class Mentions extends View {
     return res.code === 0 && res.stdout.trim() === "ok" ? `${CACHE}/${destName}` : null;
   }
 
+  // Several pages' card pictures from one Chrome (browserd.mjs --shots). `jobs` are {url, name}, name being the file to
+  // make under CACHE. onReady(url, path) runs for each as its file appears. Resolves to a Map url -> path, or null when
+  // the page can't be drawn; a url that is missing was never tried.
+  async generateShots(jobs, cx, onReady) {
+    const out = new Map(), dir = `${appHome()}/${CACHE}`, seen = new Set();
+    await sh('mkdir -p "$1"', [`${appHome()}/${THUMBS}`]);
+    const node = await resolveNodeBin();
+    let running = true;
+    const look = async () => {
+      for (const j of jobs) {
+        if (!running || this.closed) return;
+        if (!seen.has(j.url) && await exists(`${dir}/${j.name}`) && running) { seen.add(j.url); onReady(j.url, `${CACHE}/${j.name}`); }
+      }
+      if (running && !this.closed) cx.timer.after(SHOT_POLL_MS, () => { look().catch(() => null); });
+    };
+    cx.timer.after(SHOT_POLL_MS, () => { look().catch(() => null); }); // without it, all are drawn at the end
+    const res = await exec(node, [`${appHome()}/${MOD}/browserd.mjs`, "--shots", "--width", String(THUMB_W), "--height", String(THUMB_H),
+      ...jobs.flatMap((j) => [j.url, `${dir}/${j.name}`])], { timeout: 60000 }).catch(() => null);
+    running = false;
+    for (const line of (res?.stdout ?? "").split("\n")) {
+      const [, state, n] = /^(ok|fail) (\d+)$/.exec(line) ?? [];
+      if (jobs[n]) out.set(jobs[n].url, state === "ok" ? `${CACHE}/${jobs[n].name}` : null);
+    }
+    return out;
+  }
+
   // The cards the grid draws now (its window), so thumbnails are made for what is on screen first, not all of them.
   artWindow(v) {
     if (v.view === "project") return v.rows.slice(0, this.projectRows);
@@ -1586,11 +1614,32 @@ export default class Mentions extends View {
             if (t?.hit) { this.qlThumbs.set(this.thumbKey(r), `${CACHE}/${t.name}`); hits++; }
           }
           if (hits && !this.closed) cx.notify();
+          // Pages Chrome draws share one Chrome. Files and links go separately: a link may take seconds to answer.
+          const chromeUrl = (r) => r.previewKind === "url" ? r.url : r.artifact && r.previewKind === "html" ? fileUrl(r.path) : null;
+          const failed = new Set(), batched = { url: false, file: false };
+          const shootAll = async (isLink) => {
+            const byUrl = new Map(); // two cards may show one page
+            for (const r of qlTodo) {
+              if ((r.previewKind === "url") !== isLink || !chromeUrl(r) || this.qlThumbs.has(this.thumbKey(r))) continue;
+              byUrl.set(chromeUrl(r), [...(byUrl.get(chromeUrl(r)) ?? []), r]);
+            }
+            if (byUrl.size < 2) return;
+            const draw = (url, rel) => { for (const r of byUrl.get(url)) this.qlThumbs.set(this.thumbKey(r), rel); if (!this.closed) cx.notify(); };
+            const jobs = [...byUrl].map(([url, [r]]) => ({ url, name: cachedAs(r)?.name ?? `${this.cacheId}-web-${++this.cacheSerial}.png` }));
+            for (const [url, rel] of await this.generateShots(jobs, cx, draw)) {
+              if (rel) draw(url, rel);
+              else failed.add(url);
+            }
+          };
           for (const r of qlTodo) {
             if (this.closed) break;
-            const key = this.thumbKey(r);
+            const key = this.thumbKey(r), page = chromeUrl(r), kind = r.previewKind === "url" ? "url" : "file";
+            if (this.qlThumbs.has(key)) continue;
+            if (page && !batched[kind]) { batched[kind] = true; await shootAll(kind === "url"); }
+            if (this.closed) break;
             if (this.qlThumbs.has(key)) continue;
             this.qlThumbs.set(key, null); // tried once, even if making it fails
+            if (kind === "url" && failed.has(page)) continue; // the batch asked, and it didn't answer
             let rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url)
               : r.artifact && r.previewKind === "html" ? this.generatePageShot(r.path)
               : r.artifact && /\.svg$/i.test(r.path) ? this.stageSvg(r.path)

@@ -195,6 +195,91 @@ if (flag("shot")) {
   process.exit(ok ? 0 : 1);
 }
 
+// Many card pictures from one throwaway headless Chrome, several pages at a time:
+//   browserd.mjs --shots --width W --height H <url> <out.png> [<url> <out.png>...]
+// Each page has its own browser context, so no cookies or saved state pass between pages. Prints "ok <n>" or "fail <n>"
+// per page as it finishes; a page with no line was never tried (no Chrome, or it died), so the caller may use --shot.
+if (flag("shots")) {
+  const LANES = 6, LOAD_MS = 8000, CALL_MS = 10000;
+  const W = Math.round(num(opt("width"), 640)), H = Math.round(num(opt("height"), 400));
+  const rest = args.slice(args.indexOf("--height") + 2), jobs = [];
+  for (let i = 0; i + 1 < rest.length; i += 2) jobs.push({ n: i / 2, url: rest[i], out: rest[i + 1] });
+  const found = jobs.length ? findChrome() : null;
+  if (!found) process.exit(1);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mentions-shots-"));
+  // The mock keychain: this profile is deleted, and where HOME has no keychain Chrome waits 10 s for one as it quits.
+  const chrome = spawn(found.exe, [found.isShell ? "--headless" : "--headless=new", "--remote-debugging-pipe", "--disable-gpu",
+    "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
+    `--user-data-dir=${path.join(tmp, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const pending = new Map(), sessions = new Map();
+  let seq = 0, parts = [], dead = false;
+  const gone = () => { dead = true; for (const r of pending.values()) r({}); pending.clear(); for (const f of sessions.values()) f({ method: "gone" }); };
+  chrome.on("exit", gone);
+  chrome.on("error", gone);
+  chrome.stdio[3].on("error", () => {});
+  chrome.stdio[4].on("error", () => {});
+  chrome.stdio[4].on("data", (chunk) => {
+    for (let i; (i = chunk.indexOf(0)) >= 0; chunk = chunk.subarray(i + 1)) {
+      const m = JSON.parse(Buffer.concat([...parts, chunk.subarray(0, i)]).toString("utf8"));
+      parts = [];
+      if (m.id) { pending.get(m.id)?.(m); pending.delete(m.id); } else sessions.get(m.sessionId)?.(m);
+    }
+    if (chunk.length) parts.push(chunk);
+  });
+  const call = (method, params = {}, sessionId = undefined, ms = CALL_MS) => new Promise((resolve) => {
+    if (dead) return resolve({});
+    const id = ++seq, timer = setTimeout(() => { if (pending.delete(id)) resolve({}); }, ms);
+    pending.set(id, (m) => { clearTimeout(timer); resolve(m); });
+    chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
+  });
+  const shoot = async ({ url, out }) => {
+    if (/^file:\/\//i.test(url)) fs.accessSync(fileURLToPath(url), fs.constants.R_OK);
+    else if (!/^https?:\/\//i.test(url)) return false;
+    const browserContextId = (await call("Target.createBrowserContext", { disposeOnDetach: true })).result?.browserContextId;
+    if (!browserContextId) return false;
+    let sessionId, timer, late = false;
+    try {
+      const targetId = (await call("Target.createTarget", { url: "about:blank", browserContextId, width: W * 2, height: H * 2 })).result?.targetId;
+      sessionId = targetId && (await call("Target.attachToTarget", { targetId, flatten: true })).result?.sessionId;
+      if (!sessionId) return false;
+      const loaded = new Promise((resolve) => {
+        timer = setTimeout(() => { late = true; resolve(); }, LOAD_MS); // a page still loading is drawn as it is
+        sessions.set(sessionId, (m) => {
+          if (m.method === "Page.loadEventFired" || m.method === "Inspector.targetCrashed" || m.method === "gone") resolve();
+          else if (m.method === "Page.javascriptDialogOpening") call("Page.handleJavaScriptDialog", { accept: false }, sessionId);
+        });
+      });
+      await call("Page.enable", {}, sessionId);
+      await call("Emulation.setDeviceMetricsOverride", { width: W * 2, height: H * 2, deviceScaleFactor: 1, mobile: false }, sessionId);
+      // No answer, or a download: Chrome says so here. Any HTTP answer counts. A server that hangs keeps its plain card.
+      const nav = await Promise.race([call("Page.navigate", { url }, sessionId, LOAD_MS), loaded]);
+      if (!nav?.result || nav.result.errorText) return false;
+      await loaded;
+      const shot = await call("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: W * 2, height: H * 2, scale: 0.5 } }, sessionId, late ? 2000 : CALL_MS); // a page stuck in a script never draws
+      if (!shot.result?.data) return false;
+      // Whole or not there: the panel draws a picture as soon as its file exists.
+      const part = `${out}.${process.pid}.part`;
+      await fsp.writeFile(part, Buffer.from(shot.result.data, "base64"));
+      await fsp.rename(part, out);
+      return true;
+    } finally {
+      clearTimeout(timer);
+      sessions.delete(sessionId);
+      call("Target.disposeBrowserContext", { browserContextId });
+    }
+  };
+  await Promise.all(Array.from({ length: LANES }, async () => {
+    for (let job; !dead && (job = jobs.shift());) {
+      const ok = await shoot(job).catch(() => false);
+      if (ok || !dead) console.log(`${ok ? "ok" : "fail"} ${job.n}`);
+    }
+  }));
+  chrome.kill("SIGKILL");
+  if (chrome.exitCode === null && chrome.signalCode === null) await new Promise((r) => { chrome.once("exit", r); setTimeout(r, 1000); });
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* the system clears its temp folder */ }
+  process.exit(0);
+}
+
 if (flag("stop")) {
   await stopExisting();
   console.log(JSON.stringify({ ok: true }));

@@ -43,6 +43,7 @@ const host = {
   Input: { new: make("i") }, InputState: { new: input }, ScrollHandle: { new: () => ({}) }, Editor: { new: make("e") }, EditorState: { new: () => ({ release() {} }) }, TextView: { markdown: make("md") },
   exec, home: os.homedir, appHome: () => app, theme: () => ({}), settings: () => ({}), run: () => null, notify() {}, checking: () => false, props: () => ({}),
   layout: () => ({}), focused: () => null, agents: () => [], shared: () => null, setShared() {}, readTextFile: async (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }, net: {},
+  exists: async (p) => fs.existsSync(p),
   resolveNodeBin: async () => process.execPath, console,
 };
 const names = (s) => [...s.matchAll(/^export (?:async )?(?:function|const|class) ([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]);
@@ -57,7 +58,7 @@ async function open(rows) {
   mod.view = () => ({ view: "artifacts", rows });
   const t0 = performance.now(), before = spawned;
   let first = 0;
-  const cx = { notify() { first ||= [...mod.qlThumbs.values()].some(Boolean) ? performance.now() - t0 : 0; }, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const cx = { notify() { first ||= [...mod.qlThumbs.values()].some(Boolean) ? performance.now() - t0 : 0; }, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); }, timer: { after: (ms, fn) => setTimeout(() => fn(cx), ms) } };
   mod.cacheArtifacts(mod.view(), cx);
   for (let i = 0; i < tasks.length; i++) await tasks[i];
   const pics = [...mod.qlThumbs.values()].filter((p) => p && fs.existsSync(path.join(app, p))).length;
