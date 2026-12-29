@@ -2041,7 +2041,7 @@ export default class Mentions extends View {
           ]);
           const st = rawSt ? JSON.parse(rawSt) : null;
           const tok = (rawTok || "").trim();
-          if (st?.port && st?.version === 7 && tok && await connectWith(st.port, tok)) return true;
+          if (st?.port && st?.version === 8 && tok && await connectWith(st.port, tok)) return true;
         } catch { /* fall through to cold start */ }
         this.bStatus = "Starting browser…";
         cx.notify();
@@ -2109,7 +2109,7 @@ export default class Mentions extends View {
   onBrowserMsg(m, cx) {
     switch (m.t) {
       case "frame": {
-        const f = { file: m.file, w: m.w, h: m.h, hq: Boolean(m.hq) };
+        const f = { file: m.file, w: m.w, h: m.h };
         if (this.bIncoming) this.promoteBrowserFrame();
         this.bIncoming = f;
         this.bStatus = "";
