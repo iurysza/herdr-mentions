@@ -3,10 +3,9 @@
 //
 // Performance design:
 // - Prefers Playwright's `chrome-headless-shell` (fast boot, low RAM) and falls back to system Chrome/Chromium.
-// - Dual-tier adaptive rendering without relayout: Emulation runs at 2x Retina once; interactive screencast
-//   streams downscaled 1x JPEGs (quality 64, ~20KB) for fast decode & low GPU atlas churn; 160ms after motion
-//   stops, one crisp 2x Retina quality-92 screenshot settles the page.
-// - Async disk writes + backpressure-driven screencastFrameAck (never blocks event loop, never piles up frames).
+// - Two tiers without relayout: the page is always laid out at 2x. While the user moves it, the screencast streams 1x
+//   JPEGs; once it stops, one lossless 2x PNG replaces them. A page that animates by itself gets only 2x PNGs, ~4 a second.
+// - Frames are acknowledged before they are written, so Chrome never waits for the disk; one write at a time, newest wins.
 // - Zero-blocking input dispatch (no synchronous DOM evaluate before left-click), coalesced mouseMove & wheel.
 // - Immediate `pause` stops screencast when exiting preview (0% CPU) while keeping Chromium warm (<60ms reopen).
 // - Idle auto-shutdown after 10 min with zero connected views so nothing leaks in the background.
@@ -27,11 +26,14 @@ import { fileURLToPath } from "node:url";
 
 const ENGINE_VERSION = 7;
 const IDLE_EXIT_MS = 2 * 60 * 1000; // shut Chromium + daemon down after 2 min with no active preview
-const SETTLE_MS = 260;
-const PASSIVE_MIN_MS = 250; // throttle idle CSS animations (e.g. spinners) to ~4 fps instead of 60 fps
+const SETTLE_MS = 260; // the sharp picture, after the last scroll or drag
+const QUICK_SETTLE_MS = 80; // the same after a hover, click, key or load, which change the page once
+const PASSIVE_MIN_MS = 250; // a page that animates by itself (e.g. a spinner) is drawn at ~4 fps instead of 60 fps
 const ACTIVE_WINDOW_MS = 240; // full frame rate while user is scrolling/dragging/typing
+const MOTION_QUALITY = 70;
 const FRAME_RING = 6;
-// On every Chrome started here: never ask macOS for a keychain. Where HOME has none, Chrome shows a system dialog.
+// Only for profiles that are thrown away: never ask macOS for a keychain (where HOME has none, Chrome shows a system dialog).
+// The live preview's own profile must not get these: its cookies are encrypted with the real keychain's key.
 const NO_KEYCHAIN = ["--use-mock-keychain", "--password-store=basic"];
 const MAX_OUT_W = 2400;
 const MAX_OUT_H = 1900;
@@ -48,6 +50,11 @@ const DATA_DIR = path.join(APP_HOME, "data", "mentions-browser");
 const FRAMES_REL = "cache/mentions-browser";
 const FRAMES_DIR = path.join(APP_HOME, FRAMES_REL);
 const PROFILE_DIR = path.join(DATA_DIR, "profile");
+// A test's daemon: its HOME isn't the user's, or its app home is in the system's temp folder.
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+// Asked once the app home exists, so its links resolve.
+const throwaway = () => real(os.homedir()) !== real(os.userInfo().homedir)
+  || [os.tmpdir(), "/tmp"].some((t) => real(APP_HOME).startsWith(real(t) + path.sep));
 const STATE_PATH = path.join(DATA_DIR, "state.json");
 const TOKEN_PATH = path.join(DATA_DIR, "token");
 const LOG_PATH = path.join(DATA_DIR, "daemon.log");
@@ -377,7 +384,7 @@ function ensureChrome() {
       `--remote-debugging-port=${CDP_PORT}`,
       "--remote-debugging-address=127.0.0.1",
       `--user-data-dir=${PROFILE_DIR}`,
-      ...NO_KEYCHAIN,
+      ...(throwaway() ? NO_KEYCHAIN : []),
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-sync",
@@ -435,13 +442,7 @@ async function connectBrowserWs() {
   };
 }
 
-// Fast O(1) frame fingerprint (avoids comparing 100KB+ base64 strings byte-by-byte).
-function frameSig(b64) {
-  const n = b64.length;
-  if (n <= 192) return `${n}:${b64}`;
-  const mid = n >> 1;
-  return `${n}:${b64.slice(0, 64)}:${b64.slice(mid - 32, mid + 32)}:${b64.slice(n - 64)}`;
-}
+const frameSig = (buf) => crypto.createHash("sha1").update(buf).digest("base64");
 
 const CURSOR_AT = (x, y) => `(() => {
   const e = document.elementFromPoint(${num(x)}, ${num(y)}); if (!e) return "default";
@@ -464,22 +465,25 @@ class BrowserView {
     this.zoom = 1;
     this.scheme = "dark";
     this.files = [];
-    this.frameSeq = 0;
     this.fileIdx = 0;
-    this.lastSig = "";
-    this.lastHqSig = "";
+    this.epoch = 0; // a new stream or a pause: pictures still on their way from before are dropped
+    this.lastSig = ""; // the last screencast frame seen
+    this.sharpSig = ""; // the sharp picture on screen; "" while a motion frame is
+    this.motionSeq = 0;
+    this.lastFrameAt = 0;
     this.lastInteractionAt = Date.now();
-    this.lastPassiveAt = 0;
-    this.settleSeq = 0;
-    this.writingFrame = false;
-    this.pendingFrame = null;
+    this.settleMs = QUICK_SETTLE_MS;
+    this.lastSharpAt = 0;
+    this.stale = false; // the page changed since the last sharp picture was started
+    this.writing = false;
+    this.nextFrame = null;
     this.pq = [];
     this.pBusy = false;
     this.paused = true;
     this.closed = false;
     this.hqTimer = null;
     this.resizeTimer = null;
-    this.capturingHq = false;
+    this.capturing = false;
     this.navSeq = 0;
     this.backFloor = 0;
     this.pendingFloor = false;
@@ -550,13 +554,13 @@ class BrowserView {
     const rawH = Math.max(180, num(this.size.physH, this.size.h));
     // Always render up to 2x Retina on macOS (capped at 2400x1900) so moving between Retina and 1x external
     // monitors never gets stuck at a stale 1x backing scale.
+    // rawW and rawH are the panel's 1x size: what a motion frame is drawn at.
     const scale = process.platform === "darwin"
       ? Math.min(2, Math.max(1, MAX_OUT_W / rawW), Math.max(1, MAX_OUT_H / rawH))
       : 1;
     const outW = Math.max(240, Math.round(rawW * scale));
-    const outH = Math.max(180, Math.round(rawH * scale));
     const dpr = Math.max(1, Math.min(3, Number((outW / vw).toFixed(3))));
-    return { vw, vh, outW, outH, dpr, z };
+    return { vw, vh, rawW, rawH, dpr, z };
   }
 
   async applyMetrics() {
@@ -578,17 +582,23 @@ class BrowserView {
   async startStream() {
     if (this.closed || !this.ws || this.ws.readyState !== 1) return;
     this.paused = false;
-    this.lastSig = "";
-    this.lastHqSig = "";
-    const { outW, outH } = this.viewDims();
+    this.resetFrames();
+    const { rawW, rawH } = this.viewDims();
     await this.send("Page.stopScreencast");
     await this.send("Page.startScreencast", {
-      format: "png",
-      // 100% lossless native panel pixels (~53 fps on Apple Silicon): zero blur on hover, click, or scroll.
-      maxWidth: outW,
-      maxHeight: outH,
+      format: "jpeg",
+      quality: MOTION_QUALITY,
+      maxWidth: Math.round(rawW),
+      maxHeight: Math.round(rawH),
       everyNthFrame: 1,
     });
+  }
+
+  resetFrames() {
+    this.epoch++;
+    this.lastSig = "";
+    this.sharpSig = "";
+    this.nextFrame = null;
   }
 
   async pauseStream() {
@@ -609,14 +619,16 @@ class BrowserView {
     if (tid) fetch(`${CDP_URL}/json/close/${encodeURIComponent(tid)}`).catch(() => {});
     for (const f of this.files) fsp.unlink(path.join(FRAMES_DIR, f)).catch(() => {});
     this.files = [];
-    this.lastSig = "";
-    this.lastHqSig = "";
+    this.stale = false;
+    this.resetFrames();
     resetIdleTimer();
   }
 
-  markActive(needFallback = false) {
+  // The user (or a load) is changing the page. `redraw` also asks for a sharp picture if Chrome sends no frame for it.
+  markActive(redraw = false, settleMs = QUICK_SETTLE_MS) {
     this.lastInteractionAt = Date.now();
-    if (needFallback) this.scheduleSettle(this.frameSeq);
+    this.settleMs = settleMs;
+    if (redraw) { this.lastFrameAt = this.lastInteractionAt; this.changed(); }
   }
 
   async openUrl(url, size, opts = {}) {
@@ -680,66 +692,84 @@ class BrowserView {
     }, 80);
   }
 
-  async writeFrame(b64, w, h, hq, sessionId = null, ext = "jpg") {
-    if (this.closed) return;
-    const ack = () => {
-      if (sessionId != null && this.ws && this.ws.readyState === 1) {
-        this.ws.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId } }));
-      }
-    };
-    if (!hq && this.sock.writableLength > 131072) {
-      ack();
-      return;
+  // A screencast frame. The sharp capture makes Chrome send one more frame of the same page, so a frame equal to the last
+  // one changes nothing; without that, each sharp picture would be covered by a 1x one and taken again for ever.
+  onFrame(b64) {
+    if (this.paused || this.closed) return;
+    const buf = Buffer.from(b64, "base64"), sig = frameSig(buf);
+    if (sig === this.lastSig) return;
+    this.lastSig = sig;
+    this.lastFrameAt = Date.now();
+    // Nobody is moving the page: it changes by itself, and only sharp pictures of it are shown.
+    if (this.lastFrameAt - this.lastInteractionAt < ACTIVE_WINDOW_MS) {
+      this.motionSeq++;
+      this.sharpSig = "";
+      // A panel that can't keep up skips motion frames; the sharp one still comes.
+      if (this.sock.writableLength <= 131072) this.writeFrame(buf, false);
     }
-    if (!hq) {
-      const sig = frameSig(b64);
-      if (sig === this.lastSig) { ack(); return; }
-      this.lastSig = sig;
-    }
-    const name = `v${this.vid}-${++this.fileIdx}.${ext}`;
-    const full = path.join(FRAMES_DIR, name);
-    try {
-      await fsp.writeFile(full, Buffer.from(b64, "base64"));
-    } catch {
-      ack();
-      return;
-    }
-    if (this.closed) {
-      fsp.unlink(full).catch(() => {});
-      return;
-    }
-    this.files.push(name);
-    while (this.files.length > FRAME_RING) {
-      const old = this.files.shift();
-      fsp.unlink(path.join(FRAMES_DIR, old)).catch(() => {});
-    }
-    this.emit({ t: "frame", file: `${FRAMES_REL}/${name}`, w, h, hq: Boolean(hq) });
-    ack();
+    this.changed();
   }
 
-  scheduleSettle(seq) {
-    clearTimeout(this.hqTimer);
-    if (this.paused || this.closed) return;
-    this.hqTimer = setTimeout(async () => {
-      // Only needed as a fallback if a static page emitted no screencast frame after open/load/resize.
-      if (this.closed || this.paused || seq !== this.frameSeq) return;
-      if (this.capturingHq) return this.scheduleSettle(seq);
-      this.capturingHq = true;
-      try {
-        const { vw, vh } = this.viewDims();
-        const r = await this.send("Page.captureScreenshot", { format: "png" });
-        if (r?.data && !this.closed && !this.paused && seq === this.frameSeq) {
-          const hqSig = frameSig(r.data);
-          if (hqSig !== this.lastHqSig) {
-            this.lastHqSig = hqSig;
-            this.lastSig = "";
-            await this.writeFrame(r.data, vw, vh, true, null, "png");
-          }
+  // One write at a time, and only the newest frame waits, so frames reach the panel in order.
+  async writeFrame(buf, hq) {
+    const { vw: w, vh: h } = this.viewDims();
+    this.nextFrame = { buf, hq, w, h, epoch: this.epoch };
+    if (this.writing) return;
+    this.writing = true;
+    try {
+      for (let f; (f = this.nextFrame);) {
+        this.nextFrame = null;
+        const name = `v${this.vid}-${++this.fileIdx}.${f.hq ? "png" : "jpg"}`, full = path.join(FRAMES_DIR, name);
+        const ok = await fsp.writeFile(full, f.buf).then(() => true, () => false);
+        if (!ok || this.closed || f.epoch !== this.epoch) {
+          fsp.unlink(full).catch(() => {});
+          continue;
         }
-      } finally {
-        this.capturingHq = false;
+        this.files.push(name);
+        while (this.files.length > FRAME_RING) fsp.unlink(path.join(FRAMES_DIR, this.files.shift())).catch(() => {});
+        this.emit({ t: "frame", file: `${FRAMES_REL}/${name}`, w: f.w, h: f.h, hq: f.hq });
       }
-    }, SETTLE_MS);
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  changed() {
+    this.stale = true;
+    this.scheduleSharp();
+  }
+
+  // When the sharp picture is due: the page has stood still for settleMs, or it hasn't but the user has let go of it.
+  sharpDue() {
+    return Math.max(Math.min(this.lastFrameAt + this.settleMs, this.lastInteractionAt + SETTLE_MS), this.lastSharpAt + PASSIVE_MIN_MS);
+  }
+
+  scheduleSharp() {
+    clearTimeout(this.hqTimer);
+    if (!this.stale || this.capturing || this.paused || this.closed) return;
+    this.hqTimer = setTimeout(() => this.captureSharp(), Math.max(0, this.sharpDue() - Date.now()));
+  }
+
+  async captureSharp() {
+    if (this.capturing || this.paused || this.closed) return;
+    const epoch = this.epoch, motion = this.motionSeq;
+    this.capturing = true;
+    this.stale = false;
+    this.lastSharpAt = Date.now();
+    try {
+      const r = await this.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true });
+      if (this.paused || this.closed) return;
+      // Resized, or moved again since: what's on screen is newer than this picture.
+      if (epoch !== this.epoch || motion !== this.motionSeq) { this.stale = true; return; }
+      if (!r?.data) { this.stale = this.ws?.readyState === 1; return; } // Chrome was too busy: again
+      const buf = Buffer.from(r.data, "base64"), sig = frameSig(buf);
+      if (sig === this.sharpSig) return;
+      this.sharpSig = sig;
+      this.writeFrame(buf, true);
+    } finally {
+      this.capturing = false;
+      this.scheduleSharp();
+    }
   }
 
   async sendNavState() {
@@ -768,25 +798,14 @@ class BrowserView {
     }
     const p = m.params;
     if (m.method === "Page.screencastFrame") {
-      if (this.paused) {
-        this.ws?.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId: p.sessionId } }));
-        return;
-      }
-      const now = Date.now();
-      const active = now - this.lastInteractionAt < ACTIVE_WINDOW_MS;
-      // When reading passively, throttle continuous CSS animations (e.g. spinners) to ~4 fps so CPU & GPU atlas stay flat.
-      if (!active && now - this.lastPassiveAt < PASSIVE_MIN_MS) {
-        this.ws?.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId: p.sessionId } }));
-        return;
-      }
-      if (!active) this.lastPassiveAt = now;
-      ++this.frameSeq;
-      const { vw, vh } = this.viewDims();
-      this.writeFrame(p.data, vw, vh, false, p.sessionId, "png");
+      // First of all, so Chrome draws the next frame while this one is decoded and written.
+      this.ws?.send(JSON.stringify({ id: ++this.id, method: "Page.screencastFrameAck", params: { sessionId: p.sessionId } }));
+      this.onFrame(p.data);
     } else if (m.method === "Page.frameStartedLoading") {
       this.emit({ t: "loading", on: true });
     } else if (m.method === "Page.frameNavigated" && !p.frame.parentId) {
       this.url = p.frame.url;
+      this.markActive();
       this.sendNavState();
     } else if (m.method === "Page.domContentEventFired") {
       this.sendNavState();
@@ -801,11 +820,13 @@ class BrowserView {
       this.emit({ t: "dialog", kind: p.type, message: String(p.message || "").slice(0, 1500).replace(/[\uD800-\uDBFF]$/, ""), value: p.defaultPrompt || "" });
     } else if (m.method === "Page.javascriptDialogClosed") {
       this.emit({ t: "dialog_closed" });
+      this.markActive(true);
     }
   }
 
   enqueueInput(ev) {
-    this.markActive();
+    const moving = ev.kind === "mouse" && (ev.data.type === "mouseWheel" || (ev.data.type === "mouseMoved" && ev.data.buttons));
+    this.markActive(false, moving ? SETTLE_MS : QUICK_SETTLE_MS);
     const last = this.pq[this.pq.length - 1];
     if (ev.kind === "mouse" && ev.data.type === "mouseMoved" && last?.kind === "mouse" && last.data.type === "mouseMoved") {
       this.pq[this.pq.length - 1] = ev;
