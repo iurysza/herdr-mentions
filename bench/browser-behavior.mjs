@@ -3,7 +3,8 @@
 //   node bench/browser-behavior.mjs [--daemon <browserd.mjs>]
 // Every frame, moving or still, is a 2x JPEG of one quality (same size, same quantisation tables), so nothing flickers; the
 // last frame shows the page as it ended; hover, click, typing, wheel, zoom, resize, dialogs and pause work; a page that
-// animates by itself is drawn at about 4 fps.
+// animates by itself is drawn at about 4 fps; and a page, a scroller in it and an iframe stop dead at their ends.
+// It tests the browser the daemon picks. For the installed Chrome instead of Playwright's, run it with HOME set to an empty folder.
 import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
@@ -23,6 +24,8 @@ const style = "<style>body{margin:0;font:15px system-ui;color:#fff;background:#1
 const main = page("main.html", `${style}<title>start</title><div id=h>hover</div><button id=c onclick="document.title='clicked';this.style.background='#3c3'">click</button><input id=i oninput="document.title='typed '+this.value"><button id=a onclick="alert('hi');document.title='after alert'">alert</button>${rows}<script>addEventListener('scroll',()=>document.title='scrolled '+(scrollY>0));addEventListener('resize',()=>document.title='w'+innerWidth)</script>`);
 const finite = page("finite.html", `${style}<div id=n style="font-size:200px">0</div><script>window.go=()=>{let n=0;const t=()=>{document.getElementById('n').textContent=++n;if(n<150)requestAnimationFrame(t)};t()}</script>`);
 const spinner = page("spin.html", `${style}<style>@keyframes s{to{transform:rotate(1turn)}}#s{width:80px;height:80px;background:linear-gradient(red,blue);animation:s 1s linear infinite}</style><div id=s></div>`);
+const nested = page("nested.html", `${style}<div style="height:300px;overflow:auto">${rows}</div>${rows}`);
+const framed = page("framed.html", `${style}<iframe src="${main}" style="display:block;width:100%;height:300px;border:0"></iframe>${rows}`);
 
 // The picture's type and size, and its quantisation tables: two JPEGs of different quality have different ones.
 function dims(f) {
@@ -116,6 +119,23 @@ try {
     ends.push(last.equals(frames.at(-1).buf));
   }
   ok("an animation that stops by itself leaves its last frame", ends.every(Boolean), ends.join(" "));
+  // Past an end nothing may move: a rubber band draws dozens of frames while scrollY stays put, so frames are what's counted.
+  // Two at most, as a late repaint of the same page is no bounce.
+  const wheel = (dy, dx = 0, y = 150, n = 30) => act(async () => { for (let k = 0; k < n; k++) { send({ t: "wheel", x: 300, y, dx, dy }); await sleep(16); } }, 1000);
+  const looksOf = (fr) => new Set(fr.map((f) => f.buf.toString("base64"))).size;
+  const still = async (name, ...a) => { const n = looksOf(await wheel(...a)); ok(`no bounce: ${name}`, n <= 2, `${n} different frames`); };
+  await act(() => send({ t: "open", url: main, size, zoom: 1, scheme: "dark" }), 1500);
+  await still("up past the top, first scroll on the page", -80);
+  fr = await wheel(40);
+  ok("scrolling still moves smoothly", await evaluate("scrollY") === 1200 && looksOf(fr) >= 20, `scrollY ${await evaluate("scrollY")}, ${looksOf(fr)} different frames`);
+  await evaluate("scrollTo(0, 1e9)"); await sleep(600);
+  await still("down past the end", 80);
+  ok("stays at the end", await evaluate("Math.abs(scrollY + innerHeight - document.documentElement.scrollHeight) < 1"));
+  await still("sideways", 0, 80);
+  for (const [name, url] of [["a scroller in the page", nested], ["an iframe", framed]]) {
+    await act(() => send({ t: "open", url, size, zoom: 1, scheme: "dark" }), 1500);
+    await still(`up past the top of ${name}`, -80);
+  }
   fr = await act(() => send({ t: "open", url: spinner, size, zoom: 1, scheme: "dark" }), 1500);
   fr = await act(() => {}, 3000);
   ok("a page that animates by itself: about 4 frames a second", fr.length >= 8 && fr.length <= 13 && fr.every((f) => f.px.w === 1440), `${fr.length} in 3 s`);

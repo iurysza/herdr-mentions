@@ -2264,7 +2264,7 @@ export default class Mentions extends View {
           ]);
           const st = rawSt ? JSON.parse(rawSt) : null;
           const tok = (rawTok || "").trim();
-          if (st?.port && st?.version === 8 && tok && await connectWith(st.port, tok)) return true;
+          if (st?.port && st?.version === 9 && tok && await connectWith(st.port, tok)) return true;
         } catch { /* fall through to cold start */ }
         this.bStatus = "Starting browser…";
         cx.notify();

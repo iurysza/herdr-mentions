@@ -26,7 +26,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const ENGINE_VERSION = 8;
+const ENGINE_VERSION = 9;
 const IDLE_EXIT_MS = 2 * 60 * 1000; // shut Chromium + daemon down after 2 min with no active preview
 const REDRAW_MS = 500; // ask Chrome for the page again if it may have changed and no frame came for this long
 const PASSIVE_MIN_MS = 250; // a page that animates by itself (e.g. a spinner) is drawn at ~4 fps instead of 60 fps
@@ -36,6 +36,13 @@ const FRAME_RING = 6;
 // Only for profiles that are thrown away: never ask macOS for a keychain (where HOME has none, Chrome shows a system dialog).
 // The live preview's own profile must not get these: its cookies are encrypted with the real keychain's key.
 const NO_KEYCHAIN = ["--use-mock-keychain", "--password-store=basic"];
+// A page stops dead at its ends. On macOS -NSScrollViewRubberbanding in the launch arguments is what does it, for every
+// scroller. This only backs it up for the page itself: alone it isn't enough, as headless-shell often ignores it.
+const NO_OVERSCROLL = `(() => {
+  const s = new CSSStyleSheet();
+  s.replaceSync("html, body { overscroll-behavior: none !important; }");
+  document.adoptedStyleSheets.push(s);
+})()`;
 const MAX_OUT_W = 2400;
 const MAX_OUT_H = 1900;
 
@@ -396,6 +403,11 @@ function ensureChrome() {
       "--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion",
       "--force-device-scale-factor=2",
       "--hide-scrollbars",
+      "--overscroll-history-navigation=0",
+      // macOS's own rubber-band switch, for this process only: Chrome has no flag for it. AppKit reads "-name value" pairs,
+      // and Chrome opens any bare word as a page, so the value has to be the page: "about:blank" isn't a yes, so it's off.
+      // Keep these two last and together.
+      ...(process.platform === "darwin" ? ["-NSScrollViewRubberbanding"] : []),
       "about:blank",
     ];
     log("launching", found.exe, found.isShell ? "(headless-shell)" : "(chrome)");
@@ -542,6 +554,7 @@ class BrowserView {
       if (!this.closed) this.emit({ t: "status", status: "Browser tab closed." });
     };
     await this.send("Page.enable");
+    await this.send("Page.addScriptToEvaluateOnNewDocument", { source: NO_OVERSCROLL });
     await this.applyMetrics();
   }
 
