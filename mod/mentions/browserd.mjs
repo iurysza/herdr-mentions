@@ -184,7 +184,7 @@ if (flag("shot")) {
   try {
     const png = path.join(tmp, "shot.png");
     await run(found.exe, [found.isShell ? "--headless" : "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio",
-      "--no-first-run", "--no-default-browser-check", `--user-data-dir=${path.join(tmp, "profile")}`,
+      "--no-first-run", "--no-default-browser-check", "--use-mock-keychain", `--user-data-dir=${path.join(tmp, "profile")}`,
       `--window-size=${W * 2},${H * 2}`, "--timeout=8000", `--screenshot=${png}`, url], 20000);
     // --cropOffset 1 0: sips reads 0 0 as "centre"; row 1 keeps the page's top.
     if (fs.existsSync(png) && await run("sips", ["--resampleWidth", String(W), "-c", String(H), String(W), "--cropOffset", "1", "0", png, "--out", out], 10000) === 0) ok = fs.existsSync(out);
