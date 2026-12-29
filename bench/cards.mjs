@@ -24,7 +24,11 @@ const rev = opt("rev"), N = Number(opt("cards", 12)), rounds = Number(opt("round
 const app = fs.mkdtempSync(path.join(os.tmpdir(), "mentions-cards-")), modDir = path.join(app, "mods/mentions");
 fs.mkdirSync(modDir, { recursive: true });
 const read = (f) => rev ? execFileSync("git", ["-C", repo, "show", `${rev}:mod/mentions/${f}`], { encoding: "utf8", maxBuffer: 64 << 20 }) : fs.readFileSync(path.join(repo, "mod/mentions", f), "utf8");
-fs.writeFileSync(path.join(modDir, "browserd.mjs"), read("browserd.mjs"));
+// An older build may start Chrome without these, and macOS may then show a keychain dialog.
+let daemon = read("browserd.mjs");
+if (!daemon.includes("--password-store=basic")) daemon = daemon.replaceAll('"--no-default-browser-check",', '"--no-default-browser-check", "--use-mock-keychain", "--password-store=basic",');
+if (!daemon.includes("--password-store=basic")) throw new Error("this build's Chrome can't be given the mock keychain");
+fs.writeFileSync(path.join(modDir, "browserd.mjs"), daemon);
 const strip = (s) => s.replace(/^import [^;]*;\r?\n/gm, "").replace(/^export (?!default )/gm, "");
 const { elements } = createRequire(import.meta.url)(path.join(repo, "mod/mentions/check-kit.js"));
 const el = elements(), make = (k) => (...a) => el(k, a[0]);
@@ -70,6 +74,7 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((x) => x.isDirectory() ? walk(path.join(d, x.name)) : x.name.endsWith(".html") ? [path.join(d, x.name)] : []);
 const files = walk(path.resolve(opt("pages"))).sort().slice(-N).map((p) => ({ path: p, previewKind: "html", artifact: { stamp: "1" } }));
 // 127.0.0.1 written as one number: loopback, but not a spelling the picture cache treats as a page on this Mac.
+if (files.length < N) throw new Error(`--pages has only ${files.length} .html files, ${N} are needed`);
 const links = Array.from({ length: N }, (_, i) => ({ url: `http://2130706433:${server.address().port}/${i}`, previewKind: "url", isUrl: true }));
 const med = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
 const out = { build: rev ?? "worktree", cards: N, rounds, delay };
