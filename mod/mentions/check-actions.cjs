@@ -22,12 +22,13 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, markdownExcerpt, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf, clock };", c);
+    + "\nglobalThis.m = { parseJson, safeRange, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, markdownExcerpt, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf, clock };", c);
   return c.m;
 })();
 // artifact-index.js as main.js imports it, in a scope of its own over the same model.
-const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } = model;
-${strip("artifact-index.js")}; return { ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
+const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind, safeRange } = model;
+${strip("artifact-search.js")}
+${strip("artifact-index.js")}; return { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside, ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const calendar = new Function("model", `const { baseName, clock, safeSlice } = model;
 ${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick };`)(model);
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -1324,12 +1325,17 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
     };
     try {
       for (const [slug, body] of Object.entries(files)) write(slug, body);
-      const ran = [];
+      const ran = [], reads = [];
       const h = make({ homeDir, focus: () => ({ terminal: at.terminal, pane: "p1" }), terms: () => [{ address: at.terminal, labels: at.labels, cwd: "/elsewhere" }],
         result: (cmd, args) => {
           if (cmd === "nexus") { ran.push(plain(args)); return nexus(args, { write, homeDir }); }
           if (cmd === "sh" && /# (READ_PROJECTS|DISK_STAMPS|EXCERPTS)/.test(args[1])) {
             const r = require("node:child_process").spawnSync("sh", args, { encoding: "utf8" });
+            return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+          }
+          if (cmd === "perl") {
+            reads.push(plain(args.slice(4)));
+            const r = require("node:child_process").spawnSync("perl", args, { encoding: "utf8" });
             return { code: r.status, stdout: r.stdout, stderr: r.stderr };
           }
           return { code: 0, stdout: "", stderr: "" };
@@ -1340,7 +1346,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       tasks.shift(); // refreshProject's read; the command loop below it never ends
       const reload = async () => { tasks.length = 0; h.mod.readingProject = false; h.mod.refreshProject(cx); await settle(tasks); };
       await reload();
-      await fn({ ...h, cx, tasks, ran, write, at, homeDir, reload, names: () => plain(h.mod.projectView().rows.map((r) => r.name)) });
+      await fn({ ...h, cx, tasks, ran, reads, write, at, homeDir, reload, names: () => plain(h.mod.projectView().rows.map((r) => r.name)) });
     } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
   }
 
@@ -1381,6 +1387,40 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       mod.setScope("session", cx);
       assert.equal(mod.key("v", cx), false, "v is the Project scope's own");
     });
+  });
+
+  await check("Search reads files only once there is a query, then shows the matching line in Cards, List and Calendar", async () => {
+    const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "inside-")), page = path.join(dir, "page.html"), notes = path.join(dir, "notes.md");
+    fs.writeFileSync(page, "<h1>Hello</h1><script>function computeRetryDelay(n) { return n; }</script>");
+    fs.writeFileSync(notes, "Plain notes");
+    try {
+      await projectView({ app: indexText(rec(1, { path: page, previewMode: "browser" }), rec(2, { path: notes, title: "computeRetryDelay notes" }), rec(3, { path: null, url: "https://example.com/a", source: "url" })) }, async ({ mod, cx, tasks, names, reads, reload }) => {
+        mod.cacheArtifacts = () => {};
+        cx.sleep = async () => {};
+        const lines = () => allIds(mod.render(cx)).filter((id) => /^m-match-/.test(id));
+        mod.render(cx); await settle(tasks); await reload(); mod.render(cx); await settle(tasks);
+        assert.deepEqual([reads, lines()], [[], []], "no search, no reading");
+        mod.setProjectUI({ q: "computeRetry" }, cx);
+        assert.deepEqual(names(), ["computeRetryDelay notes"], "the record answers at once");
+        await settle(tasks); // with no render: a covered window draws none
+        assert.deepEqual(names(), ["computeRetryDelay notes", "Doc 1"]);
+        assert.equal(reads.flat().length, 2);
+        for (const layout of ["cards", "list", "calendar"]) {
+          mod.setProjectLayout(layout, cx);
+          if (layout === "calendar") mod.setCalendar({ month: "2026-12", pick: null }, cx);
+          assert.ok(lines().length && lines().every((id) => id === "m-match-app|art_00000001"), layout);
+          assert.ok(texts(mod.render(cx)).includes("computeRetry"), layout);
+        }
+        for (const q of ["computeRetryD", "hello", "computeRetryDelay"]) { mod.setProjectUI({ q }, cx); mod.render(cx); await settle(tasks); }
+        assert.equal(reads.flat().length, 2, "typing on reads nothing again");
+        mod.setProjectUI({ q: "" }, cx);
+        assert.deepEqual(lines(), []);
+        fs.writeFileSync(page, "<p>rewritten entirely</p>");
+        mod.setProjectUI({ q: "rewritten" }, cx);
+        await settle(tasks); mod.render(cx); await settle(tasks);
+        assert.deepEqual([names(), reads.flat().length], [["Doc 1"], 3], "a new search sees a changed file");
+      });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   await check("v goes Cards, List, Calendar and round again; c opens the Calendar; the filters and the selection stay", async () => {

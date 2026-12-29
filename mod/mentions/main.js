@@ -18,6 +18,7 @@ import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, markdownExcerpt, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
 import { ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
+import { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside } from "./artifact-search.js";
 import { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick } from "./artifact-calendar.js";
 
 const TAIL = 2000000;
@@ -638,9 +639,9 @@ async function load(s) {
 const READ_PROJECTS = `# READ_PROJECTS
 cd "$1" 2>/dev/null || exit 0; f=$2; shift 2; [ $# -gt 0 ] || set -- *
 for s; do [ -f "$s/$f" ] && [ -r "$s/$f" ] && { printf '\\036%s\\037' "$s"; cat "$s/$f"; }; done; exit 0`;
-// "ok", then for each path its "mtime-size" ("" when it is not on disk), NUL-ended. A bundle is a folder: its index.html's.
+// "ok", then for each path its "mtime-size", the time in ms ("" when it is not on disk), NUL-ended. A bundle is a folder: its index.html's.
 const DISK_STAMPS = `# DISK_STAMPS
-perl -e 'print "ok\\0"; for (@ARGV) { my @s = stat(-d $_ ? "$_/index.html" : $_); print((@s ? "$s[9]-$s[7]" : -e $_ ? "0-0" : ""), "\\0") }' -- "$@"`;
+perl -MTime::HiRes=stat -e 'print "ok\\0"; for (@ARGV) { my @s = stat(-d $_ ? "$_/index.html" : $_); print((@s ? int($s[9] * 1000) . "-$s[7]" : -e $_ ? "0-0" : ""), "\\0") }' -- "$@"`;
 const CATALOG_MS = 60000, ON_DISK_MS = 30000;
 const NEXUS_WAIT = 20000;
 // The Project list draws this many rows at first, and as many more each time it is scrolled near its end.
@@ -658,6 +659,7 @@ const CAL_MOTION = { duration: 140, easing: "ease-out" }, CAL_REVEAL_MAX = 12;
 
 const MOD = "mods/mentions";
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
+const NO_ARTIFACTS = [];
 const EMPTY = { roots: {}, turns: [], entries: [], now: 0 };
 const CACHE = "cache/mentions";
 // A remote file's local copy (for Quick Look, sips, the image view and Open in app) reads at most this much.
@@ -856,6 +858,10 @@ export default class Mentions extends View {
     this.catalog = [];
     this.catalogAt = 0;
     this.index = { slug: null, loaded: false, raw: null, artifacts: [], problems: [] };
+    // What the saved files hold, by path (artifact-search.js); filled only while there is a search. `insideRev` counts the changes.
+    this.inside = new Map();
+    this.insideRev = 0;
+    this.insideDone = null;
     this.saved = new Set();
     this.busy = new Set();
     this.armed = null;
@@ -1733,9 +1739,78 @@ export default class Mentions extends View {
   }
 
   setProjectUI(patch, cx) {
+    if (patch.q?.trim() && !this.pui.q.trim()) this.startSearch(cx);
     this.pui = { ...this.pui, ...patch };
     this.projectRows = this.projectPage();
+    // Not left to the next render: a covered window draws none.
+    if (this.pui.q.trim()) this.searchInside(cx);
     cx.notify();
+  }
+
+  // A new search asks the disk what changed, and tries again what could not be read.
+  startSearch(cx) {
+    for (const [path, doc] of this.inside) if (doc.unread) this.inside.delete(path);
+    this.insideDone = null;
+    this.index.checkedAt = 0;
+    this.refreshProject(cx);
+  }
+
+  // Read what the search still needs, a batch at a time in another process, and filter again after each. Asked on every render
+  // with a search; once all is read it costs one comparison. Clearing the search stops it.
+  searchInside(cx) {
+    const all = this.projectArtifacts();
+    if (this.searching || this.insideDone === all || checking()) return;
+    if (!nextInside(all, this.inside).length) { this.insideDone = all; return; }
+    this.searching = true;
+    cx.spawn(async (cx) => {
+      let alone = false;
+      try {
+        while (!this.closed && this.inProject() && this.pui.q.trim()) {
+          const artifacts = this.projectArtifacts(), next = nextInside(artifacts, this.inside), batch = alone && next.length ? [next[0]] : next;
+          if (!batch.length) { this.insideDone = artifacts; break; }
+          const room = this.insideRoom(artifacts);
+          const answers = room ? await exec("perl", ["-e", READ_INSIDE, "--", String(INSIDE_FILE_MAX), ...batch.map((a) => a.path)]).catch(() => null) : null;
+          if (this.closed) return;
+          const records = answers?.code === 0 ? splitInside(answers.stdout) : [];
+          // One file can spoil a batch: ask for each on its own.
+          if (room && !records.length && batch.length > 1) { alone = true; continue; }
+          let since = Date.now();
+          for (const [i, record] of records) {
+            if (batch[i]) this.inside.set(batch[i].path, insideDoc(batch[i], record));
+            if (Date.now() - since > 4) { await cx.sleep(1); since = Date.now(); }
+          }
+          // No answer, or no room: don't ask for these forever.
+          if (!records.length) for (const a of batch) this.inside.set(a.path, insideDoc(a));
+          this.insideRev++;
+          cx.notify();
+        }
+      } finally {
+        this.searching = false;
+        if (!this.closed) cx.notify();
+      }
+    });
+  }
+
+  // Whether another file's text fits in memory, after letting go of other projects' when it doesn't.
+  insideRoom(artifacts) {
+    const size = () => { let n = 0; for (const doc of this.inside.values()) n += doc.text.length; return n; };
+    if (size() < INSIDE_TOTAL_MAX) return true;
+    const mine = new Set(artifacts.map((a) => a.path));
+    for (const path of [...this.inside.keys()]) if (!mine.has(path)) this.inside.delete(path);
+    return size() < INSIDE_TOTAL_MAX;
+  }
+
+  // Why a row matched, when only its file says so: that line of the file, with the words found in it brighter. Null otherwise.
+  matchLine(r, t, lead) {
+    const s = r.inside && insideSnippet(insideOf(this.inside, r.artifact), r.inside, lead);
+    if (!s) return null;
+    const part = (text) => div().flex_none().whitespace_nowrap().child(text);
+    const line = h_flex().id(`m-match-${r.id}`).w_full().min_w(0).h(16).items_center().overflow_hidden().text_size(TEXT.label).text_color(t.dim)
+      .accessibility_label(`Found in the file: ${s.before}${s.hit}${s.after}`)
+      .when(Boolean(s.before), (el) => el.child(part(s.before)))
+      .child(part(s.hit).font_medium().text_color(t.foreground))
+      .when(Boolean(s.after), (el) => el.child(label(s.after).flex_1()));
+    return s.code ? mono(line).text_size(TEXT.micro) : line;
   }
 
   // The project a terminal works in, or null: none, or a linked machine's terminal, whose projects are not this Mac's.
@@ -1823,16 +1898,18 @@ export default class Mentions extends View {
     });
   }
 
+  // Another project's artifacts never show under this one's name.
+  projectArtifacts() { return this.index.slug === this.at.slug ? this.index.artifacts : NO_ARTIFACTS; }
+
   // The Project rows for the filters as they stand; rebuilt when the index or a filter changes, and each minute for the ages.
   projectView() {
-    // Another project's artifacts never show under this one's name.
-    const artifacts = this.index.slug === this.at.slug ? this.index.artifacts : [];
+    const artifacts = this.projectArtifacts(), rev = this.insideRev;
     const ui = this.pui, minute = Math.floor(Date.now() / 60000), m = this.projectMemo;
-    if (m && m.artifacts === artifacts && m.ui === ui && m.minute === minute) return m.v;
-    const base = buildProjectRows(artifacts, ui, Date.now());
+    if (m && m.artifacts === artifacts && m.ui === ui && m.minute === minute && m.rev === rev) return m.v;
+    const base = buildProjectRows(artifacts, ui, Date.now(), this.inside);
     const cur = base.rows.find((r) => r.id === ui.sel) ?? base.rows[0] ?? null;
     const v = { ...base, view: "project", cur, selId: cur?.id ?? null, empty: !base.rows.length };
-    this.projectMemo = { artifacts, ui, minute, v };
+    this.projectMemo = { artifacts, ui, minute, rev, v };
     return v;
   }
 
@@ -3271,6 +3348,7 @@ export default class Mentions extends View {
   }
 
   projectRow(r, v, t) {
+    const match = this.matchLine(r, t, 32);
     const a = r.artifact, selected = v.selId === r.id, ringed = selected && this.usingKeys && this.listFocus?.is_focused();
     const dim = (s) => div().flex_none().text_size(TEXT.label).text_color(t.dim).child(s);
     return rowFill(t, selected, v_flex().id(`m-saved-${r.id}`).flex_none().w_full().min_w(0).px(8).py(6).gap(4).rounded(RADIUS.md).border_1())
@@ -3292,7 +3370,8 @@ export default class Mentions extends View {
         .when(r.gone, (el) => el.child(badge(t, `m-missing-${r.id}`, "Missing file", { color: t.ansi3 })))
         .when(!this.at.slug, (el) => el.child(dim(this.projectName(a.project))))
         .when(Boolean(a.cardId), (el) => el.child(mono(dim(shortCard(a.cardId)))))
-        .when(a.tags.length > 0, (el) => el.child(label(a.tags.map((x) => `#${x}`).join("  ")).flex_1().text_size(TEXT.label).text_color(t.dim))));
+        .when(a.tags.length > 0, (el) => el.child(label(a.tags.map((x) => `#${x}`).join("  ")).flex_1().text_size(TEXT.label).text_color(t.dim))))
+      .when(Boolean(match), (el) => el.child(match));
   }
 
   // An artifact with its picture or first lines, and what the list row and the details say about it. A click opens it, as in
@@ -3308,6 +3387,7 @@ export default class Mentions extends View {
       // The icon draws in currentColor: give the svg its own colour, or it comes out blank.
       .child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(t.foreground))
       .when(Boolean(name), (el) => el.child(name));
+    const match = this.matchLine(r, t, 12); // a card is narrow; the match takes the summary's place
     const face = r.gone ? this.missingFace(r, t) : this.artifactThumb(r, t);
     if (this.hoverCard === r.id || armed) face.child(h_flex().absolute().top(6).right(6).gap(4)
       .when(!armed && !r.gone && this.canAnnotate(r), (el) => el.child(corner("a", "plannotator", "Annotate in Plannotator (a)")))
@@ -3335,7 +3415,8 @@ export default class Mentions extends View {
           .when(a.pinned, (el) => el.child(svg(`${MOD}/icons/pin.svg`).size(12).flex_none().text_color(t.accent)))
           .child(label(r.name).flex_1().text_size(TEXT.body).font_medium().text_color(r.gone ? t.muted : t.foreground).tooltip(r.name))
           .child(mono(div().flex_none().text_size(TEXT.micro).text_color(t.dim).child(r.age))))
-        .when(Boolean(a.summary), (el) => el.child(line(div()).max_h(30).overflow_hidden().whitespace_normal().line_height("15px").text_color(t.muted).child(a.summary)))
+        .when(Boolean(match), (el) => el.child(match))
+        .when(Boolean(a.summary) && !match, (el) => el.child(line(div()).max_h(30).overflow_hidden().whitespace_normal().line_height("15px").text_color(t.muted).child(a.summary)))
         .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
           .child(badge(t, undefined, r.kindLabel))
           .when(a.audience === "internal", (el) => el.child(badge(t, undefined, "Internal")))
@@ -3354,6 +3435,7 @@ export default class Mentions extends View {
   projectEmpty(v, t) {
     const slug = this.at.slug, bad = this.index.problems[0];
     if (!this.index.loaded || this.index.slug !== slug) return emptyState(t, { icon: "refresh-cw", title: "Reading artifacts\u2026", help: "" });
+    if (this.searching && this.pui.q.trim()) return emptyState(t, { icon: "search", title: "Searching inside files\u2026", help: "" });
     if (v.hidden > 0) return emptyState(t, { icon: "bookmark", title: "Nothing for you here", help: v.hidden === 1 ? "1 internal artifact is hidden." : `${v.hidden} internal artifacts are hidden.` },
       button(t, "m-project-everyone", { variant: "outline", text: "Show all", surface: "card", act: (cx) => this.setProjectUI({ audience: "all" }, cx) }));
     if (v.total > 0) return emptyState(t, { icon: "search", title: "Nothing matches these filters", help: "Clear them to see everything." },
@@ -3480,6 +3562,7 @@ export default class Mentions extends View {
     const r = e.row, a = r?.artifact, internal = r ? a.audience === "internal" : e.internal, armed = Boolean(r) && this.armed === r.id;
     const offer = Boolean(r) && (armed || (this.hoverCard ? this.hoverCard === e.id : ringed));
     const when = mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(e.when));
+    const match = r ? this.matchLine(r, t, 24) : null; // in place of where it comes from: every line is as tall
     return rowFill(t, selected, h_flex().id(`m-cal-${e.id}`).flex_none().h(CAL_ROW_H).w_full().min_w(0).items_start().gap(8).pl(7 + (e.depth - 1) * 22).pr(7).pt(5).rounded(RADIUS.md).border_1())
       .border_color(ringed ? t.accent : "#00000000").cursor_pointer().active((s) => s.bg(alpha(t.foreground, "1a")))
       .role("button").aria_selected(selected).accessibility_label([e.title, r?.kindLabel ?? e.kinds, internal ? "internal" : "", a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
@@ -3495,7 +3578,7 @@ export default class Mentions extends View {
           .child(label(e.title).text_size(TEXT.body).font_medium().text_color(r?.gone ? t.muted : t.foreground))
           .when(internal, (el) => el.child(badge(t, undefined, "Internal")))
           .when(Boolean(r?.gone), (el) => el.child(badge(t, undefined, "Missing file", { color: t.ansi3 }))))
-        .child(label([e.kinds ?? r.kindLabel, e.crumbs.join(" \u203a ")].filter(Boolean).join(" \u00b7 ")).text_size(TEXT.label).text_color(t.dim))
+        .child(match ?? label([e.kinds ?? r.kindLabel, e.crumbs.join(" \u203a ")].filter(Boolean).join(" \u00b7 ")).text_size(TEXT.label).text_color(t.dim))
         .when(Boolean(r), (el) => el.tooltip(r.gone ? `No longer on disk: ${shortPath(r.path, home(), 64)}` : r.url ?? shortPath(r.path, home(), 64))))
       // The date and the actions share one slot, wide enough for either.
       .child(h_flex().relative().h(18).flex_none().min_w(r ? 64 : 0).gap(6).items_center().justify_end()
@@ -3513,10 +3596,12 @@ export default class Mentions extends View {
 
   moreLine(n, t) { return div().flex_none().py(8).text_size(TEXT.label).text_color(t.dim).text_center().child(`${n} more\u2026`); }
 
-  // The projects left out because their index can't be read.
+  // What the list leaves out: projects whose index can't be read, and files a search couldn't look into.
   indexProblems(v, t) {
-    return (v.empty && !v.total ? [] : this.index.problems).map((p) => div().flex_none().px(8).py(6).text_size(TEXT.label).text_color(t.dim).whitespace_normal()
-      .child(`${this.projectName(p.slug)} is left out. ${this.indexProblem(p)}`));
+    const notes = (v.empty && !v.total ? [] : this.index.problems).map((p) => `${this.projectName(p.slug)} is left out. ${this.indexProblem(p)}`);
+    const unread = this.pui.q.trim() ? this.projectArtifacts().filter((a) => insideOf(this.inside, a)?.unread).length : 0;
+    if (unread) notes.push(`${unread} ${unread === 1 ? "file" : "files"} couldn't be searched inside, only by title and details.`);
+    return notes.map((s) => div().flex_none().px(8).py(6).text_size(TEXT.label).text_color(t.dim).whitespace_normal().child(s));
   }
 
   projectList(v, t) {
@@ -4199,6 +4284,7 @@ export default class Mentions extends View {
         this.usingKeys = true;
         if (this.key(key, cx)) cx.stop_propagation();
       });
+    if (project && this.pui.q.trim()) this.searchInside(cx);
     const split = this.splitCalendar();
     if (split) this.syncDetail(v, cx);
     else if (!hasBrowser && this.previewItem) return el.child(this.previewView(t));

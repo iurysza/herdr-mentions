@@ -7,9 +7,9 @@ process.env.TZ ||= "Europe/Berlin";
 
 const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8").replace(/^import [^;]*;\r?\n/gm, "").replace(/^export (function|const) /gm, "$1 ");
 const inScope = (files, names) => `(() => { ${files.map(strip).join("\n")}\nreturn { ${names} }; })()`;
-const m = new Function(`const model = ${inScope(["model.js"], "ageOf, artifactCategory, baseName, clock, fileTypeLabel, linkCard, parseJson, previewKind, safeSlice, stepKey")};
-const { ageOf, artifactCategory, baseName, clock, fileTypeLabel, linkCard, parseJson, previewKind, safeSlice } = model;
-return { ...model, ...${inScope(["artifact-index.js"], "parseArtifactIndex, buildProjectRows, PROJECT_LAYOUTS, nextLayout")},
+const m = new Function(`const model = ${inScope(["model.js"], "ageOf, artifactCategory, baseName, clock, fileTypeLabel, linkCard, parseJson, previewKind, safeRange, safeSlice, stepKey")};
+const { ageOf, artifactCategory, baseName, clock, fileTypeLabel, linkCard, parseJson, previewKind, safeSlice, safeRange } = model;
+return { ...model, ...${inScope(["artifact-search.js", "artifact-index.js"], "parseArtifactIndex, buildProjectRows, PROJECT_LAYOUTS, nextLayout")},
   ...${inScope(["artifact-calendar.js"], "isoWeek, weekDays, monthWeeks, shiftMonth, addDays, stampMs, dayOf, activityLevel, togglePick, freshCalendar, displayTitle, titlePrefix, sourceCrumbs, runFolder, kindIcon, bundleItems, kindSummary, buildCalendar, periodTitle")} };`)();
 let passed = 0;
 const check = (name, fn) => { fn(); passed++; console.log("ok  " + name); };

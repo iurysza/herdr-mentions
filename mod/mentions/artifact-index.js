@@ -2,6 +2,7 @@
 // owned by the `nexus artifact` CLI), filter and sort it, find the project a terminal belongs to, and word the CLI calls that
 // change it. The index is only ever read here: every write goes through `nexus`, which locks and replaces it atomically.
 import { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } from "./model.js";
+import { holdsAll, insideOf, searchWords } from "./artifact-search.js";
 
 export const INDEX_SCHEMA = 1;
 /** The Project view's kind filter: `label` names the pill, `one` the chip on a row. */
@@ -52,7 +53,7 @@ function record(raw, project) {
     exists: raw.exists !== false,
     tags: [...new Set(list(raw.tags).filter((x) => text(x)))],
     summary: text(raw.summary), pinned: raw.pinned === true, cardId: text(raw.cardId),
-    taskId: text(raw.taskId), sessionId: text(raw.sessionId), createdAt: text(raw.createdAt) ?? "",
+    taskId: text(raw.taskId), relPath: text(raw.relPath), sessionId: text(raw.sessionId), createdAt: text(raw.createdAt) ?? "",
     updatedAt: text(raw.updatedAt) ?? text(raw.createdAt) ?? "",
   };
 }
@@ -132,48 +133,70 @@ export function detectProject({ label = "", spaceName = "", cwd = "", projects =
 
 const MODE_KIND = { markdown: "markdown", json: "text", text: "text", image: "image", browser: "html", link: "url" };
 
-/** An artifact as a row the preview, Plannotator and the keyboard already know how to use. A bundle opens its index.html. */
-export function artifactRow(a, now) {
+// All of a row but its age and whether its file is there, kept as long as the record.
+const rowMemo = new WeakMap();
+function rowOf(a) {
   const path = a.source === "bundle" && !/\.html?$/i.test(a.path) ? `${a.path.replace(/\/+$/, "")}/index.html` : a.path;
   const base = { path, url: a.url, isUrl: Boolean(a.url), name: a.title };
   // "binary" says nothing about how to show it, so a PDF, a video or audio goes by its extension.
   const kind = a.url ? "url" : MODE_KIND[a.previewMode] ?? previewKind(base);
-  const at = Date.parse(a.updatedAt);
   return {
     ...base, id: `${a.project}|${a.id}`, fk: `artifact:${a.project}|${a.id}`, artifact: a, depth: 0, isHeader: false, isFolder: false,
-    isImg: kind === "image", gone: !a.exists, previewKind: kind, category: artifactCategory(base), typeLabel: fileTypeLabel(base),
-    kindLabel: kindName(a.kind), age: Number.isFinite(at) ? ageOf(now - at) : "",
+    isImg: kind === "image", previewKind: kind, category: artifactCategory(base), typeLabel: fileTypeLabel(base),
+    kindLabel: kindName(a.kind), at: Date.parse(a.updatedAt), inside: null,
   };
 }
 
-const hay = (a) => [a.title, a.summary, a.tags.join(" "), a.path, a.url, a.cardId].filter(Boolean).join("\n").toLowerCase();
+/** An artifact as a row the preview, Plannotator and the keyboard already know how to use. A bundle opens its index.html. */
+export function artifactRow(a, now, inside = null) {
+  let row = rowMemo.get(a);
+  if (!row) rowMemo.set(a, row = rowOf(a));
+  return { ...row, gone: !a.exists, age: Number.isFinite(row.at) ? ageOf(now - row.at) : "", inside };
+}
+
+// An artifact's title and its whole record in lower case, kept as long as the record.
+const metaMemo = new WeakMap();
+function metaOf(a) {
+  let m = metaMemo.get(a);
+  if (!m) metaMemo.set(a, m = { title: a.title.toLowerCase(),
+    all: [a.title, a.summary, a.tags.join(" "), a.kind, a.path, a.relPath, a.url, a.cardId, a.taskId].filter(Boolean).join("\n").toLowerCase() });
+  return m;
+}
+
+const RANK = { title: 0, record: 1, inside: 2 }, NO_DOCS = new Map();
 
 /**
- * The rows for the filters in `ui`, in the order given (sortArtifacts). Every word of the search must match the title, summary,
- * tags, path or URL, or card. Each count is what its pill would show with the other filters kept. `total` is what the audience
- * holds before the other filters, and `hidden` how many internal artifacts pass them but not the audience.
+ * The rows for the filters in `ui`, in the order given (sortArtifacts). Every word of the search must be in the record (title,
+ * summary, tags, kind, path, URL, card or task) or in the file (`docs`: artifact-search.js, by path). A search puts titles first,
+ * then the rest of the record, then files, each in the order given; a row found by its file has the words found only there in
+ * `inside`. Each count is what its pill would show with the other filters kept. `total` is what the audience holds before the
+ * other filters, and `hidden` how many internal artifacts pass them but not the audience.
  */
-export function buildProjectRows(artifacts, { audience = "user", q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now()) {
-  const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const mine = audience === "all" ? artifacts : artifacts.filter((a) => a.audience !== "internal");
-  const hit = (a) => {
-    if (!words.length) return true;
-    const h = hay(a);
-    return words.every((w) => h.includes(w));
-  };
-  const found = mine.filter(hit);
+export function buildProjectRows(artifacts, { audience = "user", q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now(), docs = NO_DOCS) {
+  const words = searchWords(q), forUser = (a) => audience === "all" || a.audience !== "internal";
+  // Each match, with the words only its file holds.
+  const found = [];
+  for (const a of artifacts) {
+    if (!words.length) { found.push({ a, rank: 0, inside: null }); continue; }
+    const meta = metaOf(a), inside = words.filter((w) => !meta.all.includes(w));
+    if (!inside.length) { found.push({ a, rank: words.every((w) => meta.title.includes(w)) ? RANK.title : RANK.record, inside: null }); continue; }
+    const doc = insideOf(docs, a);
+    if (doc && holdsAll(doc, inside)) found.push({ a, rank: RANK.inside, inside });
+  }
   const active = KIND_IDS.has(kind) ? kind : "all";
   const inKind = (a) => active === "all" || a.kind === active, inTag = (a) => !tag || a.tags.includes(tag), inPin = (a) => !pinned || a.pinned;
-  const counts = Object.fromEntries(ARTIFACT_KINDS.map((k) => [k.id, 0])), tagCount = new Map();
-  for (const a of found) {
+  const counts = Object.fromEntries(ARTIFACT_KINDS.map((k) => [k.id, 0])), tagCount = new Map(), ranks = [[], [], []];
+  let hidden = 0;
+  for (const { a, rank, inside } of found) {
+    const passes = inKind(a) && inTag(a) && inPin(a);
+    if (!forUser(a)) { if (passes) hidden++; continue; }
     if (inTag(a) && inPin(a)) { counts.all++; counts[a.kind]++; }
     if (inKind(a) && inPin(a)) for (const x of a.tags) tagCount.set(x, (tagCount.get(x) ?? 0) + 1);
+    if (passes) ranks[rank].push(artifactRow(a, now, inside));
   }
   const tags = [...tagCount].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1));
-  const passes = (a) => inKind(a) && inTag(a) && inPin(a);
-  const rows = found.filter(passes).map((a) => artifactRow(a, now));
-  const hidden = mine === artifacts ? 0 : artifacts.filter((a) => a.audience === "internal" && hit(a) && passes(a)).length;
-  return { rows, counts, tags, kind: active, total: mine.length, hidden, filtered: Boolean(words.length || active !== "all" || tag || pinned) };
+  const total = artifacts.reduce((n, a) => n + Number(forUser(a)), 0);
+  return { rows: ranks.flat(), counts, tags, kind: active, total, hidden, filtered: Boolean(words.length || active !== "all" || tag || pinned) };
 }
 
 // ---- saving a session's mention, and the CLI ----
