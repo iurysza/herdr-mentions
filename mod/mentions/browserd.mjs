@@ -31,6 +31,8 @@ const SETTLE_MS = 260;
 const PASSIVE_MIN_MS = 250; // throttle idle CSS animations (e.g. spinners) to ~4 fps instead of 60 fps
 const ACTIVE_WINDOW_MS = 240; // full frame rate while user is scrolling/dragging/typing
 const FRAME_RING = 6;
+// On every Chrome started here: never ask macOS for a keychain. Where HOME has none, Chrome shows a system dialog.
+const NO_KEYCHAIN = ["--use-mock-keychain", "--password-store=basic"];
 const MAX_OUT_W = 2400;
 const MAX_OUT_H = 1900;
 
@@ -184,7 +186,7 @@ if (flag("shot")) {
   try {
     const png = path.join(tmp, "shot.png");
     await run(found.exe, [found.isShell ? "--headless" : "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio",
-      "--no-first-run", "--no-default-browser-check", "--use-mock-keychain", `--user-data-dir=${path.join(tmp, "profile")}`,
+      "--no-first-run", "--no-default-browser-check", ...NO_KEYCHAIN, `--user-data-dir=${path.join(tmp, "profile")}`,
       `--window-size=${W * 2},${H * 2}`, "--timeout=8000", `--screenshot=${png}`, url], 20000);
     // --cropOffset 1 0: sips reads 0 0 as "centre"; row 1 keeps the page's top.
     if (fs.existsSync(png) && await run("sips", ["--resampleWidth", String(W), "-c", String(H), String(W), "--cropOffset", "1", "0", png, "--out", out], 10000) === 0) ok = fs.existsSync(out);
@@ -209,7 +211,7 @@ if (flag("shots")) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mentions-shots-"));
   // The mock keychain: this profile is deleted, and where HOME has no keychain Chrome waits 10 s for one as it quits.
   const chrome = spawn(found.exe, [found.isShell ? "--headless" : "--headless=new", "--remote-debugging-pipe", "--disable-gpu",
-    "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
+    "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check", ...NO_KEYCHAIN,
     `--user-data-dir=${path.join(tmp, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   const pending = new Map(), sessions = new Map();
   let seq = 0, parts = [], dead = false;
@@ -375,6 +377,7 @@ function ensureChrome() {
       `--remote-debugging-port=${CDP_PORT}`,
       "--remote-debugging-address=127.0.0.1",
       `--user-data-dir=${PROFILE_DIR}`,
+      ...NO_KEYCHAIN,
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-sync",

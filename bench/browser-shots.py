@@ -3,12 +3,14 @@
 
   python3 bench/browser-shots.py [--cards 12] [--rounds 5] [--home DIR] [--keep DIR] <folder of .html files>
 
---home DIR runs with another HOME: an empty one hides Playwright's Chrome and the keychain (the slow demo case)."""
+--home DIR runs with another HOME, only for builds that start Chrome with the mock keychain: others pop up a macOS dialog."""
 import argparse, os, pathlib, statistics, subprocess, tempfile, time
 a = argparse.ArgumentParser(); a.add_argument("folder"); a.add_argument("--cards", type=int, default=12)
 a.add_argument("--rounds", type=int, default=5); a.add_argument("--home"); a.add_argument("--keep"); a.add_argument("--daemon")
 a.add_argument("--only", choices=["shot", "shots"]); o = a.parse_args()
 js = o.daemon or str(pathlib.Path(__file__).parent.parent / "mod/mentions/browserd.mjs")
+if o.home and not all(f in open(js).read() for f in ("--use-mock-keychain", "--password-store=basic")):
+    raise SystemExit("refusing --home: this build starts Chrome without the mock keychain, so macOS would show a keychain dialog")
 node = subprocess.check_output(["node", "-p", "process.execPath"], text=True).strip()
 env = dict(os.environ, **({"HOME": os.path.abspath(o.home)} if o.home else {}))
 pages = sorted(pathlib.Path(o.folder).expanduser().resolve().rglob("*.html"))[-o.cards:]
