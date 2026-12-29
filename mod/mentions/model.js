@@ -169,7 +169,7 @@ const TYPE_LABELS = {
   js: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", jsx: "JSX",
   ts: "TypeScript", mts: "TypeScript", cts: "TypeScript", tsx: "TSX",
   json: "JSON", jsonc: "JSON", jsonl: "JSONL", yaml: "YAML", yml: "YAML", toml: "TOML",
-  css: "CSS", scss: "SCSS", py: "Python", rs: "Rust", go: "Go",
+  css: "CSS", scss: "SCSS", py: "Python", rs: "Rust", go: "Go", diff: "Diff", patch: "Diff",
   sh: "Shell script", bash: "Shell script", zsh: "Shell script",
   sql: "SQL", rb: "Ruby", java: "Java", kt: "Kotlin", kts: "Kotlin", swift: "Swift",
   c: "C", h: "C header", cpp: "C++", cc: "C++", hpp: "C++", lua: "Lua", php: "PHP", graphql: "GraphQL", gql: "GraphQL",
@@ -689,10 +689,48 @@ const CODE_LANGUAGES = {
   cs: "C#", php: "PHP", sql: "SQL", sh: "Shell", bash: "Shell", zsh: "Shell", json: "JSON", jsonc: "JSON", jsonl: "JSONL", yaml: "YAML", yml: "YAML",
   toml: "TOML", css: "CSS", scss: "SCSS", xml: "XML", vue: "Vue", svelte: "Svelte", lua: "Lua", dart: "Dart", ex: "Elixir", exs: "Elixir",
   scala: "Scala", graphql: "GraphQL", gql: "GraphQL", env: "Env", gradle: "Gradle",
+  diff: "Diff", patch: "Diff",
 };
 
 // A code file's language name ("TypeScript", "Kotlin"), or "" when the file is not code.
 export const codeLanguage = (name) => CODE_LANGUAGES[extOf(name)] ?? "";
+
+// A patch's first lines worth reading: each file's name, then its hunks, without git's own header lines.
+export function diffLines(text, max = 8) {
+  const out = [];
+  let inHunk = false;
+  for (const line of String(text ?? "").replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    if (out.length >= max) break;
+    if (/^diff /.test(line)) { inHunk = false; continue; }
+    if (/^@@/.test(line)) inHunk = true;
+    if (inHunk) { out.push(line); continue; }
+    const file = /^(\+\+\+|---) (?:[ab]\/)?([^\t]+)/.exec(line);
+    // A deleted file's new name is /dev/null, so its old one stands.
+    if (!file || file[2] === "/dev/null") continue;
+    if (file[1] === "+++" && /^--- /.test(out.at(-1) ?? "")) out.pop();
+    out.push(`${file[1]} ${file[2]}`);
+  }
+  return out;
+}
+
+// The start of a Markdown file as Markdown, for a card: no front matter or pictures, cut at a line's end, an open fence closed.
+export function markdownExcerpt(text, max = 900) {
+  const { meta, body } = frontMatter(text);
+  let src = body.replace(/\r\n?/g, "\n").replace(/!\[[^\]]*\]\([^)]*\)/g, "").trim();
+  if (!src) return [meta.title || meta.name ? `# ${meta.title || meta.name}` : "", meta.description || meta.summary || ""].filter(Boolean).join("\n\n");
+  if (src.length > max) {
+    const cut = src.lastIndexOf("\n", max);
+    src = (cut > 0 ? src.slice(0, cut) : safeSlice(src, max)).trimEnd();
+  }
+  let fence = null;
+  for (const line of src.split("\n")) {
+    const m = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (!m) continue;
+    if (!fence) fence = m;
+    else if (m[0] === fence[0] && m.length >= fence.length) fence = null;
+  }
+  return sanitizeUtf16(fence ? `${src}\n${fence}` : src);
+}
 
 // What a text card draws, from the file's first bytes: a Markdown/text page, a CSV/TSV table or a few code lines.
 export function textFace(name, text) {
@@ -704,7 +742,7 @@ export function textFace(name, text) {
   }
   const lang = codeLanguage(name);
   if (lang) {
-    const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).slice(0, 8).map((l) => safeSlice(l.replace(/\t/g, "  "), 120));
+    const lines = (lang === "Diff" ? diffLines(text) : text.replace(/^\uFEFF/, "").split(/\r?\n/).slice(0, 8)).map((l) => safeSlice(l.replace(/\t/g, "  "), 120));
     while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
     return lines.length ? { kind: "code", lang, lines } : null;
   }

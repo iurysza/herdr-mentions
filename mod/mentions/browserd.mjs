@@ -159,12 +159,17 @@ async function stopExisting() {
 if (flag("shot")) {
   const url = opt("url") || "", out = opt("out") || "", size = num(opt("size"), 480);
   const W = Math.round(num(opt("width"), size)), H = Math.round(num(opt("height"), size));
-  const found = /^https?:\/\//i.test(url) && out ? findChrome() : null;
+  const local = /^file:\/\//i.test(url);
+  const found = (local || /^https?:\/\//i.test(url)) && out ? findChrome() : null;
   if (!found) process.exit(1);
-  // A link that doesn't answer would shoot Chrome's error page: it keeps its plain card instead. Any HTTP answer counts.
+  // A link that doesn't answer, or a page that is gone, would shoot Chrome's error page: it keeps its plain card instead.
+  // Any HTTP answer counts.
   try {
-    const res = await fetch(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(6000) });
-    res.body?.cancel().catch(() => {});
+    if (local) fs.accessSync(fileURLToPath(url), fs.constants.R_OK);
+    else {
+      const res = await fetch(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(6000) });
+      res.body?.cancel().catch(() => {});
+    }
   } catch {
     process.exit(1);
   }

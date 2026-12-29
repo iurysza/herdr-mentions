@@ -24,6 +24,9 @@ const isWeb = (url) => /^https?:\/\/[^/?#\s]/i.test(url ?? "");
 /** A project's folder name, safe as a path segment and as a CLI word. */
 export const isSlug = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
 
+/** How the Project scope draws its rows; the first is the default. */
+export const PROJECT_LAYOUTS = [{ key: "cards", label: "Cards" }, { key: "list", label: "List" }];
+
 export const freshProjectUI = () => ({ q: "", kind: "all", tag: null, pinned: false, tagsOpen: false, sel: null });
 
 // One record as the view uses it, or null when it can't be opened or named to the CLI. `project` is the folder it was read

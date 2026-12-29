@@ -14,9 +14,9 @@ import { TEXT, RADIUS, ROW, BADGE } from "./fb/tokens.js";
 import { badge, blank, clearButton, count, field, rowFill, sectionHead, sectionLabel, segmented } from "./fb/parts.js";
 import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
 import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
-import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
+import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, markdownExcerpt, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
-import { ARTIFACT_KINDS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
+import { ARTIFACT_KINDS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -636,13 +636,15 @@ async function load(s) {
 const READ_PROJECTS = `# READ_PROJECTS
 cd "$1" 2>/dev/null || exit 0; f=$2; shift 2; [ $# -gt 0 ] || set -- *
 for s; do [ -f "$s/$f" ] && [ -r "$s/$f" ] && { printf '\\036%s\\037' "$s"; cat "$s/$f"; }; done; exit 0`;
-// "ok", then every path that is not on disk (a bundle is a folder), NUL-ended.
-const MISSING_PATHS = `# MISSING_PATHS
-printf 'ok\\0'; for p; do [ -e "$p" ] || printf '%s\\0' "$p"; done; exit 0`;
+// "ok", then for each path its "mtime-size" ("" when it is not on disk), NUL-ended. A bundle is a folder: its index.html's.
+const DISK_STAMPS = `# DISK_STAMPS
+perl -e 'print "ok\\0"; for (@ARGV) { my @s = stat(-d $_ ? "$_/index.html" : $_); print((@s ? "$s[9]-$s[7]" : -e $_ ? "0-0" : ""), "\\0") }' -- "$@"`;
 const CATALOG_MS = 60000, ON_DISK_MS = 30000;
 const NEXUS_WAIT = 20000;
 // The Project list draws this many rows at first, and as many more each time it is scrolled near its end.
 const PROJECT_PAGE = 60;
+// The same for its cards, which cost more to draw and each need a picture. Whole rows at 2, 3 or 4 across.
+const PROJECT_CARD_PAGE = 24;
 // How long Remove waits for its second press.
 const ARM_MS = 4000;
 
@@ -656,6 +658,9 @@ const freshUI = () => ({ view: "artifacts", q: "", category: "all", opened: {}, 
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
 const label = (s) => div().min_w(0).truncate().child(s);
+// An empty place in a row of cards, with a card's padding and border: without them the row's cards come out wider.
+const cardGap = () => div().flex_1().min_w(0).p(6).border_1().border_color("#00000000");
+const shortCard = (id) => (id.length > 12 ? `crd…${id.slice(-6)}` : id);
 
 // A calm empty or problem state: the shared blank, with the technical detail (a shortened path) in small dim mono on one
 // line under it. Never red, never a full-width paragraph.
@@ -678,17 +683,20 @@ const ART_PAGE_ROWS = 12;
 const THUMBS = "cache/mentions/thumbs";
 // $1 the cache folder, then kind path pairs. One line per pair: "hit|miss<TAB>name", or "miss<TAB>" when it is gone.
 const THUMB_LOOKUP = `# THUMB_LOOKUP
+PATH=$PATH:/sbin # md5's home, which a short PATH leaves out
 d=$1; shift; mkdir -p "$d" || exit 1
 while [ $# -ge 2 ]; do
   k=$1; p=$2; shift 2
   m=$(stat -f '%m-%z' "$p" 2>/dev/null) || { printf 'miss\\t\\n'; continue; }
-  n=$(printf '%s|%s|%s' "$k" "$p" "$m" | md5 -q).png
+  n=$(printf '%s|%s|%s' "$k" "$p" "$m" | md5 -q)
+  [ -n "$n" ] || { printf 'miss\\t\\n'; continue; } # unnamed, every picture would share one file
+  n=$n.png
   if [ -s "$d/$n" ]; then touch "$d/$n"; printf 'hit\\t%s\\n' "$n"; else printf 'miss\\t%s\\n' "$n"; fi
 done`;
 // Size path pairs: each readable file's first bytes after a \\036<index>\\037 mark.
 const READ_HEADS = `# EXCERPTS
 i=0; while [ $# -ge 2 ]; do [ -r "$2" ] && [ -f "$2" ] && { printf '\\036%s\\037' "$i"; head -c "$1" "$2" 2>/dev/null; }; i=$((i+1)); shift 2; done; true`;
-const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|tsv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org)$/i;
+const TEXT_CARD_RE = /\.(md|markdown|mdx|txt|log|csv|tsv|xml|toml|env|json|jsonc|jsonl|ya?ml|[cm]?[jt]sx?|css|scss|py|rs|go|sh|bash|zsh|sql|rb|java|kts?|swift|c|h|cpp|cc|hpp|lua|php|gql|graphql|html?|rst|adoc|org|diff|patch)$/i;
 
 function makeReadonlyEditor(name, text, t) {
   const lang = editorLanguage(name);
@@ -828,7 +836,8 @@ export default class Mentions extends View {
     this.saved = new Set();
     this.busy = new Set();
     this.armed = null;
-    this.projectRows = PROJECT_PAGE;
+    this.projectLayout = PROJECT_LAYOUTS[0].key;
+    this.projectRows = this.projectPage();
     this.projectScroll = ScrollHandle.new();
     this.projectInput = InputState.new({ placeholder: "Search saved artifacts…" });
     this.filterInput = InputState.new({ placeholder: "Filter files and links…" });
@@ -1383,9 +1392,9 @@ export default class Mentions extends View {
   }
 
   // An image's card picture: a centred THUMB_W x THUMB_H cover crop beside the original (which the preview keeps).
-  async generateImageCover(path) {
+  async generateImageCover(path, on = this.machine()) {
     if (/\.svg$/i.test(path)) return null; // sips can't read SVG; the card keeps the whole picture
-    const src = await this.localCopy(path);
+    const src = await this.localCopy(path, on);
     if (!src) return null;
     const dir = `${appHome()}/${CACHE}`;
     const destName = `${this.cacheId}-cover-${++this.cacheSerial}.png`;
@@ -1394,9 +1403,26 @@ export default class Mentions extends View {
     return `${CACHE}/${destName}`;
   }
 
+  // A saved SVG as it is, where image() can load it: the card draws the whole picture.
+  async stageSvg(path) {
+    const rel = `${CACHE}/${this.cacheId}-svg-${++this.cacheSerial}.svg`;
+    const out = await sh('mkdir -p "$1" && cp -f "$2" "$3" && printf ok', [`${appHome()}/${CACHE}`, path, `${appHome()}/${rel}`]);
+    return out.stdout.trim() === "ok" ? rel : null;
+  }
+
+  // A saved page's card picture, from the same Chrome as a link's: QuickLook runs no scripts, so what a page draws itself
+  // would be blank. Without a Chrome, QuickLook's picture is still better than none.
+  async generatePageShot(path) {
+    return await this.generateLinkShot(fileUrl(path)).catch(() => null) ?? this.generateQuickLook(path, 960, true, null);
+  }
+
+  // What a card's picture, text and title are kept under. A saved artifact is this Mac's file, which a linked machine's file
+  // may share its path with, and it outlives sessions, so its size and time are in the key: a rewritten file is read again.
+  thumbKey(r) { return r.previewKind === "url" ? r.url : r.artifact ? `artifact\n${r.path}\n${r.artifact.stamp ?? ""}` : r.path; }
+
   // A PDF's page count from its first 4 MB, or null. The shell keeps only the page dictionaries, so little crosses over.
-  async readPdfPages(src) {
-    const res = await sh(`head -c 4194304 "$1" 2>/dev/null | LC_ALL=C tr -c '[:print:]\\n' ' ' | LC_ALL=C grep -oE '<<[^<>]*>>' | LC_ALL=C grep -E '/Type ?/Page' | head -n 5000; true`, [src], this.machine()).catch(() => null);
+  async readPdfPages(src, on = this.machine()) {
+    const res = await sh(`head -c 4194304 "$1" 2>/dev/null | LC_ALL=C tr -c '[:print:]\\n' ' ' | LC_ALL=C grep -oE '<<[^<>]*>>' | LC_ALL=C grep -E '/Type ?/Page' | head -n 5000; true`, [src], on).catch(() => null);
     return res?.code === 0 ? pdfPageCount(res.stdout) : null;
   }
 
@@ -1413,8 +1439,9 @@ export default class Mentions extends View {
 
   // The cards the grid draws now (its window), so thumbnails are made for what is on screen first, not all of them.
   artWindow(v) {
+    if (v.view === "project") return v.rows.slice(0, this.projectRows);
     if (!v.sections) return v.rows;
-    const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
+    const cols = this.gridCols();
     let left = Math.max(this.artRows ?? ART_PAGE_ROWS, this.artRowsFor(v) + 2) * cols;
     const out = [];
     for (const sec of v.sections) {
@@ -1432,7 +1459,7 @@ export default class Mentions extends View {
     const out = new Map();
     if (!rows.length) return out;
     const dir = `${appHome()}/${THUMBS}`;
-    const res = await sh(THUMB_LOOKUP, [dir, ...rows.flatMap((r) => [r.previewKind, r.path])]).catch(() => null);
+    const res = await sh(THUMB_LOOKUP, [dir, ...rows.flatMap((r) => [r.artifact && r.previewKind === "html" ? "page" : r.previewKind, r.path])]).catch(() => null);
     const lines = res?.code === 0 ? res.stdout.split("\n") : [];
     rows.forEach((r, i) => {
       const [state, name] = (lines[i] ?? "").split("\t");
@@ -1442,8 +1469,8 @@ export default class Mentions extends View {
   }
 
   // Read the head of several text/HTML files in one shell: one process per batch, not one per card.
-  async readHeads(rows) {
-    const res = await sh(READ_HEADS, rows.flatMap((r) => [String(r.previewKind === "html" ? 8192 : 16384), r.path]), this.machine()).catch(() => null);
+  async readHeads(rows, on = this.machine()) {
+    const res = await sh(READ_HEADS, rows.flatMap((r) => [String(r.previewKind === "html" ? 8192 : 16384), r.path]), on).catch(() => null);
     const out = new Map();
     if (res?.code !== 0) return out;
     for (const part of res.stdout.split("\x1e").slice(1)) {
@@ -1455,7 +1482,7 @@ export default class Mentions extends View {
 
   cacheArtifacts(v, cx) {
     if (this.closed) return;
-    const textTodo = [], qlTodo = [];
+    const textTodo = [], qlTodo = [], on = v.view === "project" ? null : this.machine();
     for (const r of this.artWindow(v)) {
       if (r.gone || (r.previewKind === "url" && this.isExternal(r))) continue;
       if (r.previewKind === "url" && /^https?:\/\//i.test(r.url ?? "") && !this.qlThumbs.has(r.url)) {
@@ -1463,20 +1490,23 @@ export default class Mentions extends View {
         continue;
       }
       if (!r.path) continue;
-      if (r.previewKind === "image" && !this.qlThumbs.has(r.path)) {
+      const key = this.thumbKey(r);
+      if (r.previewKind === "image" && !this.qlThumbs.has(key)) {
         if (qlTodo.length < 12) qlTodo.push(r);
         continue;
       }
-      if (r.previewKind === "pdf" && !this.pdfPages.has(r.path) && textTodo.length < 24) textTodo.push(r);
-      if ((r.previewKind === "markdown" || r.previewKind === "text") && TEXT_CARD_RE.test(r.path) && !this.excerpts.has(r.path)) {
+      if (r.previewKind === "pdf" && !this.pdfPages.has(key) && textTodo.length < 24) textTodo.push(r);
+      if ((r.previewKind === "markdown" || r.previewKind === "text") && (TEXT_CARD_RE.test(r.path) || ["markdown", "text", "json"].includes(r.artifact?.previewMode)) && !this.excerpts.has(key)) {
         if (textTodo.length < 24) textTodo.push(r);
-      } else if (r.previewKind === "html" && !this.htmlTitles.has(r.path)) {
+      } else if (r.previewKind === "html" && !this.htmlTitles.has(key)) {
         if (textTodo.length < 24) textTodo.push(r);
       }
-      if ((r.previewKind === "html" || r.previewKind === "pdf" || r.previewKind === "video") && !this.qlThumbs.has(r.path)) {
+      if ((r.previewKind === "html" || r.previewKind === "pdf" || r.previewKind === "video") && !this.qlThumbs.has(key)) {
         if (qlTodo.length < 12) qlTodo.push(r);
       }
     }
+    // A link may take seconds to answer, so files go first.
+    qlTodo.sort((a, b) => Number(a.previewKind === "url") - Number(b.previewKind === "url"));
     if (textTodo.length && !this.readingExcerpts) {
       this.readingExcerpts = true;
       cx.spawn(async (cx) => {
@@ -1484,24 +1514,27 @@ export default class Mentions extends View {
           const heads = [];
           for (const r of textTodo) {
             if (this.closed) break;
+            const key = this.thumbKey(r);
             if (r.previewKind === "pdf") {
-              if (this.pdfPages.has(r.path)) continue;
-              this.pdfPages.set(r.path, null); // tried once
-              this.pdfPages.set(r.path, await this.readPdfPages(r.path).catch(() => null));
+              if (this.pdfPages.has(key)) continue;
+              this.pdfPages.set(key, null); // tried once
+              this.pdfPages.set(key, await this.readPdfPages(r.path, on).catch(() => null));
             } else {
               const seen = r.previewKind === "html" ? this.htmlTitles : this.excerpts;
-              if (seen.has(r.path)) continue;
-              seen.set(r.path, r.previewKind === "html" ? "" : null); // tried once, even if the read fails
+              if (seen.has(key)) continue;
+              seen.set(key, r.previewKind === "html" ? "" : null); // tried once, even if the read fails
               heads.push(r);
             }
           }
-          const got = heads.length && !this.closed ? await this.readHeads(heads) : new Map();
+          const got = heads.length && !this.closed ? await this.readHeads(heads, on) : new Map();
           for (const r of heads) {
             const text = got.get(r.path);
             if (text === undefined) continue;
             try {
-              if (r.previewKind === "html") this.htmlTitles.set(r.path, extractHtmlTitle(text));
-              else this.excerpts.set(r.path, textFace(r.name || r.path, text));
+              if (r.previewKind === "html") this.htmlTitles.set(this.thumbKey(r), extractHtmlTitle(text));
+              // A saved artifact's name is its title, so its path says what kind of text it is.
+              else this.excerpts.set(this.thumbKey(r), !r.artifact ? textFace(r.name || r.path, text)
+                : r.previewKind === "markdown" ? { kind: "markdown", source: markdownExcerpt(text) } : textFace(r.path, text));
             } catch { /* keep the tried-once mark */ }
           }
           if (!this.closed) cx.notify();
@@ -1516,19 +1549,24 @@ export default class Mentions extends View {
       cx.spawn(async (cx) => {
         try {
           // Local files first ask the shared cache (one shell for the batch); hits draw at once, one notify for all.
-          const local = this.machine() ? [] : qlTodo.filter((r) => r.previewKind !== "url" && r.path && !this.qlThumbs.has(r.path));
+          const local = on ? [] : qlTodo.filter((r) => r.previewKind !== "url" && r.path && !this.qlThumbs.has(this.thumbKey(r)) && !(r.artifact && /\.svg$/i.test(r.path)));
           const known = await this.lookupThumbs(local);
           let hits = 0;
-          for (const [path, t] of known) if (t.hit) { this.qlThumbs.set(path, `${CACHE}/${t.name}`); hits++; }
+          for (const r of local) {
+            const t = known.get(r.path);
+            if (t?.hit) { this.qlThumbs.set(this.thumbKey(r), `${CACHE}/${t.name}`); hits++; }
+          }
           if (hits && !this.closed) cx.notify();
           for (const r of qlTodo) {
             if (this.closed) break;
-            const key = r.previewKind === "url" ? r.url : r.path;
+            const key = this.thumbKey(r);
             if (this.qlThumbs.has(key)) continue;
             this.qlThumbs.set(key, null); // tried once, even if making it fails
             let rel = await (r.previewKind === "url" ? this.generateLinkShot(r.url)
-              : r.previewKind === "image" ? this.generateImageCover(r.path)
-              : this.generateQuickLook(r.path, 960, true)).catch(() => null);
+              : r.artifact && r.previewKind === "html" ? this.generatePageShot(r.path)
+              : r.artifact && /\.svg$/i.test(r.path) ? this.stageSvg(r.path)
+              : r.previewKind === "image" ? this.generateImageCover(r.path, on)
+              : this.generateQuickLook(r.path, 960, true, on)).catch(() => null);
             // Made under this view's name, then moved into the shared cache whole, so another view never draws half a crop.
             const dest = known.get(r.path)?.name;
             if (rel && dest) {
@@ -1550,7 +1588,11 @@ export default class Mentions extends View {
   // A batch is capped, so the next one starts when it ends: each card is tried once (a failure is kept as null/""),
   // so this stops once every card in view has its thumbnail and title.
   moreArtifacts(cx) {
-    if (this.closed || this.inProject()) return;
+    if (this.closed) return;
+    if (this.inProject()) {
+      if (this.inProjectCards()) this.cacheArtifacts(this.projectView(), cx);
+      return;
+    }
     const v = this.view();
     if (v.view === "artifacts") this.cacheArtifacts(v, cx);
   }
@@ -1571,9 +1613,32 @@ export default class Mentions extends View {
     this.activeFocus()?.focus();
   }
 
+  inProjectCards() { return this.inProject() && this.projectLayout === "cards"; }
+  // Cards across at this width, the same in both scopes.
+  gridCols() { return this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2; }
+  projectPage() { return this.projectLayout === "cards" ? PROJECT_CARD_PAGE : PROJECT_PAGE; }
+
+  // Cards or List: the filters and the selected artifact stay.
+  setProjectLayout(layout, cx) {
+    if (layout === this.projectLayout) return;
+    this.projectLayout = layout;
+    this.projectRows = this.projectPage();
+    this.hoverCard = null;
+    this.revealArtifact(this.projectView().selId);
+    cx.notify();
+  }
+
+  // Draw far enough to hold an artifact, and scroll to it: a card's scroll item is its whole row.
+  revealArtifact(id, scroll = true) {
+    const i = this.projectView().rows.findIndex((x) => x.id === id);
+    if (i < 0) return;
+    if (i >= this.projectRows) this.projectRows = i + this.projectPage();
+    if (scroll) this.projectScroll?.scroll_to_item(this.projectLayout === "cards" ? Math.floor(i / this.gridCols()) : i);
+  }
+
   setProjectUI(patch, cx) {
     this.pui = { ...this.pui, ...patch };
-    this.projectRows = PROJECT_PAGE;
+    this.projectRows = this.projectPage();
     cx.notify();
   }
 
@@ -1638,24 +1703,28 @@ export default class Mentions extends View {
     const checked = await this.onDisk(artifacts);
     if (this.closed) return;
     if (this.at.slug !== slug) { this.readProjectAgain = true; return; }
-    if (was.slug !== slug) this.projectRows = PROJECT_PAGE;
+    if (was.slug !== slug) this.projectRows = this.projectPage();
     // From here the index itself says what is saved there (nexus may have removed something since).
     if (!same) for (const key of [...this.saved]) if (!slug || key.startsWith(`${slug}\n`)) this.saved.delete(key);
     this.index = { slug, loaded: true, raw, artifacts: checked, problems, checkedAt: Date.now() };
+    // Before the next frame asks, so the first one drawn may already have its pictures.
+    if (this.isVisible()) this.moreArtifacts(cx);
     cx.notify();
   }
 
-  // `exists` in the index is from its last write, so ask the disk. What it can't answer keeps the recorded value.
+  // `exists` in the index is from its last write, so ask the disk, and for each file's time and size (see thumbKey). What it
+  // can't answer keeps the recorded value.
   async onDisk(artifacts) {
-    const paths = [...new Set(artifacts.filter((a) => a.path).map((a) => a.path))], known = new Set(), missing = new Set();
+    const paths = [...new Set(artifacts.filter((a) => a.path).map((a) => a.path))], stamps = new Map();
     for (let i = 0; i < paths.length; i += 400) {
-      const part = paths.slice(i, i + 400), r = await sh(MISSING_PATHS, part).catch(() => null);
-      const [ok, ...gone] = (r?.code === 0 ? r.stdout : "").split("\0");
-      if (ok !== "ok") continue;
-      for (const p of part) known.add(p);
-      for (const p of gone) if (p) missing.add(p);
+      const part = paths.slice(i, i + 400), r = await sh(DISK_STAMPS, part).catch(() => null);
+      const [ok, ...got] = (r?.code === 0 ? r.stdout : "").split("\0");
+      if (ok === "ok") part.forEach((p, j) => stamps.set(p, got[j] ?? ""));
     }
-    return artifacts.map((a) => (a.path && known.has(a.path) && a.exists === missing.has(a.path) ? { ...a, exists: !missing.has(a.path) } : a));
+    return artifacts.map((a) => {
+      const stamp = a.path ? stamps.get(a.path) : undefined;
+      return stamp === undefined || (a.exists === Boolean(stamp) && a.stamp === stamp) ? a : { ...a, exists: Boolean(stamp), stamp };
+    });
   }
 
   // The Project rows for the filters as they stand; rebuilt when the index or a filter changes, and each minute for the ages.
@@ -1758,9 +1827,7 @@ export default class Mentions extends View {
     if (!r) return;
     this.choose(r);
     if (r.artifact) {
-      const i = this.projectView().rows.findIndex((x) => x.id === r.id);
-      if (i >= this.projectRows) this.projectRows = i + PROJECT_PAGE;
-      if (reveal) this.projectScroll?.scroll_to_item(i);
+      this.revealArtifact(r.id, reveal);
       cx.notify();
       return;
     }
@@ -2341,8 +2408,8 @@ export default class Mentions extends View {
     this.browserFocus?.focus();
   }
 
-  // A card's picture, when it shows this very file (a saved artifact is not a linked machine's file of the same path).
-  thumbOf(r) { return (r.artifact && this.machine() ? null : this.qlThumbs?.get(r.path)) ?? null; }
+  // A card's picture, when it shows this very file.
+  thumbOf(r) { return this.qlThumbs?.get(this.thumbKey(r)) ?? null; }
 
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
@@ -2653,6 +2720,7 @@ export default class Mentions extends View {
     if (key === "2" || key === "t") { this.setView("turn", cx); return true; }
     if (key === "3" || key === "f" || key === "r") { this.setView("files", cx); return true; }
     if (this.inProject()) {
+      if (key === "v") { this.setProjectLayout(this.projectLayout === "cards" ? "list" : "cards", cx); return true; }
       const v = this.projectView(), move = stepKey(key, v.rows, v.selId);
       if (!move) return this.act(key, v.cur, cx);
       this.pick(v.rows.find((r) => r.id === move.sel), cx, true);
@@ -2757,8 +2825,14 @@ export default class Mentions extends View {
         (cx) => { input.set_value(""); this.setProjectUI({ q: "" }, cx); this.listFocus.focus(); })))
       .when(!ui.q && !this.filterFocused, (el) => el.child(div().id("m-project-key").flex_none().cursor_pointer()
         .on_click(() => input.focus()).child(keycap("/", t))));
-    const toggle = (id, icon, name, tip, on, act) => button(t, id, { icon: `${MOD}/icons/${icon}.svg`, text: name, on, size: "compact", label: tip, act }).tooltip(tip);
+    const roomy = this.panelWidth >= 480;
+    const toggle = (id, icon, name, tip, on, act) => button(t, id, { icon: `${MOD}/icons/${icon}.svg`, text: roomy ? name : undefined, on, size: "compact", label: tip, act }).tooltip(tip);
     return h_flex().items_center().gap(4).min_w(0)
+      .child(segmented(t, "m-layouts", {
+        items: PROJECT_LAYOUTS, value: this.projectLayout, cellId: (layout) => `m-layout-${layout}`,
+        pick: (layout, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setProjectLayout(layout, cx); },
+        wrap: (cell, { label: name }) => cell.accessibility_label(`${name} (v)`).tooltip(`${name} (v)`),
+      }).mr(4))
       .child(div().flex_1().min_w(0).child(search))
       .child(toggle("m-pinned", "pin", "Pinned", ui.pinned ? "Show all artifacts" : "Show only pinned artifacts", ui.pinned, (cx) => this.setProjectUI({ pinned: !ui.pinned }, cx)))
       .child(toggle("m-tags", "tag", "Tags", ui.tagsOpen ? "Hide tags" : "Filter by tag", ui.tagsOpen || Boolean(ui.tag),
@@ -2946,8 +3020,63 @@ export default class Mentions extends View {
         .child(badge(t, undefined, r.kindLabel))
         .when(r.gone, (el) => el.child(badge(t, `m-missing-${r.id}`, "Missing file", { color: t.ansi3 })))
         .when(!this.at.slug, (el) => el.child(dim(this.projectName(a.project))))
-        .when(Boolean(a.cardId), (el) => el.child(mono(dim(a.cardId.length > 12 ? `crd…${a.cardId.slice(-6)}` : a.cardId))))
+        .when(Boolean(a.cardId), (el) => el.child(mono(dim(shortCard(a.cardId)))))
         .when(a.tags.length > 0, (el) => el.child(label(a.tags.map((x) => `#${x}`).join("  ")).flex_1().text_size(TEXT.label).text_color(t.dim))));
+  }
+
+  // An artifact with its picture or first lines, and what the list row and the details say about it. A click opens it, as in
+  // the Session scope's cards; pointing at it shows the actions.
+  projectCard(r, v, t) {
+    const a = r.artifact, selected = v.selId === r.id, ringed = selected && this.usingKeys && this.listFocus?.is_focused();
+    const armed = this.armed === r.id, busy = this.busy.has(r.id);
+    const corner = (key, icon, tip, name) => h_flex().id(`m-card-${key}-${r.id}`).h(BADGE.md.h).min_w(BADGE.md.h).px(name ? BADGE.md.px : 0).gap(4).flex_none().items_center().justify_center().rounded(RADIUS.sm)
+      .bg(t.raised).border_1().border_color(alpha(t.foreground, "28")).cursor_pointer().text_size(TEXT.label).text_color(t.foreground)
+      .role("button").accessibility_label(tip).tooltip(tip).when(busy, (el) => el.opacity(0.64))
+      .hover((s) => s.border_color(t.accent))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.usingKeys = false; this.choose(r); this.act(key, r, cx); })
+      // The icon draws in currentColor: give the svg its own colour, or it comes out blank.
+      .child(svg(`${MOD}/icons/${icon}.svg`).size(12).flex_none().text_color(t.foreground))
+      .when(Boolean(name), (el) => el.child(name));
+    const face = r.gone ? this.missingFace(r, t) : this.artifactThumb(r, t);
+    if (this.hoverCard === r.id || armed) face.child(h_flex().absolute().top(6).right(6).gap(4)
+      .when(!armed && !r.gone && this.canAnnotate(r), (el) => el.child(corner("a", "plannotator", "Annotate in Plannotator (a)")))
+      .when(!armed, (el) => el.child(corner("p", a.pinned ? "pin-off" : "pin", a.pinned ? "Unpin (p)" : "Pin (p)")))
+      .child(corner("x", "trash-2", "Remove from Artifacts. The file stays on disk. (x)", armed ? "Remove?" : undefined)));
+    const line = (el) => el.text_size(TEXT.label).text_color(t.dim);
+    return v_flex().id(`m-card-${r.id}`).flex_1().min_w(0).p(6).gap(6).rounded(RADIUS.lg).border_1().cursor_pointer()
+      .border_color(ringed ? t.accent : alpha(t.foreground, selected ? "26" : "10"))
+      .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
+      .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
+      .accessibility_label([r.name, r.kindLabel, a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
+      .on_click((_e, cx) => {
+        this.usingKeys = false;
+        this.listFocus.focus();
+        this.pick(r, cx);
+        if (!r.gone) this.openPreview(r, cx);
+      })
+      .on_hover((on, cx) => {
+        const next = on ? r.id : this.hoverCard === r.id ? null : this.hoverCard;
+        if (next !== this.hoverCard) { this.hoverCard = next; cx.notify(); }
+      })
+      .child(face)
+      .child(v_flex().min_w(0).gap(4).px(2)
+        .child(h_flex().min_w(0).gap(4).items_center()
+          .when(a.pinned, (el) => el.child(svg(`${MOD}/icons/pin.svg`).size(12).flex_none().text_color(t.accent)))
+          .child(label(r.name).flex_1().text_size(TEXT.body).font_medium().text_color(r.gone ? t.muted : t.foreground).tooltip(r.name))
+          .child(mono(div().flex_none().text_size(TEXT.micro).text_color(t.dim).child(r.age))))
+        .when(Boolean(a.summary), (el) => el.child(line(div()).max_h(30).overflow_hidden().whitespace_normal().line_height("15px").text_color(t.muted).child(a.summary)))
+        .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
+          .child(badge(t, undefined, r.kindLabel))
+          .when(!this.at.slug, (el) => el.child(line(label(this.projectName(a.project)))))
+          .when(Boolean(a.cardId), (el) => el.child(mono(line(label(shortCard(a.cardId))).text_size(TEXT.micro)).tooltip(a.cardId))))
+        .when(a.tags.length > 0, (el) => el.child(line(label(a.tags.map((x) => `#${x}`).join("  "))))));
+  }
+
+  missingFace(r, t) {
+    return v_flex().relative().flex_none().h(THUMB_BOX_H).w_full().min_w(0).px(8).gap(4).items_center().justify_center().overflow_hidden()
+      .rounded(RADIUS.md).border_1().border_color(alpha(t.foreground, "10")).bg(t.background)
+      .child(badge(t, undefined, "Missing file", { color: t.ansi3 }))
+      .child(mono(label(baseName(r.artifact.path)).max_w_full().text_size(TEXT.micro).text_color(t.dim)).tooltip(r.path));
   }
 
   projectEmpty(v, t) {
@@ -2965,14 +3094,18 @@ export default class Mentions extends View {
   }
 
   projectList(v, t) {
+    const cards = this.projectLayout === "cards", cols = this.gridCols();
     const rows = v.rows.slice(0, this.projectRows), more = v.rows.length - rows.length, problems = v.empty && !v.total ? [] : this.index.problems;
     return v_flex().flex_1().min_h(0).w_full()
       .child(this.pills(t, "m-kinds", "m-kind", ARTIFACT_KINDS, v.kind, v.counts, (kind, cx) => this.setProjectUI({ kind }, cx)))
       .when(this.pui.tagsOpen || Boolean(this.pui.tag), (el) => el.child(this.tagBar(v, t)))
-      .child(v_flex().id("m-project-list").flex_1().min_h(0).w_full().px(6).py(4).gap(1).overflow_y_scrollbar().track_scroll(this.projectScroll)
+      .child(v_flex().id(cards ? "m-project-grid" : "m-project-list").flex_1().min_h(0).w_full().px(cards ? 10 : 6).py(4).gap(cards ? 8 : 1).overflow_y_scrollbar().track_scroll(this.projectScroll)
         .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
         .on_scroll_wheel((_e, cx) => this.growProjectList(v, cx))
-        .children(v.empty ? [this.projectEmpty(v, t)] : rows.map((r) => this.projectRow(r, v, t)))
+        .children(v.empty ? [this.projectEmpty(v, t)]
+          : !cards ? rows.map((r) => this.projectRow(r, v, t))
+          : Array.from({ length: Math.ceil(rows.length / cols) }, (_, i) => h_flex().flex_none().w_full().min_w(0).gap(8).items_stretch()
+            .children(Array.from({ length: cols }, (_, j) => rows[i * cols + j] ? this.projectCard(rows[i * cols + j], v, t) : cardGap()))))
         .when(more > 0, (el) => el.child(div().flex_none().py(8).text_size(TEXT.label).text_color(t.dim).text_center().child(`${more} more\u2026`)))
         .children(problems.map((p) => div().flex_none().px(8).py(6).text_size(TEXT.label).text_color(t.dim).whitespace_normal()
           .child(`${this.projectName(p.slug)} is left out. ${this.indexProblem(p)}`))));
@@ -2981,19 +3114,20 @@ export default class Mentions extends View {
   growProjectList(v, cx) {
     const h = this.projectScroll;
     if (v.rows.length <= this.projectRows || !h?.offset || h.offset().y + h.viewport_size().height * 2 < h.content_size().height) return;
-    this.projectRows += PROJECT_PAGE;
+    this.projectRows += this.projectPage();
     cx.notify();
   }
 
   projectInspector(v, t) {
     const r = v.cur;
     if (!r) return null;
-    const a = r.artifact, busy = this.busy.has(r.id), armed = this.armed === r.id;
+    const a = r.artifact, busy = this.busy.has(r.id), armed = this.armed === r.id, cards = this.projectLayout === "cards";
     const act = (key, text, icon, shown = key) => actionButton(t, { id: `saved-${key}`, text, icon, key: shown, primary: key === "enter", onClick: (_e, cx) => this.act(key, r, cx) });
     return v_flex().id("m-project-detail").flex_none().gap(6).px(12).py(10)
       .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "05")).text_size(TEXT.body)
       .child(label(r.name).font_semibold().text_size(TEXT.title).text_color(t.foreground))
-      .when(Boolean(a.summary), (el) => el.child(div().max_h(51).overflow_hidden().whitespace_normal().line_height("17px").text_color(t.muted).child(a.summary)))
+      // A card already shows its summary, so the grid gets the room.
+      .when(Boolean(a.summary) && !cards, (el) => el.child(div().max_h(51).overflow_hidden().whitespace_normal().line_height("17px").text_color(t.muted).child(a.summary)))
       .child(mono(label(r.isUrl ? r.url : shortPath(r.path, home(), 64)).text_size(TEXT.label).text_color(t.dim)).tooltip(r.url ?? r.path))
       .when(r.gone, (el) => el.child(div().text_size(TEXT.label).text_color(t.muted).child("The file is no longer on disk.")))
       .child(h_flex().flex_wrap().items_center().gap(4)
@@ -3006,33 +3140,34 @@ export default class Mentions extends View {
 
   // The thumbnail box's width, from the grid's own sums (grid px 10, gap 8, card p 6 + border 1).
   thumbBoxWidth() {
-    const w = Math.max(240, this.panelWidth || 420);
-    const cols = w >= 880 ? 4 : w >= 620 ? 3 : 2;
+    const w = Math.max(240, this.panelWidth || 420), cols = this.gridCols();
     return Math.max(80, Math.floor((w - 20 - (cols - 1) * 8) / cols) - 14);
   }
 
   // A picture laid over the whole box like CSS object-fit: cover (top kept for pages, centred for photos).
   coverImage(path, anchor = "top") {
-    // panelWidth only moves in 24 px steps, so the box may be ~12 px wider or narrower than measured: draw 20 px
-    // past each side (the box clips it), so no bar ever shows.
-    const rc = coverRect(this.thumbBoxWidth() + 40, THUMB_BOX_H, THUMB_W, THUMB_H, anchor);
-    return image(path).absolute().left(rc.left - 20).top(rc.top).w(rc.w).h(rc.h);
+    // panelWidth only moves in 24 px steps, so the box may be ~12 px wider or narrower than measured: draw past it (the box
+    // clips it), so no bar ever shows. A page starts at its left edge, where its words do; a photo is cut on both sides.
+    const page = anchor === "top", spare = page ? 16 : 40;
+    const rc = coverRect(this.thumbBoxWidth() + spare, THUMB_BOX_H, THUMB_W, THUMB_H, anchor);
+    return image(path).absolute().left(page ? 0 : rc.left - spare / 2).top(rc.top).w(rc.w).h(rc.h);
   }
 
   // The type under a card's name; a PDF adds its page count once read.
   cardTypeLabel(r) {
-    const pages = r.previewKind === "pdf" ? this.pdfPages?.get(r.path) : null;
+    const pages = r.previewKind === "pdf" ? this.pdfPages?.get(this.thumbKey(r)) : null;
     return pages ? `PDF · ${pages} ${pages === 1 ? "page" : "pages"}` : r.typeLabel;
   }
 
   artifactThumb(r, t) {
-    const kind = r.previewKind;
+    const kind = r.previewKind, key = this.thumbKey(r);
     const box = h_flex().relative().flex_none().h(THUMB_BOX_H).w_full().min_w(0).items_center().justify_center().overflow_hidden()
       .rounded(RADIUS.md).border_1().border_color(alpha(t.foreground, "10")).bg(t.background);
     if (kind === "image") {
-      const cover = this.qlThumbs.get(r.path);
+      const cover = this.qlThumbs.get(key);
+      if (cover && /\.svg$/i.test(cover)) return box.child(image(cover).size_full());
       if (cover) return box.child(this.coverImage(cover, "center"));
-      const cached = this.cached.get(r.path);
+      const cached = this.cached.get(this.imageKey(r));
       return box.child(cached
         ? image(cached).size_full()
         : svg(`${MOD}/icons/image.svg`).size(22).text_color(t.dim));
@@ -3044,7 +3179,7 @@ export default class Mentions extends View {
         .child(div().text_size(TEXT.micro).text_color(t.dim).child(r.typeLabel)));
     }
     if (kind === "html" || kind === "pdf" || kind === "video") {
-      const ql = this.qlThumbs.get(r.path);
+      const ql = this.qlThumbs.get(key);
       if (ql) {
         return box
           .child(this.coverImage(ql, "top"))
@@ -3059,7 +3194,7 @@ export default class Mentions extends View {
           .child(div().text_size(TEXT.micro).text_color(t.dim).child(r.typeLabel)));
       }
       if (kind === "html") {
-        const htmlTitle = this.htmlTitles.get(r.path) || r.name;
+        const htmlTitle = this.htmlTitles.get(key) || r.name;
         return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
           .child(h_flex().h(18).px(8).gap(4).items_center().border_b(1).border_color(alpha(t.foreground, "0e")).bg(alpha(t.foreground, "05"))
             .child(svg(`${MOD}/icons/globe.svg`).size(10).flex_none().text_color(t.ansi4))
@@ -3069,7 +3204,7 @@ export default class Mentions extends View {
             .child(div().text_size(TEXT.micro).text_color(t.dim).child("HTML page"))));
       }
       // PDF without a picture: a page card with its mark, name and page count (Plannotator's PdfPage).
-      const pages = this.pdfPages?.get(r.path);
+      const pages = this.pdfPages?.get(key);
       return box.items_end().child(v_flex().w("72%").h(THUMB_BOX_H - 10).px(10).pt(10).gap(5).overflow_hidden()
         .rounded_t(RADIUS.sm).bg(t.raised).border_1().border_color(alpha(t.foreground, "12"))
         .child(h_flex().gap(4).items_center()
@@ -3080,7 +3215,7 @@ export default class Mentions extends View {
     }
     if (kind === "url" && this.isExternal(r)) return box.items_stretch().justify_start().child(this.unfurlFace(r, t));
     if (kind === "url") {
-      const shot = this.qlThumbs.get(r.url);
+      const shot = this.qlThumbs.get(key);
       if (shot) return box.child(this.coverImage(shot, "top"));
       const host = (/^https?:\/\/([^/?#]+)/.exec(r.url ?? "")?.[1]) || r.name;
       return box.items_stretch().justify_start().child(v_flex().size_full().min_w(0)
@@ -3091,13 +3226,22 @@ export default class Mentions extends View {
           .child(label(r.name).text_size(TEXT.label).font_medium().text_color(alpha(t.foreground, "e6")))
           .when(Boolean(r.dir), (el) => el.child(mono(label(r.dir).text_size(TEXT.micro).text_color(t.dim))))));
     }
-    const face = this.excerpts.get(r.path);
+    const face = this.excerpts.get(key);
+    if (face?.kind === "markdown" && face.source) return box.items_stretch().justify_start().child(this.markdownFace(r, face, t));
     if (face?.kind === "doc") return box.items_stretch().justify_start().child(this.docFace(r, face, t));
     if (face?.kind === "table") return box.items_stretch().justify_start().child(this.tableFace(face, t));
     if (face?.kind === "code") return box.items_stretch().justify_start().child(this.codeFace(face, t));
     return box.child(v_flex().items_center().gap(5)
       .child(svg(`${MOD}/icons/${r.category === "documents" ? "file-text" : "file"}.svg`).size(20).text_color(t.dim))
       .child(div().text_size(TEXT.micro).text_color(t.dim).child(r.typeLabel)));
+  }
+
+  // A saved Markdown file's first lines, formatted by the renderer its preview uses. The box cuts off what doesn't fit.
+  markdownFace(r, face, t) {
+    return div().size_full().min_w(0).px(10).pt(8).overflow_hidden().bg(t.raised).rounded(RADIUS.md).text_size(TEXT.micro).text_color(alpha(t.foreground, "d9"))
+      .child(TextView.markdown(`m-card-md-${r.id}`, face.source).selectable(false).scrollable(false).raw_html(false).text_size(TEXT.micro)
+        // A link is part of the picture: pressing it opens the artifact like the rest of the card.
+        .on_link_click((_url, cx) => { if (this.previewItem !== r) this.openPreview(r, cx); }));
   }
 
   // Markdown or text as a small rendered page: title, headings, paragraphs and (ticked) list items.
@@ -3170,7 +3314,8 @@ export default class Mentions extends View {
     return div().relative().size_full().min_w(0).overflow_hidden().bg(alpha(t.foreground, "06"))
       .child(mono(v_flex().size_full().min_w(0).px(8).pt(7).gap(1)
         .children(face.lines.slice(0, 7).map((ln) => div().h(13).line_height("13px").min_w(0).whitespace_nowrap().overflow_hidden()
-          .text_size(TEXT.micro).text_color(alpha(t.foreground, "b3")).child(ln || " ")))))
+          .text_size(TEXT.micro).text_color(face.lang !== "Diff" ? alpha(t.foreground, "b3") : /^(\+\+\+|---) /.test(ln) ? t.foreground
+            : ln[0] === "+" ? t.ansi2 : ln[0] === "-" ? t.ansi1 : t.dim).child(ln || " ")))))
       .child(badge(t, undefined, face.lang, { ruled: true }).absolute().right(5).bottom(5).bg(t.raised));
   }
 
@@ -3229,7 +3374,7 @@ export default class Mentions extends View {
 
   artifactsGrid(v, t) {
     const st = this.state;
-    const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
+    const cols = this.gridCols();
     const children = [], limit = Math.max(this.artRows ?? ART_PAGE_ROWS, this.artRowsFor(v) + 2);
     let cardRows = 0, hidden = 0;
     if (v.empty) {
@@ -3257,7 +3402,7 @@ export default class Mentions extends View {
           cardRows++;
           const slice = sec.items.slice(i, i + cols);
           children.push(h_flex().w_full().min_w(0).gap(8).mb(8).children(
-            Array.from({ length: cols }, (_, j) => slice[j] ? this.artifactCard(slice[j], v, t) : div().flex_1().min_w(0))
+            Array.from({ length: cols }, (_, j) => slice[j] ? this.artifactCard(slice[j], v, t) : cardGap())
           ));
         }
       });
@@ -3288,7 +3433,7 @@ export default class Mentions extends View {
   // Grid rows (of `cols` cards) the window must hold for the selected card to be drawn.
   artRowsFor(v) {
     if (v.view !== "artifacts" || !v.selId) return 0;
-    const cols = this.panelWidth >= 880 ? 4 : this.panelWidth >= 620 ? 3 : 2;
+    const cols = this.gridCols();
     let rows = 0;
     for (const sec of v.sections ?? []) {
       const at = sec.items.findIndex((r) => r.id === v.selId);
@@ -3617,11 +3762,13 @@ export default class Mentions extends View {
     if (this.settingsDlg) el.relative();
     if (!browserExpanded) el.child(this.header(v, t));
     if (project) {
+      // Asked for here, so only what is on screen gets a picture; each file is tried once, and a pass with nothing to do is cheap.
+      if (this.inProjectCards() && !checking()) this.cacheArtifacts(v, cx);
       return el.child(this.projectList(v, t))
         .when(Boolean(v.cur), (s) => s.child(this.projectInspector(v, t)))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])))
+          .child(this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], this.projectLayout === "cards" ? "list" : "cards"], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])))
         .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     if (inFiles) {

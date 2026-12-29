@@ -22,12 +22,12 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf };", c);
+    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, markdownExcerpt, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf };", c);
   return c.m;
 })();
 // artifact-index.js as main.js imports it, in a scope of its own over the same model.
 const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } = model;
-${strip("artifact-index.js")}; return { ARTIFACT_KINDS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
+${strip("artifact-index.js")}; return { ARTIFACT_KINDS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R", name: "relatório's draft.txt" };
 
@@ -499,19 +499,19 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(await mod.coverCrop("/cache/p.png", "top"), true);
     const sipsCall = launched.find((c) => c.command === "sips");
     assert.deepEqual(sipsCall.args, ["--resampleWidth", String(model.THUMB_W), "-c", String(model.THUMB_H), String(model.THUMB_W), "--cropOffset", "1", "0", "/cache/p.png", "--out", "/cache/p.png"]);
-    // The drawn picture covers the box (at least as wide and tall), from the top, centred across, in every grid width.
+    // The drawn picture covers the box (at least as wide and tall), from its top left, in every grid width.
     for (const w of [300, 420, 619, 700, 1000]) {
       mod.panelWidth = w;
       const cols = w >= 880 ? 4 : w >= 620 ? 3 : 2;
       const real = (w - 20 - (cols - 1) * 8) / cols - 14;
       for (const bw of [real - 12, real, real + 12]) {
         const { left, top, w: iw, h: ih } = mod.coverImage("cache/p.png", "top").ops;
-        assert.ok(left <= 0 && left + iw >= bw && top === 0 && ih >= 112, `panel ${w}, box ${bw}: ${JSON.stringify({ left, iw, ih })}`);
+        assert.ok(left === 0 && iw >= bw && top === 0 && ih >= 112, `panel ${w}, box ${bw}: ${JSON.stringify({ left, iw, ih })}`);
         assert.ok(Math.abs(iw / ih - model.THUMB_W / model.THUMB_H) < 0.02, "no distortion");
       }
     }
     const c = mod.coverImage("cache/p.png", "center").ops;
-    assert.ok(c.top <= 0);
+    assert.ok(c.top <= 0 && c.left < 0);
   });
 
   await check("text cards draw Plannotator faces: a page, a table, code with its language; PDFs show their page count", () => {
@@ -1261,7 +1261,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       const h = make({ homeDir, focus: () => ({ terminal: at.terminal, pane: "p1" }), terms: () => [{ address: at.terminal, labels: at.labels, cwd: "/elsewhere" }],
         result: (cmd, args) => {
           if (cmd === "nexus") { ran.push(plain(args)); return nexus(args, { write, homeDir }); }
-          if (cmd === "sh" && /# (READ_PROJECTS|MISSING_PATHS)/.test(args[1])) {
+          if (cmd === "sh" && /# (READ_PROJECTS|DISK_STAMPS|EXCERPTS)/.test(args[1])) {
             const r = require("node:child_process").spawnSync("sh", args, { encoding: "utf8" });
             return { code: r.status, stdout: r.stdout, stderr: r.stderr };
           }
@@ -1288,6 +1288,129 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       assert.ok(words.includes("Remove") && words.includes("Unpin"));
       assert.equal(mod.act("enter", mod.projectView().cur, cx), true);
       assert.equal(mod.previewItem, null, "and Enter opens nothing");
+    });
+  });
+
+  const allIds = (node) => !node || typeof node !== "object" ? [] : [...(node.ops?.id ? [node.ops.id] : []), ...(node.kids || []).flatMap(allIds)];
+
+  await check("Project opens on Cards; v and the switch change to List and back, keeping the filters and the selection", async () => {
+    await projectView({ app: indexText(rec(1), rec(2, { kind: "spec", tags: ["perf"] }), rec(3, { kind: "spec", summary: "Sync queue" })) }, async ({ mod, cx, names }) => {
+      const cards = () => allIds(mod.render(cx)).filter((id) => /^m-card-app\|art_\d+$/.test(id)), rows = () => allIds(mod.render(cx)).filter((id) => /^m-saved-app/.test(id));
+      assert.deepEqual([mod.projectLayout, cards().length, rows().length], ["cards", 3, 0]);
+      mod.setProjectUI({ kind: "spec" }, cx);
+      mod.key("j", cx);
+      const sel = mod.projectView().selId, before = names();
+      assert.equal(mod.key("v", cx), true);
+      assert.deepEqual([mod.projectLayout, cards().length, rows().length], ["list", 0, 2]);
+      assert.deepEqual([mod.projectView().selId, names()], [sel, before]);
+      findId(mod.render(cx), "m-layout-cards").ops.on_click({}, cx);
+      assert.deepEqual([mod.projectLayout, cards().length], ["cards", 2]);
+      for (const layout of ["cards", "list"]) {
+        mod.setProjectLayout(layout, cx);
+        const seen = [{ kind: "all" }, { kind: "spec" }, { kind: "all", tag: "perf" }, { tag: null, q: "sync" }, { q: "", pinned: true }].map((ui) => { mod.setProjectUI(ui, cx); return [names(), layout === "cards" ? cards().length : rows().length]; });
+        assert.deepEqual(seen, [[["Doc 3", "Doc 2", "Doc 1"], 3], [["Doc 3", "Doc 2"], 2], [["Doc 2"], 1], [["Doc 3"], 1], [[], 0]], layout);
+        mod.setProjectUI({ pinned: false }, cx);
+      }
+      mod.setScope("session", cx);
+      assert.equal(mod.key("v", cx), false, "v is the Project scope's own");
+    });
+  });
+
+  await check("cards take the same keys as the list, and the scroll follows the card's row", async () => {
+    const many = Array.from({ length: 60 }, (_, i) => rec(0, { id: `art_${String(i).padStart(8, "0")}`, title: `Doc ${i}`, path: null, url: `https://example.com/${i}`, source: "url", previewMode: "link", updatedAt: "2026-12-01T00:00:00Z" }));
+    await projectView({ app: indexText(...many) }, async ({ mod, cx }) => {
+      mod.cacheArtifacts = () => {};
+      const scrolled = [], cards = () => allIds(mod.render(cx)).filter((id) => /^m-card-app\|art_\d+$/.test(id));
+      mod.projectScroll = { scroll_to_item: (i) => scrolled.push(i) };
+      assert.equal(cards().length, 24, "a window of cards, not all of them");
+      for (const k of ["j", "l", "down", "k"]) assert.equal(mod.key(k, cx), true);
+      assert.equal(mod.projectView().cur.name, "Doc 2");
+      assert.equal(scrolled.at(-1), 1, "two across: the third card is on the second row");
+      mod.key("G", cx);
+      assert.equal(scrolled.at(-1), 29);
+      assert.ok(cards().includes(`m-card-${mod.projectView().selId}`), "the last card is drawn");
+      mod.key("v", cx);
+      assert.equal(scrolled.at(-1), 59, "in the list its row is its item");
+      const did = [];
+      Object.assign(mod, { openPreview: () => did.push("open"), openPlannotator: () => did.push("annotate"), togglePin: () => did.push("pin"), removeArtifact: () => did.push("remove") });
+      for (const layout of ["cards", "list"]) {
+        mod.setProjectLayout(layout, cx);
+        for (const k of ["enter", "a", "p", "x"]) assert.equal(mod.key(k, cx), true, `${k} in ${layout}`);
+      }
+      assert.deepEqual(did, ["open", "annotate", "pin", "remove", "open", "annotate", "pin", "remove"]);
+    });
+  });
+
+  await check("each kind of artifact gets its own card picture, from this Mac, and a rewritten file is read again", async () => {
+    await projectView({ app: null }, async ({ mod, cx, tasks, launched, write, homeDir, reload }) => {
+      const at = (f) => path.join(homeDir, f);
+      const put = (f, body) => { fs.mkdirSync(path.dirname(at(f)), { recursive: true }); fs.writeFileSync(at(f), body); return at(f); };
+      write("app", indexText(
+        rec(1, { path: put("plan.md", "# Plan\n\n**Bold** step") }),
+        rec(2, { path: path.dirname(put("studio/index.html", "<title>S</title>")), kind: "studio", source: "bundle", previewMode: "browser" }),
+        rec(3, { path: put("shot.png", "png"), kind: "media", previewMode: "image" }),
+        rec(4, { path: put("logo.svg", "<svg/>"), kind: "media", previewMode: "image" }),
+        rec(5, { path: put("ttl.patch", "--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-one\n+two\n"), kind: "diff", previewMode: "text" }),
+        rec(6, { path: null, url: "https://example.com/guide", source: "url", kind: "link", previewMode: "link" }),
+        rec(7, { path: put("manual.pdf", "%PDF"), kind: "other", previewMode: "binary" }),
+        rec(8, { path: at("gone.html"), previewMode: "browser" })));
+      mod.state = { terminal: "jetson-nano/t9", machine: "jetson-nano" };
+      const made = [];
+      mod.generatePageShot = async (p) => { made.push(["page", p]); return "cache/page.png"; };
+      mod.generateLinkShot = async (u) => { made.push(["link", u]); return "cache/link.png"; };
+      mod.generateImageCover = async (p, on) => { made.push(["image", p, on]); return "cache/image.png"; };
+      mod.stageSvg = async (p) => { made.push(["svg", p]); return "cache/logo.svg"; };
+      mod.generateQuickLook = async (p, _size, _fill, on) => { made.push(["quicklook", p, on]); return "cache/pdf.png"; };
+      await reload();
+      mod.render(cx);
+      await settle(tasks);
+      assert.deepEqual(made.sort(), [["image", at("shot.png"), null], ["link", "https://example.com/guide"], ["page", at("studio/index.html")], ["quicklook", at("manual.pdf"), null], ["svg", at("logo.svg")]]);
+      assert.ok(!launched.some((c) => c.args.includes("--on")), "nothing is asked of the linked machine");
+      const words = texts(mod.render(cx));
+      for (const w of ["+two", "Diff", "Missing file", "gone.html"]) assert.ok(words.includes(w), `${w} in ${JSON.stringify(words)}`);
+      const face = (n) => mod.excerpts.get(mod.thumbKey(mod.projectView().rows.find((r) => r.name === `Doc ${n}`)));
+      assert.deepEqual(plain(face(1)), { kind: "markdown", source: "# Plan\n\n**Bold** step" });
+      put("plan.md", "# Second plan");
+      mod.index = { ...mod.index, checkedAt: 0 };
+      await reload();
+      mod.render(cx);
+      await settle(tasks);
+      assert.equal(face(1).source, "# Second plan");
+      assert.equal(made.length, 5, "what didn't change is kept");
+    });
+  });
+
+  await check("without a Chrome a saved page falls back to QuickLook", async () => {
+    const { mod } = make();
+    const asked = [];
+    mod.generateLinkShot = async (u) => { asked.push(u); return null; };
+    mod.generateQuickLook = async (p, ...rest) => { asked.push([p, ...rest]); return "cache/ql.png"; };
+    assert.equal(await mod.generatePageShot("/w/a b.html"), "cache/ql.png");
+    assert.deepEqual(asked, ["file:///w/a%20b.html", ["/w/a b.html", 960, true, null]]);
+  });
+
+  await check("a card shows its pin, summary, tags and board card; its corner acts; a missing file's card opens nothing but can be removed", async () => {
+    await projectView({ app: indexText(rec(1, { path: null, url: "https://example.com/a", source: "url", previewMode: "link", pinned: true, summary: "What it says", tags: ["ui", "perf"], cardId: "crd_01ABCDEFGHIJ" }), rec(2)) }, async ({ mod, cx }) => {
+      mod.cacheArtifacts = () => {};
+      const [one, gone] = mod.projectView().rows, card = (r) => mod.projectCard(r, mod.projectView(), T);
+      const words = texts(card(one));
+      for (const w of ["Doc 1", "Report", "What it says", "#ui  #perf", "crd…EFGHIJ", one.age]) assert.ok(words.includes(w), `${w} in ${JSON.stringify(words)}`);
+      assert.match(card(one).ops.accessibility_label, /pinned/);
+      const did = [];
+      Object.assign(mod, { openPreview: (r) => did.push(["open", r.id]), openPlannotator: (r) => did.push(["annotate", r.id]), togglePin: (r) => did.push(["pin", r.id]) });
+      assert.equal(findId(card(one), `m-card-p-${one.id}`), null, "no corner until it is pointed at");
+      card(one).ops.on_hover(true, cx);
+      for (const k of ["a", "p"]) findId(card(one), `m-card-${k}-${one.id}`).ops.on_click({}, cx);
+      card(one).ops.on_click({}, cx);
+      assert.deepEqual(did.splice(0), [["annotate", one.id], ["pin", one.id], ["open", one.id]]);
+      card(gone).ops.on_hover(true, cx);
+      assert.equal(findId(card(gone), `m-card-a-${gone.id}`), null);
+      card(gone).ops.on_click({}, cx);
+      assert.deepEqual(did, []);
+      assert.equal(mod.projectView().selId, gone.id, "it is only selected");
+      findId(card(gone), `m-card-x-${gone.id}`).ops.on_click({}, cx);
+      assert.equal(mod.armed, gone.id);
+      assert.ok(texts(card(gone)).includes("Remove?"));
     });
   });
 

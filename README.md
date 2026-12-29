@@ -19,7 +19,7 @@ In Herdr the panel is called **Artifacts**. The repository, the mod id and its c
 
 ## Project and Session
 
-- **Project** (the default, `0`) lists the artifacts saved to the focused terminal's project. They stay when sessions end. With no project in focus it lists every project's. Filter by kind, tag, **Pinned** or search, then open, annotate, pin or remove. Remove takes the entry off the list and never deletes the file.
+- **Project** (the default, `0`) lists the artifacts saved to the focused terminal's project. They stay when sessions end. **Cards** (the default) preview each one: a page's screenshot, a picture, or the first lines of Markdown, code or a diff. **List** (`v`) fits more on screen. With no project in focus it lists every project's. Filter by kind, tag, **Pinned** or search, then open, annotate, pin or remove. Remove takes the entry off the list and never deletes the file.
 - **Session** (`1`, `2`, `3`) shows what the focused agent touched or mentioned, as **Cards**, **Turns** or **Files**. Press `s` or the bookmark to save an item to the project.
 
 The list comes from `~/.projects/<slug>/artifacts/index.json` (schema version 1). Every change goes through the `nexus artifact` command, so saving, pinning and removing need a `nexus` that has it. Items from a linked machine can't be saved.
@@ -114,6 +114,7 @@ That list is the default when the key is missing. An empty list turns it off.
 | `]` / `[` | Jump to next or previous top-level group |
 | `h`, `Left` / `l`, `Right` | Fold or unfold a group or step through nested folders |
 | `0` | Show the **Project** scope |
+| `v` | In Project, switch between **Cards** and **List** |
 | `1` / `2` / `3` | Show the Session scope's **Cards**, **Turns** or **Files** view (`t` / `f` aliases in the Session scope) |
 | `s` | Save the selected session item to the project (in a preview of a page or Markdown file, `s` shows its source) |
 | `p` / `x` | In Project, pin or unpin, or remove from the list (press `x` twice) |

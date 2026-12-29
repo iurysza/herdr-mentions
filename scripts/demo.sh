@@ -30,17 +30,31 @@ up() {
   chmod +x "$H/.local/bin/nexus"
   if command -v herdr-ctl >/dev/null 2>&1; then ln -s "$(realpath "$(command -v herdr-ctl)")" "$H/.local/bin/herdr-ctl"; fi
 
+  # Card pictures of pages use Playwright's headless Chrome when there is one; the system's takes many seconds a page.
+  if [ -d "$HOME/Library/Caches/ms-playwright" ]; then mkdir -p "$H/Library/Caches"; ln -sfn "$HOME/Library/Caches/ms-playwright" "$H/Library/Caches/ms-playwright"; fi
+
   [ -f "$P/project.json" ] || jq -n --arg r "$H/code/beacon-app" '{ schemaVersion: 1, slug: "beacon-app", name: "Beacon Mobile", folders: [{ path: $r, role: "primary", git: true }] }' > "$P/project.json"
   mkdir -p "$P/artifacts/studio"
-  printf '<!doctype html><title>Onboarding studio</title><body style="font:16px system-ui;padding:40px"><h1>Onboarding studio</h1><p>Three directions for the first run.</p>' > "$P/artifacts/studio/index.html"
+  # The page draws its own cards, as real studios do: a renderer that runs no scripts would leave them out.
+  cat > "$P/artifacts/studio/index.html" <<'HTML'
+<!doctype html><title>Onboarding studio</title>
+<style>body{margin:0;font:18px system-ui;background:#f4efe6;color:#1d2a26;padding:44px 52px}h1{font-size:46px;margin:0 0 8px}main{display:flex;gap:24px;margin-top:34px}section{flex:1;height:360px;border-radius:22px;padding:24px;color:#fff;font-size:26px;font-weight:600}</style>
+<h1>Onboarding studio</h1><p>Three directions for the first run.</p><main></main>
+<script>for (const [n, c] of [["Guided", "#1f6f5c"], ["Playful", "#d9643a"], ["Quiet", "#34435e"]]) document.querySelector("main").insertAdjacentHTML("beforeend", `<section style="background:${c}">${n}</section>`);</script>
+HTML
+  cat > "$P/artifacts/flow.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><rect width="1280" height="800" fill="#14213d"/><circle cx="330" cy="400" r="150" fill="#fca311"/><circle cx="950" cy="400" r="150" fill="#2a9d8f"/><path d="M500 400h260m-60-50 60 50-60 50" stroke="#fff" stroke-width="22" fill="none"/></svg>
+SVG
+  sips -s format png "$P/artifacts/flow.svg" --out "$P/artifacts/flow.png" >/dev/null 2>&1 || qlmanage -t -s 1280 -o "$P/artifacts" "$P/artifacts/flow.svg" >/dev/null 2>&1 && [ -f "$P/artifacts/flow.png" ] || mv "$P/artifacts/flow.svg.png" "$P/artifacts/flow.png"
   printf 'diff --git a/src/cache.js b/src/cache.js\n--- a/src/cache.js\n+++ b/src/cache.js\n@@ -1 +1 @@\n-export const CACHE_TTL_MS = 300000;\n+export const CACHE_TTL_MS = 30000;\n' > "$P/artifacts/cache-ttl.patch"
-  printf '# Sync queue contract\n\nEvery event replays once, by its UUID.\n' > "$P/artifacts/sync-queue-spec.md"
+  printf '# Sync queue contract\n\nEvery event **replays once**, in order, by its `UUID`.\n\n## Rules\n\n- The queue survives a restart\n- A retry waits twice as long each time\n' > "$P/artifacts/sync-queue-spec.md"
   printf 'old\n' > "$P/artifacts/old-notes.md"
   add() { run nexus artifact add beacon-app "$@" >/dev/null; }
   add "$P/artifacts/old-notes.md" --title "Kickoff notes" --tag planning
   add "https://example.com/docs/offline-sync" --title "Offline sync guide" --tag sync --tag reference
   add "$P/artifacts/cache-ttl.patch" --title "Cache TTL fix" --tag auth --card crd_01DEMOAUTHTTL
   add "$P/artifacts/studio" --title "Onboarding studio" --tag design --summary "Three directions for the first run."
+  add "$P/artifacts/flow.png" --title "Sync flow diagram" --tag sync
   add "$P/artifacts/reports/perf-audit.md" --title "Cold start performance audit" --tag perf --card crd_01DEMOMETRIC
   add "$P/artifacts/sync-queue-spec.md" --title "Sync queue contract" --tag sync --tag architecture --pin --card crd_01DEMOSYNCQQ --summary "What the offline queue promises: every event replays once, in order, by its UUID."
   rm "$P/artifacts/old-notes.md"

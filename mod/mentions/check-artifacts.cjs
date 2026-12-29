@@ -5,7 +5,7 @@ const path = require("node:path");
 
 const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8").replace(/^import [^;]*;\r?\n/gm, "").replace(/^export (function|const) /gm, "$1 ");
 const m = new Function(`${strip("model.js")}\n${strip("artifact-index.js")}
-return { parseArtifactIndex, sortArtifacts, mergeIndexes, splitFiles, parseCatalog, detectProject, buildProjectRows, artifactRow, canSaveRow, saveTitle, targetKey, savedKeys, addArgs, pinArgs, removeArgs, nexusError, ARTIFACT_KINDS, freshProjectUI, canAnnotateInPlannotator };`)();
+return { parseArtifactIndex, sortArtifacts, mergeIndexes, splitFiles, parseCatalog, detectProject, buildProjectRows, artifactRow, canSaveRow, saveTitle, targetKey, savedKeys, addArgs, pinArgs, removeArgs, nexusError, ARTIFACT_KINDS, PROJECT_LAYOUTS, freshProjectUI, textFace, markdownExcerpt, diffLines, fileTypeLabel, canAnnotateInPlannotator };`)();
 let passed = 0;
 const check = (name, fn) => { fn(); passed++; console.log("ok  " + name); };
 
@@ -34,6 +34,19 @@ check("a v1 index parses, with every kind and preview mode", () => {
   const link = m.artifactRow(parse(rec(1, { path: null, url: "https://example.com/a", source: "url", previewMode: "link" })).artifacts[0], 0);
   assert.deepEqual([link.isUrl, link.previewKind], [true, "url"]);
   assert.equal(m.artifactRow(parse(rec(1, { path: "/w/studio", source: "bundle", previewMode: "browser" })).artifacts[0], 0).path, "/w/studio/index.html");
+});
+
+check("card text: a patch reads as a diff without git's headers; Markdown keeps its marks, loses front matter and closes a cut fence", () => {
+  assert.equal(m.PROJECT_LAYOUTS[0].key, "cards", "Cards is the default");
+  const patch = "diff --git a/src/a.js b/src/a.js\nindex 1..2 100644\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-old\n+new\n--- not a file\ndiff --git a/b.js b/b.js\ndeleted file mode 100644\n--- a/b.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone";
+  assert.deepEqual(m.diffLines(patch, 20), ["+++ src/a.js", "@@ -1 +1 @@", "-old", "+new", "--- not a file", "--- b.js", "@@ -1 +0,0 @@", "-gone"]);
+  assert.deepEqual(m.textFace("/w/a.patch", patch).lang, "Diff");
+  assert.equal(m.fileTypeLabel({ path: "/w/a.diff" }), "Diff");
+  assert.equal(m.markdownExcerpt("---\ntitle: T\n---\n# Plan\n\n**Bold** ![x](y.png)\n"), "# Plan\n\n**Bold**");
+  assert.equal(m.markdownExcerpt("---\ntitle: Only\ndescription: About it\n---\n"), "# Only\n\nAbout it");
+  assert.equal(m.markdownExcerpt("# A\n```js\none\ntwo\nthree\n```\n", 14), "# A\n```js\none\n```");
+  assert.doesNotThrow(() => encodeURIComponent(m.markdownExcerpt("x".repeat(9) + "\u{1F451}", 10)));
+  assert.equal(m.markdownExcerpt(""), "");
 });
 
 check("a missing, empty, corrupt or newer index never throws", () => {

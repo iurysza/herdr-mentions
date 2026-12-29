@@ -27,6 +27,7 @@ flowchart TB
 
 `mod/mentions/artifact-index.js` holds the pure logic: parsing the v1 index, sorting, filters, project detection and the `nexus` arguments. `main.js` reads the index every 4 seconds and after each change, and checks on disk which files still exist. It never writes the index: pin, remove and save run `nexus artifact`.
 
+- **Cards and List**: two drawings of the same filtered rows. Cards use the Session cards' picture and text pipeline (`cacheArtifacts`), only for the cards built so far. Saved pages are shot by `browserd.mjs --shot`, because QuickLook runs no scripts; QuickLook is the fallback without a Chrome. Pictures and text are kept by path and `mtime-size`, so a rewritten file is read again within 30 seconds.
 - **Which project**: the focused terminal's `project` label, then its space, then the deepest project folder that holds its working folder. None, or a linked machine's terminal, shows every project on this Mac.
 - **Saved files are local**: `machineOf()` returns null for an artifact, so it opens from this Mac even while the focused agent is remote. Its notes to that agent still carry only the file's name.
 - **Failures**: a missing index is an empty state, an unreadable one is named, and one bad record is dropped alone.
