@@ -259,5 +259,5 @@ export function buildCalendar(rows, cal, { now = Date.now(), projectName = (s) =
       if (opened[gid]) for (const x of g.items) entries.push(item(x, gid, 2, sourceCrumbs(x.row.artifact).length ? sourceCrumbs(x.row.artifact) : [x.row.artifact.url ?? baseName(x.row.artifact.path)]));
     }
   }
-  return { month, pick: cal.pick, title: periodTitle({ month, pick: cal.pick }), weeks, entries, opened, undated, latest, count: inView.size };
+  return { month, pick: cal.pick, title: periodTitle({ month, pick: cal.pick }), weeks, entries, opened, undated, latest, inView, count: inView.size };
 }

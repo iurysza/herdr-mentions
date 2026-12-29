@@ -1454,6 +1454,122 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
     });
   });
 
+  await check("Calendar split: resize, fold, select, filter, empty, missing and Back", async () => {
+    const day = { createdAt: "2026-12-09", updatedAt: "2026-12-09" };
+    await projectView({ app: indexText(rec(1, { ...day, title: "Solo", path: __filename }), rec(2, { ...day, title: "Lost", kind: "spec" }),
+      rec(3, { ...day, title: "Scout 01 a" }), rec(4, { ...day, title: "Scout 02 b" })) }, async ({ mod, cx, tasks }) => {
+      const timers = [];
+      cx.timer.after = (ms, fn) => timers.push({ ms, fn });
+      const draw = () => {
+        mod.render(cx);
+        timers.splice(0).forEach(({ fn }) => fn(cx));
+        return mod.render(cx);
+      };
+      const resize = (width) => mod.render(cx).ops.on_size_change({ width }, cx);
+      const press = (id) => findId(mod.render(cx), id).ops.on_click({}, cx);
+      mod.setProjectLayout("calendar", cx); mod.setCalendar({ month: "2026-12", pick: "2026-12-09" }, cx);
+      resize(899);
+      assert.equal(mod.previewItem, null);
+      resize(900);
+      const tree = draw();
+      assert.equal(findId(tree, "m-cal-rail").ops.w, 392);
+      assert.ok(findId(tree, "m-cal-detail"));
+      assert.ok(!findId(tree, "m-preview-back"));
+      const first = mod.calendarView().cal.entries.find((e) => e.row);
+      assert.equal(mod.previewItem.id, first.row.id);
+      assert.equal(findId(tree, `m-cal-${first.id}`).ops.aria_selected, true);
+      const bundle = mod.calendarView().cal.entries.find((e) => e.type === "bundle");
+      const initial = mod.previewSeq;
+      press(`m-cal-${bundle.id}`);
+      draw();
+      assert.equal(mod.previewSeq, initial);
+      const child = mod.calendarView().cal.entries.find((e) => e.parentId === bundle.id);
+      press(`m-cal-${child.id}`);
+      assert.equal(mod.previewItem.id, child.row.id);
+      press(`m-cal-${bundle.id}`);
+      draw();
+      assert.equal(mod.previewItem.id, child.row.id, "closing its own bundle leaves the preview up");
+      mod.setProjectUI({ kind: "spec" }, cx);
+      const missing = draw();
+      assert.equal(mod.previewItem.name, "Lost");
+      assert.ok(mod.previewState.error.includes("no longer on disk"));
+      assert.ok(!findId(missing, "m-p-ext"));
+      press("m-p-remove");
+      assert.equal(mod.armed, mod.previewItem.id);
+      mod.setProjectUI({ q: "nothing" }, cx);
+      assert.ok(texts(draw()).includes("No artifact to preview"));
+      assert.equal(mod.previewItem, null);
+      mod.setProjectUI({ kind: "all", q: "Solo" }, cx);
+      draw();
+      await settle(tasks);
+      assert.ok(findId(draw(), "m-preview-md"));
+      resize(899);
+      assert.equal(mod.previewItem, null);
+      assert.equal(mod.cal.pick, "2026-12-09");
+      press(`m-cal-${mod.calendarView().entry.id}`);
+      assert.ok(findId(mod.render(cx), "m-preview-back"));
+      resize(900);
+      assert.ok(!findId(draw(), "m-preview-back"));
+      mod.key("v", cx);
+      assert.equal(mod.previewItem, null);
+      assert.equal(mod.projectLayout, "cards");
+    });
+  });
+
+  await check("Calendar split: a bundle-only day opens its first group, an empty day clears it", async () => {
+    const day = { createdAt: "2026-12-09", updatedAt: "2026-12-09", cardId: "crd_together" };
+    await projectView({ app: indexText(rec(1, day), rec(2, day)) }, async ({ mod, cx }) => {
+      const timers = [];
+      cx.timer.after = (_ms, fn) => timers.push(fn);
+      mod.panelWidth = 900;
+      mod.setProjectLayout("calendar", cx);
+      const pick = (pick) => {
+        mod.setCalendar({ month: "2026-12", pick }, cx);
+        mod.render(cx);
+        timers.splice(0).forEach((fn) => fn(cx));
+      };
+      pick("2026-12-09");
+      assert.equal(mod.previewItem.id, mod.calendarView().cal.entries.find((e) => e.row).row.id);
+      const seq = mod.previewSeq;
+      pick("2026-W50");
+      assert.equal(mod.previewSeq, seq);
+      pick("2026-12-10");
+      assert.equal(mod.previewItem, null);
+    });
+  });
+
+  await check("Calendar split: the last web selection opens at measured size, external-only links wait for an explicit open", async () => {
+    const link = (n, title, site) => rec(n, { title, kind: "link", path: null, url: `https://${site}/docs`, createdAt: "2026-12-09", updatedAt: "2026-12-09" });
+    await projectView({ app: indexText(link(1, "One", "one.example"), link(2, "Two", "two.example"), link(3, "Sign in", "github.com")) }, async ({ mod, cx, tasks, launched }) => {
+      const timers = [], sent = [];
+      cx.timer.after = (ms, fn) => timers.push({ ms, fn });
+      const flush = async () => { timers.splice(0).forEach(({ fn }) => fn(cx)); await settle(tasks); };
+      mod.ensureBrowser = async () => true;
+      mod.browserSend = (m) => sent.push(m);
+      mod.panelWidth = 1400;
+      mod.setProjectLayout("calendar", cx); mod.setCalendar({ month: "2026-12", pick: "2026-12-09" }, cx);
+      mod.usingKeys = true;
+      mod.render(cx);
+      await flush();
+      assert.equal(mod.previewItem.name, "One");
+      mod.key("j", cx);
+      mod.key("k", cx);
+      mod.key("j", cx);
+      const page = mod.render(cx);
+      findId(page, "m-browser-view").ops.on_size_change({ width: 1008, height: 841 }, cx);
+      await flush();
+      assert.deepEqual(plain(sent.filter((m) => m.t === "open").map(({ url, size }) => [url, size])),
+        [["https://two.example/docs", { w: 1008, h: 841, physW: 1008, physH: 841 }]]);
+      assert.equal(mod.browserFocus.is_focused(), false);
+      mod.key("j", cx);
+      assert.ok(texts(mod.render(cx)).includes("This link opens in your browser"));
+      assert.equal(launched.some(({ command }) => command.endsWith("open")), false);
+      assert.equal(sent.at(-1).t, "pause");
+      mod.key("1", cx);
+      assert.equal(mod.previewItem, null);
+    });
+  });
+
   await check("Calendar: at every width the month is above the list and capped, with no details bar", async () => {
     await projectView({ app: indexText(rec(1, { createdAt: "2026-12-08T12:00:00Z" })) }, async ({ mod, cx }) => {
       mod.setProjectLayout("calendar", cx);

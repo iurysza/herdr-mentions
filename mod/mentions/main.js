@@ -650,7 +650,7 @@ const PROJECT_CARD_PAGE = 24;
 // How long Remove waits for its second press.
 const ARM_MS = 4000;
 // The Calendar's month never grows past this: a day stays about as wide as in a 420 px panel, however wide this one is.
-const CAL_MAX_W = 440;
+const CAL_MAX_W = 440, CAL_SPLIT_W = 900, CAL_RAIL_W = 392;
 // A line of the Calendar's list. Fixed, so a bundle opens to exactly the height its lines take.
 const CAL_ROW_H = 46;
 // The Calendar moves only to answer a click, never a key: keys repeat too fast for it. A bigger bundle than this just opens.
@@ -1708,9 +1708,13 @@ export default class Mentions extends View {
 
   inCalendar() { return this.inProject() && this.projectLayout === "calendar"; }
 
+  splitCalendar() { return this.inCalendar() && this.panelWidth >= CAL_SPLIT_W; }
+  projectWidth() { return this.splitCalendar() ? CAL_RAIL_W : this.panelWidth; }
+
   // Cards, List or Calendar: the filters and the selected artifact stay.
   setProjectLayout(layout, cx) {
     if (layout === this.projectLayout) return;
+    if (this.splitCalendar() && this.previewItem) this.closePreview(cx);
     this.projectLayout = layout;
     this.cal = { ...this.cal, sel: null }; // the artifact chosen in the other layout, not the last fold
     this.projectRows = this.projectPage();
@@ -1836,15 +1840,44 @@ export default class Mentions extends View {
 
   // The Project rows laid out by date. `entry` is the line the keyboard is on and `cur` its artifact, null on a fold.
   calendarView() {
-    const base = this.projectView(), cal = this.cal, today = dayOf(Date.now()), m = this.calendarMemo;
-    if (m && m.base === base && m.cal === cal && m.today === today) return m.v;
+    const base = this.projectView(), cal = this.cal, today = dayOf(Date.now()), m = this.calendarMemo, split = this.splitCalendar();
+    if (m && m.split === split && m.base === base && m.cal === cal && m.today === today) return m.v;
     const c = buildCalendar(base.rows, cal, { projectName: (slug) => this.projectName(slug), cardName: shortCard, unfold: Boolean(this.pui.q.trim()) });
     // A preview may have stepped on to another artifact since the line was chosen: the artifact wins.
     const at = c.entries.find((e) => e.id === cal.sel && (e.isHeader || e.row.id === base.selId));
-    const entry = at ?? c.entries.find((e) => e.row?.id === base.selId) ?? c.entries.find((e) => e.type !== "section") ?? c.entries[0] ?? null;
-    const v = { ...base, cal: c, entry, cur: entry?.row ?? null, selId: entry?.id ?? null };
-    this.calendarMemo = { base, cal, today, v };
+    const selected = c.entries.find((e) => e.row && e.row.id === this.pui.sel);
+    // The cursor may rest on a fold while the page stays open, even inside that fold.
+    const detail = selected?.row ?? (c.inView.has(this.pui.sel) ? base.cur : c.entries.find((e) => e.row)?.row);
+    const preferred = split ? detail : base.cur;
+    const entry = at ?? (preferred && c.entries.find((e) => e.row === preferred)) ?? c.entries.find((e) => e.type !== "section") ?? c.entries[0] ?? null;
+    const active = entry?.row && entry.row === detail ? entry : selected;
+    const v = { ...base, cal: c, entry, detail, active, cur: entry?.row ?? null, selId: entry?.id ?? null };
+    this.calendarMemo = { base, cal, today, split, v };
     return v;
+  }
+
+  // Reconcile on render so disk refreshes and removals follow the same rules as filters and clicks.
+  syncDetail(v, cx) {
+    const old = this.previewItem, r = v.detail;
+    // On a day made up entirely of bundles, reveal the first one unless the user closed it.
+    const first = !r && v.cal.entries.find((e) => e.type === "bundle" && this.cal.open[e.id] === undefined);
+    if (!r && !old && !first) return;
+    if (r && old?.id === r.id && (this.previewState?.kind === "plannotator" ||
+      (old.gone === r.gone && old.path === r.path && old.url === r.url && old.artifact.stamp === r.artifact.stamp &&
+       old.previewKind === r.previewKind && Boolean(this.previewState?.external) === this.isExternal(r)))) return;
+    // GPUI forbids notify during render. Recheck the selection when the task runs.
+    if (this.detailQueued) return;
+    this.detailQueued = true;
+    cx.timer.after(0, (cx) => {
+      this.detailQueued = false;
+      if (this.closed || !this.splitCalendar() || this.previewItem !== old) return;
+      if (first && this.calendarView() === v) {
+        this.cal = { ...this.cal, open: { ...this.cal.open, [first.id]: true } };
+      }
+      const next = this.calendarView().detail;
+      if (next) this.openPreview(next, cx);
+      else this.closePreview(cx, false);
+    });
   }
 
   // Herdr eases only later changes to an element: draw the first frame as it starts, then let it go.
@@ -1882,7 +1915,10 @@ export default class Mentions extends View {
   pickEntry(e, cx, reveal = false) {
     if (!e) return;
     this.cal = { ...this.cal, sel: e.id };
-    if (e.row) this.choose(e.row);
+    if (e.row) {
+      if (this.splitCalendar() && this.previewItem?.id !== e.row.id) this.openPreview(e.row, cx);
+      else this.choose(e.row);
+    }
     this.revealEntry(e.id, reveal);
     cx.notify();
   }
@@ -1897,9 +1933,11 @@ export default class Mentions extends View {
   // A click on a line: a section or bundle folds, an artifact opens.
   pressEntry(e, cx) {
     if (e.isHeader) { this.foldEntry(e, cx); return; }
-    this.hoverCard = null; // the preview takes the panel, and the pointer never leaves the line
     this.pickEntry(e, cx);
-    if (!e.row.gone) this.openPreview(e.row, cx);
+    if (!this.splitCalendar()) {
+      this.hoverCard = null; // the pointer never leaves the line when the preview takes the panel
+      if (!e.row.gone) this.openPreview(e.row, cx);
+    }
   }
 
   calendarKey(key, cx) {
@@ -1911,6 +1949,14 @@ export default class Mentions extends View {
       if (move.toggle) this.foldEntry(e, cx);
       else this.pickEntry(e, cx, true);
       return true;
+    }
+    if (this.splitCalendar() && this.previewItem) {
+      if (key === "[" || key === "]") return this.stepPreview(key === "[" ? -1 : 1, cx);
+      if (key === "s") { this.togglePreviewSource(cx); return true; }
+      if (key === "enter" && v.cur && !this.isExternal(v.cur)) {
+        if (this.previewState?.mode === "preview" && ["html", "url", "plannotator"].includes(this.previewState.kind)) this.browserFocus.focus();
+        return true;
+      }
     }
     if (!v.entry?.isHeader) return this.act(key, v.cur, cx);
     if (key !== "enter" && key !== "space") return false;
@@ -2248,6 +2294,7 @@ export default class Mentions extends View {
   }
 
   browserOpen(url, cx) {
+    const request = this.browserRequest = { start: null, sent: false };
     this.bFrames = [];
     this.bIncoming = null;
     this.bDialog = null;
@@ -2255,17 +2302,30 @@ export default class Mentions extends View {
     this.bLoading = true;
     this.bNav = { url, title: "", canBack: false, canForward: false };
     cx.notify();
-    cx.spawn(async (cx) => {
+    const start = (cx) => cx.spawn(async (cx) => {
+      if (this.closed || this.browserRequest !== request) return;
       const ok = await this.ensureBrowser(cx);
-      if (!ok || this.closed || !this.previewItem) return;
+      if (!ok || this.closed || this.browserRequest !== request) return;
       const size = {
         w: this.bCssSize.w,
         h: this.bCssSize.h,
         physW: Math.round(this.bRawSize.width || this.bCssSize.w),
         physH: Math.round(this.bRawSize.height || this.bCssSize.h),
       };
+      request.sent = true;
       this.browserSend({ t: "open", url, size, zoom: this.bZoom, scheme: themeScheme(theme()) });
     });
+    if (!this.splitCalendar()) { start(cx); return; }
+    // First mount waits for the viewport, not a guessed panel size. An unchanged viewport
+    // (e.g. retry) may not issue another size event, so reuse its measurement after a beat.
+    const keys = this.usingKeys;
+    request.start = (cx) => {
+      if (!request.start || this.browserRequest !== request) return;
+      request.start = null;
+      if (keys) cx.timer.after(100, start);
+      else start(cx);
+    };
+    cx.timer.after(100, (cx) => request.start?.(cx));
   }
 
   setBrowserZoom(next, cx) {
@@ -2283,12 +2343,14 @@ export default class Mentions extends View {
   }
 
   browserPause() {
+    const pending = this.browserRequest && !this.browserRequest.sent;
+    this.browserRequest = null;
     this.bPendingMove = null;
     this.bPendingWheel = null;
     this.bButtons = 0;
     this.bDialog = null;
     this.bLoading = false;
-    this.browserSend({ t: "pause" });
+    if (!pending) this.browserSend({ t: "pause" });
   }
 
   // ---- native macOS audio player client (audiod.mjs) ----
@@ -2552,7 +2614,8 @@ export default class Mentions extends View {
   browserKey(e, cx) {
     if (e.key === "escape") {
       if (this.bDialog) { this.answerBrowserDialog(false); cx.notify(); return true; }
-      this.closePreview(cx);
+      if (this.splitCalendar() && this.previewState?.kind !== "plannotator") this.listFocus.focus();
+      else this.closePreview(cx);
       return true;
     }
     if (this.bDialog) return true;
@@ -2591,7 +2654,8 @@ export default class Mentions extends View {
 
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
-    if (this.isExternal(r)) { this.openExternally(r.url); return; }
+    const split = this.splitCalendar(), external = this.isExternal(r);
+    if (external && !split) { this.openExternally(r.url); return; }
     this.bPausedForHide = false;
     this.choose(r);
     const seq = ++this.previewSeq;
@@ -2601,7 +2665,14 @@ export default class Mentions extends View {
     this.previewItem = r;
     const liveWeb = kind === "html" || kind === "url";
     this.previewState = { loading: !liveWeb, kind, mode: "preview", text: null, editor: null, error: null, qlLarge: this.thumbOf(r), audio: null };
-    if (liveWeb) this.browserFocus?.focus();
+    if (split) {
+      if (this.browserRequest) this.browserPause();
+      if (external || r.gone) {
+        this.previewState = { kind: "unavailable", loading: false, external, error: external ? null : "This file is no longer on disk." };
+        cx.notify();
+        return;
+      }
+    } else if (liveWeb) this.browserFocus?.focus();
     else { this.browserPause(); this.activeFocus()?.focus(); }
     cx.notify();
     if (liveWeb) {
@@ -2692,6 +2763,7 @@ export default class Mentions extends View {
     this.previewItem = r;
     const plannotator = { id: null, pid: null, url: null, stateFile: null, terminal, agentTitle, detached: false, stopped: false };
     this.previewState = { loading: true, kind: "plannotator", mode: "preview", plannotator, text: null, editor: null, error: null };
+    if (this.splitCalendar() && this.browserRequest) this.browserPause();
     this.browserFocus?.focus();
     cx.notify();
 
@@ -2779,7 +2851,7 @@ export default class Mentions extends View {
     cx.timer.after(600, () => tick());
   }
 
-  closePreview(cx) {
+  closePreview(cx, focus = true) {
     ++this.previewSeq;
     this.bPausedForHide = false;
     this.browserPause();
@@ -2790,7 +2862,7 @@ export default class Mentions extends View {
       this.browser.closePreview(cx);
       return;
     }
-    this.activeFocus()?.focus();
+    if (focus) this.activeFocus()?.focus();
     cx.notify();
   }
 
@@ -2826,6 +2898,7 @@ export default class Mentions extends View {
     const target = delta < 0 ? nav?.prev : nav?.next;
     if (!target) return false;
     if (this.inFiles() && this.browser?.isPreviewOpen()) this.browser.openPreview(target.id, cx);
+    else if (this.splitCalendar()) this.pickEntry(this.calendarView().cal.entries.find((e) => e.row?.id === target.id), cx, true);
     else this.openPreview(target, cx);
     return true;
   }
@@ -2863,7 +2936,7 @@ export default class Mentions extends View {
     if (this.inFiles() && this.browser && this.browser.roots.length > 0) {
       return this.browser.key(key, cx);
     }
-    if (this.previewItem) {
+    if (this.previewItem && !this.splitCalendar()) {
       if (key === "escape" || key === "backspace" || key === "Backspace") { this.closePreview(cx); return true; }
       if (key === "[") { this.stepPreview(-1, cx); return true; }
       if (key === "]") { this.stepPreview(1, cx); return true; }
@@ -3012,7 +3085,7 @@ export default class Mentions extends View {
         (cx) => { input.set_value(""); this.setProjectUI({ q: "" }, cx); this.listFocus.focus(); })))
       .when(!ui.q && !this.filterFocused, (el) => el.child(div().id("m-project-key").flex_none().cursor_pointer()
         .on_click(() => input.focus()).child(keycap("/", t))));
-    const roomy = this.panelWidth >= 480;
+    const roomy = this.projectWidth() >= 480;
     const toggle = (id, icon, name, tip, on, act) => button(t, id, { icon: `${MOD}/icons/${icon}.svg`, text: roomy ? name : undefined, on, size: "compact", label: tip, act }).tooltip(tip);
     return h_flex().items_center().gap(4).min_w(0)
       .child(segmented(t, "m-layouts", {
@@ -3361,7 +3434,7 @@ export default class Mentions extends View {
     const dim = (el) => el.flex_none().text_size(TEXT.label).text_color(t.dim);
     return h_flex().id("m-cal-period").flex_none().h(ROW.lg).px(14).gap(8).items_center().min_w(0)
       .child(label(c.title).text_size(TEXT.body).font_semibold().text_color(t.foreground))
-      .when(c.count > 0 && this.panelWidth >= 420, (el) => el.child(dim(div()).child(`\u00b7 ${c.count} ${c.count === 1 ? "artifact" : "artifacts"}`)))
+      .when(c.count > 0 && this.projectWidth() >= 420, (el) => el.child(dim(div()).child(`\u00b7 ${c.count} ${c.count === 1 ? "artifact" : "artifacts"}`)))
       .child(div().flex_1().min_w(0))
       .when(c.undated > 0, (el) => el.child(dim(div().id("m-cal-undated")).child(`${c.undated} undated`)
         .tooltip("No valid created or modified date in the index, so not on the calendar. Cards and List show them.")))
@@ -3399,7 +3472,7 @@ export default class Mentions extends View {
   calendarEntry(e, v, t) {
     const ringed = v.selId === e.id && this.usingKeys && this.listFocus?.is_focused();
     // The line the keys would start from is lit only once they are used, or it was picked.
-    const selected = v.selId === e.id && (ringed || this.cal.sel === e.id || (Boolean(e.row) && this.pui.sel === e.row.id));
+    const selected = this.splitCalendar() ? v.active?.id === e.id : v.selId === e.id && (ringed || this.cal.sel === e.id || (Boolean(e.row) && this.pui.sel === e.row.id));
     const press = (_ev, cx) => { this.usingKeys = false; this.listFocus.focus(); this.pressEntry(e, cx); };
     if (e.type === "section") return sectionHead(t, `m-cal-${e.id}`, e.title, { px: 7, mark: h_flex().w(14).flex_none().justify_center().child(this.foldArrow(e, t)) }).rounded(RADIUS.md).border_1().border_color(ringed ? t.accent : "#00000000")
       .cursor_pointer().hover((s) => s.text_color(t.foreground)).role("button").accessibility_label(`${e.title}, ${e.count}, ${e.isClosed ? "closed" : "open"}`)
@@ -3409,7 +3482,7 @@ export default class Mentions extends View {
     const when = mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(e.when));
     return rowFill(t, selected, h_flex().id(`m-cal-${e.id}`).flex_none().h(CAL_ROW_H).w_full().min_w(0).items_start().gap(8).pl(7 + (e.depth - 1) * 22).pr(7).pt(5).rounded(RADIUS.md).border_1())
       .border_color(ringed ? t.accent : "#00000000").cursor_pointer().active((s) => s.bg(alpha(t.foreground, "1a")))
-      .role("button").accessibility_label([e.title, r?.kindLabel ?? e.kinds, internal ? "internal" : "", a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
+      .role("button").aria_selected(selected).accessibility_label([e.title, r?.kindLabel ?? e.kinds, internal ? "internal" : "", a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
       .on_click(press)
       .when(Boolean(r), (el) => el.on_hover((on, cx) => {
         const next = on ? e.id : this.hoverCard === e.id ? null : this.hoverCard;
@@ -3433,7 +3506,7 @@ export default class Mentions extends View {
 
   // One line at any width: what the keys do to a line first, then the rest where there's room.
   calendarHints(t) {
-    const w = this.panelWidth;
+    const w = this.projectWidth();
     return this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["a"], "annotate"], [["p"], "pin"], [["x"], "remove"],
       ...(w >= 480 ? [[["<", ">"], "month"]] : []), ...(w >= 720 ? [[["v"], "cards"], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]] : [])]).h(BADGE.sm.h).overflow_hidden();
   }
@@ -3831,7 +3904,7 @@ export default class Mentions extends View {
       .when(this.bCursor === "pointer", (el) => el.cursor_pointer())
       .when(this.bCursor === "text", (el) => el.cursor_text())
       .track_focus(this.browserFocus).tab_index(0).key_context(BROWSER_CTX)
-      .on_size_change((size) => {
+      .on_size_change((size, cx) => {
         if (!size?.width || !size?.height) return;
         const z = Number(settings()?.zoom) || 1;
         const w = Math.max(240, Math.round(size.width / z));
@@ -3842,8 +3915,9 @@ export default class Mentions extends View {
         this.bRawSize = size;
         if (Math.abs(w - this.bCssSize.w) >= 2 || Math.abs(h - this.bCssSize.h) >= 2 || rawChanged) {
           this.bCssSize = { w, h };
-          this.browserSend({ t: "resize", w, h, physW, physH });
+          if (!this.browserRequest?.start) this.browserSend({ t: "resize", w, h, physW, physH });
         }
+        this.browserRequest?.start?.(cx);
       })
       .on_mouse_down("left", (e, cx) => { if (this.bDialog) return; this.browserFocus.focus(); this.browserMouse("mousePressed", e, cx, "left"); cx.stop_propagation(); })
       .on_mouse_down("right", (e, cx) => { this.browserFocus.focus(); this.browserMouse("mousePressed", e, cx, "right"); cx.stop_propagation(); })
@@ -3911,7 +3985,7 @@ export default class Mentions extends View {
   }
 
   previewView(t, opts = {}) {
-    const { inBrowser = false, expanded = false } = opts;
+    const { inBrowser = false, expanded = false, split = false } = opts;
     const r = this.previewItem, st = this.previewState ?? { loading: true, kind: previewKind(r), mode: "preview" };
     const kind = st.kind;
     const isPlannotator = kind === "plannotator";
@@ -3920,9 +3994,10 @@ export default class Mentions extends View {
     const canToggleSource = (kind === "markdown" || kind === "html") && st.text != null;
     const shownPath = isPlannotator
       ? (plannotatorUrl || (r.isUrl ? r.url : r.path ?? ""))
-      : r.isUrl ? (this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
+      : r.isUrl ? (st.external ? r.url : this.bNav.url || r.url) : (this.state.data?.home && r.path?.startsWith(this.state.data.home + "/") ? "~" + r.path.slice(this.state.data.home.length) : r.path ?? "");
     const titleText = isPlannotator ? r.name : (isLiveWeb && this.bNav.title ? this.bNav.title : r.name);
     const openExternal = () => {
+      if (st.external) return this.openExternally(r.url);
       if (isPlannotator && plannotatorUrl) {
         if (st.plannotator) st.plannotator.detached = true;
         exec("open", [plannotatorUrl]);
@@ -3932,14 +4007,15 @@ export default class Mentions extends View {
     const nav = this.previewNav();
     const showNav = Boolean(nav && nav.index >= 0 && nav.total > 1);
     const navPos = showNav ? `${nav.index + 1} / ${nav.total}` : "";
-    const iconBtn = (id, icon, tipText, disabled, onClick) => button(t, `m-p-${id}`, { icon: `${MOD}/icons/${icon}.svg`, label: tipText, disabled })
+    const iconBtn = (id, icon, tipText, disabled, onClick) => button(t, `m-p-${id}`, { size: split && this.panelWidth < 1000 ? "micro" : "xs", icon: `${MOD}/icons/${icon}.svg`, label: tipText, disabled })
       .tooltip(tipText).when(!disabled, (el) => el.cursor_pointer().on_click(onClick));
 
     const topBar = v_flex().relative().flex_none().border_b(1).border_color(alpha(t.foreground, "12"))
       .child(h_flex().h(36).px(8).gap(4).items_center()
-        .child(button(t, "m-preview-back", { text: "Back", icon: `${MOD}/icons/arrow-left.svg`, label: "Back to Artifacts", act: (cx) => this.closePreview(cx) }))
+        .when(!split, (el) => el.child(button(t, "m-preview-back", { text: "Back", icon: `${MOD}/icons/arrow-left.svg`, label: "Back to Artifacts", act: (cx) => this.closePreview(cx) })))
+        .when(split && isPlannotator, (el) => el.child(iconBtn("close", "x", "Close Plannotator", false, (_e, cx) => this.closePreview(cx))))
         .when(isLiveWeb, (el) => el
-          .child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14")))
+          .when(!split, (s) => s.child(div().w(1).h(14).mx(2).flex_none().bg(alpha(t.foreground, "14"))))
           .when(this.bNav.canBack || this.bNav.canForward, (nav) => nav
             .child(iconBtn("back", "arrow-left", "Back in page (⌥←)", !this.bNav.canBack, () => this.browserSend({ t: "back" })))
             .child(iconBtn("fwd", "arrow-right", "Forward in page (⌥→)", !this.bNav.canForward, () => this.browserSend({ t: "forward" }))))
@@ -3960,20 +4036,28 @@ export default class Mentions extends View {
           const pinned = this.liveArtifact(r).pinned;
           return el.child(iconBtn("pin", pinned ? "pin-off" : "pin", pinned ? "Unpin" : "Pin", false, (_e, cx) => this.togglePin(r, cx)));
         })
+        .when(split && !isPlannotator, (el) => el.child(this.armed === r.id
+          ? button(t, "m-p-remove", { text: "Remove?", size: "micro", color: t.ansi1, act: (cx) => this.removeArtifact(r, cx) })
+          : iconBtn("remove", "trash-2", "Remove from Artifacts. The file stays on disk. (x)", false, (_e, cx) => this.removeArtifact(r, cx))))
         .when(!isPlannotator && this.canSave(r), (el) => {
           const saved = this.isSaved(r);
           return el.child(iconBtn("save", saved ? "check" : "bookmark", saved ? "Saved to the project" : "Save to the project", saved, (_e, cx) => this.save(r, cx)));
         })
-        .when(!isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
+        .when(!r.gone && !isPlannotator && this.canAnnotate(r), (el) => el.child(iconBtn("annotate", "plannotator", "Annotate in Plannotator (a)", false, (_e, cx) => this.openPlannotator(r, cx))))
         .when(!isPlannotator && (kind === "markdown" || kind === "text" || kind === "html") && !this.machineOf(r), (el) => el.child(iconBtn("nvim", "square-pen", "Open in Neovim (e)", false, () => this.nvim(r))))
-        .when(!isPlannotator || Boolean(plannotatorUrl), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || kind === "url" ? "external-link" : "app-window", isPlannotator || kind === "html" || kind === "url" ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))
+        .when(!r.gone && (!isPlannotator || Boolean(plannotatorUrl)), (el) => el.child(iconBtn("ext", isPlannotator || kind === "html" || r.isUrl ? "external-link" : "app-window", isPlannotator || kind === "html" || r.isUrl ? "Open in Browser (o)" : "Open in Default app (o)", false, openExternal)))
         .child(iconBtn("copy", this.copied ? "check" : "copy", this.copied ? "Copied" : (r.isUrl ? "Copy URL (y)" : "Copy path (y)"), false, (_e, cx) => this.act("y", r, cx)))
         .when(inBrowser, (el) => el.child(iconBtn("expand", expanded ? "minimize-2" : "maximize-2", expanded ? "Split view (f)" : "Expand preview (f)", false, (_e, cx) => this.browser?.setExpanded(!expanded, cx)))))
+      .when(split && isLiveWeb, (el) => el.child(mono(label(this.bNav.url || shownPath).px(12).pb(6).text_size(TEXT.micro).text_color(t.dim).tooltip(this.bNav.url || shownPath))))
       .when(isLiveWeb && this.bLoading, (el) => el.child(div().absolute().bottom(0).left(0).right(0).h(2).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 700 })));
 
     let body;
     if (isLiveWeb) {
       body = this.browserViewport(t, r, st, openExternal);
+    } else if (st.external) {
+      body = v_flex().size_full().items_center().justify_center().bg(t.background)
+        .child(emptyState(t, { icon: "external-link", title: "This link opens in your browser", detail: r.url },
+          actionButton(t, { id: "p-link", text: "Open in Browser", icon: "external-link", onClick: openExternal })));
     } else if (st.loading) {
       body = h_flex().size_full().items_center().justify_center().bg(t.background)
         .child(div().text_size(TEXT.body).text_color(t.dim).child(isPlannotator ? "Starting Plannotator…" : "Loading preview…"));
@@ -4085,8 +4169,9 @@ export default class Mentions extends View {
       if (this.bPausedForHide && this.previewItem) {
         this.bPausedForHide = false;
         const kind = this.previewState?.kind ?? previewKind(this.previewItem);
-        if ((kind === "html" || kind === "url") && this.previewState?.mode === "preview") {
-          this.browserOpen(this.bNav.url || (this.previewItem.isUrl ? this.previewItem.url : fileUrl(this.previewItem.path)), cx);
+        if (!this.isExternal(this.previewItem) && (kind === "html" || kind === "url") && this.previewState?.mode === "preview") {
+          const item = this.previewItem, url = this.bNav.url || (item.isUrl ? item.url : fileUrl(item.path));
+          cx.timer.after(0, (cx) => { if (!this.closed && this.previewItem === item) this.browserOpen(url, cx); });
         }
       }
       if (this.last !== before || Date.now() - this.lastRefreshAt > 4000) this.refresh(cx, true);
@@ -4103,7 +4188,9 @@ export default class Mentions extends View {
       .on_size_change((size, cx) => {
         const z = Number(settings()?.zoom) || 1;
         const w = Math.round((size?.width ?? 420) / z);
-        if (Math.abs(w - this.panelWidth) >= 24) { this.panelWidth = w; cx.notify(); }
+        const crosses = (w >= CAL_SPLIT_W) !== (this.panelWidth >= CAL_SPLIT_W);
+        if (crosses && this.splitCalendar() && this.previewItem && this.previewState?.kind !== "plannotator") this.closePreview(cx, this.browserFocus.is_focused());
+        if (crosses || Math.abs(w - this.panelWidth) >= 24) { this.panelWidth = w; cx.notify(); }
       })
       .on_key_down((e, cx) => {
         if (!this.listFocus.is_focused() || e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return;
@@ -4112,19 +4199,27 @@ export default class Mentions extends View {
         this.usingKeys = true;
         if (this.key(key, cx)) cx.stop_propagation();
       });
-    if (!hasBrowser && this.previewItem) return el.child(this.previewView(t));
+    const split = this.splitCalendar();
+    if (split) this.syncDetail(v, cx);
+    else if (!hasBrowser && this.previewItem) return el.child(this.previewView(t));
     if (this.settingsDlg) el.relative();
-    if (!browserExpanded) el.child(this.header(v, t));
+    const rail = split ? v_flex().id("m-cal-rail").w(CAL_RAIL_W).flex_none().h_full().min_h(0).overflow_hidden()
+      .border_r(1).border_color(alpha(t.foreground, "18")) : el;
+    if (!browserExpanded) rail.child(this.header(v, t));
     if (project) {
       // Asked for here, so only what is on screen gets a picture; each file is tried once, and a pass with nothing to do is cheap.
       if (this.inProjectCards() && !checking()) this.cacheArtifacts(v, cx);
-      return el.child(this.projectList(v, t))
+      rail.child(this.projectList(v, t))
         // The Calendar's lines open on a click and carry their own actions, so its list gets this room.
         .when(Boolean(v.cur) && !this.inCalendar(), (s) => s.child(this.projectInspector(v, t)))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.inCalendar() ? this.calendarHints(t) : this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], nextLayout(this.projectLayout).label.toLowerCase()], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])))
-        .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
+          .child(this.inCalendar() ? this.calendarHints(t) : this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], nextLayout(this.projectLayout).label.toLowerCase()], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])));
+      if (split) el.child(h_flex().size_full().min_h(0).child(rail)
+        .child(v_flex().id("m-cal-detail").flex_1().min_w(0).h_full().overflow_hidden().bg(t.background)
+          .child(this.previewItem ? this.previewView(t, { split: true }) : h_flex().size_full().items_center().justify_center()
+            .text_size(TEXT.body).text_color(t.dim).child(v.detail ? "Loading preview…" : v.cal.count ? "Expand a group to preview an artifact" : "No artifact to preview"))));
+      return el.when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     if (inFiles) {
       return el
