@@ -27,7 +27,7 @@ const model = (() => {
 })();
 // artifact-index.js as main.js imports it, in a scope of its own over the same model.
 const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } = model;
-${strip("artifact-index.js")}; return { ARTIFACT_KINDS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
+${strip("artifact-index.js")}; return { ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const calendar = new Function("model", `const { baseName, clock, safeSlice } = model;
 ${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick };`)(model);
 const FILE = "/Users/u/work tree/relatório's draft.txt";
@@ -1451,8 +1451,113 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       assert.equal(count(), 3);
       press("m-cal-section:created");
       assert.equal(mod.calendarView().cal.entries.length, 1);
-      mod.panelWidth = 900;
-      assert.ok(findId(mod.render(cx), "m-cal-month"), "drawn beside the list too");
+    });
+  });
+
+  await check("Calendar: at every width the month is above the list and capped, with no details bar", async () => {
+    await projectView({ app: indexText(rec(1, { createdAt: "2026-12-08T12:00:00Z" })) }, async ({ mod, cx }) => {
+      mod.setProjectLayout("calendar", cx);
+      mod.setCalendar({ month: "2026-12" }, cx);
+      const v = mod.calendarView();
+      for (const w of [360, 420, 900]) {
+        mod.panelWidth = w;
+        const page = mod.calendarPage(v, T), at = (id) => page.kids.findIndex((k) => findId(k, id));
+        assert.deepEqual([at("m-cal-month"), at("m-cal-period"), at("m-cal-list")], [0, 1, 2], `${w}`);
+        assert.equal(findId(page, "m-cal-month").ops.max_w, 440);
+        assert.ok(!findId(mod.render(cx), "m-project-detail"), "the lines carry their own actions");
+      }
+      mod.setProjectLayout("list", cx);
+      assert.ok(findId(mod.render(cx), "m-project-detail"), "List keeps its bar");
+    });
+  });
+
+  await check("Calendar: one click opens an artifact or folds a bundle; pointing at a line or keying to it shows its actions over the date", async () => {
+    const day = { createdAt: "2026-12-09T12:00:00Z", updatedAt: "2026-12-09T12:00:00Z" };
+    await projectView({ app: indexText(rec(1, { ...day, title: "Solo" }), rec(2, { ...day, title: "Scout 01 a" }), rec(3, { ...day, title: "Scout 02 b" })) }, async ({ mod, cx }) => {
+      const did = [], later = [];
+      cx.timer.after = (ms, fn) => later.push({ ms, fn });
+      const tick = () => later.splice(0).forEach((x) => x.fn(cx));
+      Object.assign(mod, { openPreview: (r) => did.push(r.name), openPlannotator: (r) => did.push(`a ${r.name}`), togglePin: (r) => did.push(`p ${r.name}`) });
+      mod.setProjectLayout("calendar", cx);
+      mod.setCalendar({ month: "2026-12", pick: "2026-12-09" }, cx);
+      tick();
+      const line = (title) => mod.calendarView().cal.entries.find((e) => e.title === title), draw = (e) => findId(mod.render(cx), `m-cal-${e.id}`);
+      const inEntry = (e, key) => findId(mod.render(cx), `m-cal-${key}-${e.id}`);
+      const bundle = mod.calendarView().cal.entries.find((e) => e.type === "bundle"), solo = line("Solo");
+      draw(solo).ops.on_click({}, cx);
+      assert.deepEqual(did, [], "a missing file opens nothing");
+      for (const e of mod.index.artifacts) e.exists = true;
+      mod.projectMemo = null;
+      draw(solo).ops.on_click({ click_count: 1 }, cx);
+      assert.deepEqual([did, mod.calendarView().selId], [["Solo"], solo.id], "a single click opens it");
+
+      draw(bundle).ops.on_click({}, cx);
+      const child = line("Scout 01 a"), growing = () => findId(mod.render(cx), `m-cal-in-${child.id}`);
+      assert.ok(child, "the bundle opened");
+      assert.deepEqual([growing().ops.h, growing().ops.opacity], [0, 0], "its lines start closed");
+      later.splice(later.findIndex((x) => x.ms === 16), 1)[0].fn(cx);
+      assert.deepEqual([growing().ops.h, growing().ops.opacity], [draw(child).ops.h, 1], "and grow to a line's own height");
+      tick();
+      assert.ok(!growing() && draw(child), "then stand on their own");
+      draw(bundle).ops.on_click({}, cx);
+      assert.ok(!line("Scout 01 a"), "a second click folds it");
+      mod.usingKeys = true;
+      mod.key("j", cx); mod.key("k", cx);
+      mod.pickEntry(bundle, cx);
+      mod.key("enter", cx);
+      assert.ok(line("Scout 01 a") && !growing(), "keys never wait for motion");
+      const gen = mod.calFade.gen;
+      mod.key(">", cx); mod.key("<", cx);
+      assert.equal(mod.calFade.gen, gen);
+      mod.setCalendar({ month: "2026-12", pick: "2026-12-09" }, cx);
+
+      mod.usingKeys = false;
+      assert.ok(!inEntry(solo, "p"), "nothing at rest");
+      draw(solo).ops.on_hover(true, cx);
+      assert.ok(inEntry(solo, "a") && inEntry(solo, "p") && inEntry(solo, "x"));
+      did.length = 0;
+      inEntry(solo, "p").ops.on_click({}, cx);
+      inEntry(solo, "a").ops.on_click({}, cx);
+      assert.deepEqual(did, ["p Solo", "a Solo"], "an action never opens the line too");
+      inEntry(solo, "x").ops.on_click({}, cx);
+      draw(solo).ops.on_hover(false, cx);
+      assert.ok(texts(draw(solo)).includes("Remove?") && !inEntry(solo, "p"), "an armed Remove stays until it is answered");
+      mod.armed = null;
+      assert.ok(!inEntry(solo, "p"));
+      mod.usingKeys = true;
+      mod.listFocus.focus();
+      mod.pickEntry(solo, cx);
+      assert.ok(inEntry(solo, "p"), "the line the keys are on shows them");
+    });
+  });
+
+  await check("Audience: For me hides what agents hand each other in every layout, All marks it, and records without one are for me", async () => {
+    const at = (n) => ({ title: ["", "Alpha", "Beta", "Gamma"][n], createdAt: "2026-12-09T12:00:00Z", updatedAt: `2026-12-09T12:00:0${n}Z` });
+    await projectView({ app: indexText(rec(1, at(1)), rec(2, { ...at(2), audience: "user" }), rec(3, { ...at(3), audience: "internal", kind: "spec" })), quiet: indexText(rec(4, { audience: "internal" })) }, async ({ mod, cx, names, at: focus, reload }) => {
+      mod.cacheArtifacts = () => {};
+      const words = () => texts(mod.render(cx)), chips = () => words().filter((w) => w === "Internal").length, press = (id) => findId(mod.render(cx), id).ops.on_click({}, cx);
+      assert.deepEqual(plain(mod.index.artifacts.map((a) => [a.title, a.audience])), [["Gamma", "internal"], ["Beta", "user"], ["Alpha", "user"]]);
+      mod.setCalendar({ month: "2026-12" }, cx);
+      for (const layout of ["cards", "list", "calendar"]) {
+        mod.setProjectLayout(layout, cx);
+        assert.deepEqual([names(), chips(), mod.projectView().counts.spec], [["Beta", "Alpha"], 0, 0], layout);
+        press("m-audience-all");
+        assert.deepEqual([names(), chips(), mod.projectView().counts.spec], [["Gamma", "Beta", "Alpha"], 1, 1], layout);
+        mod.key("i", cx);
+        assert.equal(mod.pui.audience, "user");
+      }
+      assert.ok(findId(mod.render(cx), "m-cal-month"));
+      mod.setProjectUI({ kind: "spec" }, cx);
+      assert.ok(words().includes("Nothing for you here") && words().includes("1 internal artifact is hidden."), JSON.stringify(words()));
+      press("m-project-everyone");
+      assert.deepEqual(names(), ["Gamma"]);
+      mod.setProjectUI({ q: "zzz" }, cx);
+      press("m-project-reset");
+      assert.deepEqual([mod.pui.audience, names().length], ["all", 3], "clearing the filters keeps the audience");
+      mod.setProjectUI({ audience: "user" }, cx);
+      focus.labels = { project: "quiet" };
+      await reload();
+      assert.ok(words().includes("Nothing for you here"));
     });
   });
 

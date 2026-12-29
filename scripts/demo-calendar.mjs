@@ -26,5 +26,7 @@ add(2, 16, "Cold start performance audit", "reports/perf-audit.md", { edited: [1
 add(3, 12, "Cache TTL fix", "cache-ttl.patch", { kind: "diff", previewMode: "text" });
 add(5, 12, "Push notification spec", "specs/push.md", { kind: "spec", edited: [1, 12] });
 for (const [d, n] of [[8, 3], [9, 1], [12, 5], [13, 2], [15, 1], [19, 4], [20, 2], [26, 1], [33, 2]]) for (let i = 0; i < n; i++) add(d, 9 + i, `Weekly notes ${d}.${i + 1}`, `notes/${d}-${i}.md`);
+add(1, 12, "Sync queue handoff", "handoffs/sync-queue.md", { audience: "internal" });
+add(2, 14, "Cold start worker report", "crew/cold-start.md", { audience: "internal" });
 add(0, 0, "Imported sketch", "imported.md", { undated: true });
 fs.writeFileSync(path.join(dir, "index.json"), JSON.stringify({ schemaVersion: 1, project: "beacon-app", updatedAt: ago(0, 0), artifacts: items }, null, 2));

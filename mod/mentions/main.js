@@ -17,7 +17,7 @@ import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from 
 import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, markdownExcerpt, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
-import { ARTIFACT_KINDS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
+import { ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
 import { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick } from "./artifact-calendar.js";
 
 const TAIL = 2000000;
@@ -649,8 +649,12 @@ const PROJECT_PAGE = 60;
 const PROJECT_CARD_PAGE = 24;
 // How long Remove waits for its second press.
 const ARM_MS = 4000;
-// From this width the Calendar puts its month beside the list, this wide; narrower, above it.
-const CAL_BESIDE = 760, CAL_W = 300;
+// The Calendar's month never grows past this: a day stays about as wide as in a 420 px panel, however wide this one is.
+const CAL_MAX_W = 440;
+// A line of the Calendar's list. Fixed, so a bundle opens to exactly the height its lines take.
+const CAL_ROW_H = 46;
+// The Calendar moves only to answer a click, never a key: keys repeat too fast for it. A bigger bundle than this just opens.
+const CAL_MOTION = { duration: 140, easing: "ease-out" }, CAL_REVEAL_MAX = 12;
 
 const MOD = "mods/mentions";
 const KIND_COLOR = { M: "ansi3", R: "ansi4", S: "ansi5", T: "dim" };
@@ -857,6 +861,8 @@ export default class Mentions extends View {
     this.armed = null;
     this.projectLayout = PROJECT_LAYOUTS[0].key;
     this.cal = freshCalendar();
+    this.calFade = { gen: 0, dim: false };
+    this.calReveal = null;
     this.projectRows = this.projectPage();
     this.projectScroll = ScrollHandle.new();
     this.projectInput = InputState.new({ placeholder: "Search saved artifacts…" });
@@ -1841,9 +1847,17 @@ export default class Mentions extends View {
     return v;
   }
 
-  // Another month, day or week: its list starts at the top.
+  // Herdr eases only later changes to an element: draw the first frame as it starts, then let it go.
+  settle(step, cx) { cx.timer.after(16, (cx) => { if (this.closed) return; step(); cx.notify(); }); }
+
+  // Another month, day or week: its list starts at the top. After a click it settles in from half strength, readable throughout.
   setCalendar(patch, cx) {
     this.cal = { ...this.cal, ...patch, sel: null };
+    this.hoverCard = this.calReveal = null;
+    if (!this.usingKeys) {
+      const fade = this.calFade = { gen: this.calFade.gen + 1, dim: true };
+      this.settle(() => { fade.dim = false; }, cx);
+    }
     this.projectRows = this.projectPage();
     this.projectScroll?.scroll_to_item(0);
     cx.notify();
@@ -1855,6 +1869,13 @@ export default class Mentions extends View {
 
   foldEntry(e, cx) {
     this.cal = { ...this.cal, sel: e.id, open: { ...this.cal.open, [e.gid]: e.isClosed } };
+    this.calReveal = null;
+    // Opening shows where its lines came from; closing just closes.
+    if (!this.usingKeys && e.type === "bundle" && e.isClosed && e.count <= CAL_REVEAL_MAX) {
+      const reveal = this.calReveal = { gid: e.gid, shown: false };
+      this.settle(() => { reveal.shown = true; }, cx);
+      cx.timer.after(CAL_MOTION.duration + 60, (cx) => { if (!this.closed && this.calReveal === reveal) { this.calReveal = null; cx.notify(); } });
+    }
     cx.notify();
   }
 
@@ -1873,7 +1894,16 @@ export default class Mentions extends View {
     if (scroll) this.projectScroll?.scroll_to_item(i);
   }
 
+  // A click on a line: a section or bundle folds, an artifact opens.
+  pressEntry(e, cx) {
+    if (e.isHeader) { this.foldEntry(e, cx); return; }
+    this.hoverCard = null; // the preview takes the panel, and the pointer never leaves the line
+    this.pickEntry(e, cx);
+    if (!e.row.gone) this.openPreview(e.row, cx);
+  }
+
   calendarKey(key, cx) {
+    this.hoverCard = null; // the line the keys are on shows the actions, not the one under a resting pointer
     if (key === "<" || key === ">") { this.turnMonth(key === "<" ? -1 : 1, cx); return true; }
     const v = this.calendarView(), { entries, opened } = v.cal, move = stepKey(key, entries, v.selId, opened);
     if (move) {
@@ -2870,6 +2900,7 @@ export default class Mentions extends View {
     if (this.inProject()) {
       if (key === "v") { this.setProjectLayout(nextLayout(this.projectLayout).key, cx); return true; }
       if (key === "c") { this.setProjectLayout("calendar", cx); return true; }
+      if (key === "i") { this.setProjectUI({ audience: this.pui.audience === "all" ? "user" : "all" }, cx); return true; }
       if (this.inCalendar()) return this.calendarKey(key, cx);
       const v = this.projectView(), move = stepKey(key, v.rows, v.selId);
       if (!move) return this.act(key, v.cur, cx);
@@ -3139,6 +3170,16 @@ export default class Mentions extends View {
       }));
   }
 
+  // Whose artifacts show, in every layout. What agents hand each other stays out of the way until asked for.
+  audienceSwitch(t) {
+    return segmented(t, "m-audience", {
+      items: AUDIENCES, value: this.pui.audience, size: "sm", cellId: (key) => `m-audience-${key}`,
+      pick: (audience, cx) => { this.usingKeys = false; this.listFocus.focus(); this.setProjectUI({ audience }, cx); },
+      wrap: (cell, { key }) => cell.accessibility_label(key === "all" ? "Everyone's artifacts" : "Artifacts for me")
+        .tooltip(key === "all" ? "Also show what agents hand each other (i)" : "Hide what agents hand each other (i)"),
+    });
+  }
+
   tagBar(v, t) {
     const tag = this.pui.tag;
     if (!this.pui.tagsOpen && !tag) return null;
@@ -3161,7 +3202,7 @@ export default class Mentions extends View {
     const dim = (s) => div().flex_none().text_size(TEXT.label).text_color(t.dim).child(s);
     return rowFill(t, selected, v_flex().id(`m-saved-${r.id}`).flex_none().w_full().min_w(0).px(8).py(6).gap(4).rounded(RADIUS.md).border_1())
       .border_color(ringed ? t.accent : "#00000000").cursor_pointer()
-      .accessibility_label([r.name, r.kindLabel, a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
+      .accessibility_label([r.name, r.kindLabel, a.audience === "internal" ? "internal" : "", a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
       .on_click((e, cx) => {
         this.usingKeys = false;
         this.listFocus.focus();
@@ -3174,6 +3215,7 @@ export default class Mentions extends View {
         .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(r.age))))
       .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
         .child(badge(t, undefined, r.kindLabel))
+        .when(a.audience === "internal", (el) => el.child(badge(t, undefined, "Internal")))
         .when(r.gone, (el) => el.child(badge(t, `m-missing-${r.id}`, "Missing file", { color: t.ansi3 })))
         .when(!this.at.slug, (el) => el.child(dim(this.projectName(a.project))))
         .when(Boolean(a.cardId), (el) => el.child(mono(dim(shortCard(a.cardId)))))
@@ -3203,7 +3245,7 @@ export default class Mentions extends View {
       .border_color(ringed ? t.accent : alpha(t.foreground, selected ? "26" : "10"))
       .when(selected, (s) => s.bg(alpha(t.foreground, "12")))
       .when(!selected, (s) => s.bg(alpha(t.foreground, "04")).hover((h) => h.bg(alpha(t.foreground, "0a")).border_color(alpha(t.foreground, "1e"))))
-      .accessibility_label([r.name, r.kindLabel, a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
+      .accessibility_label([r.name, r.kindLabel, a.audience === "internal" ? "internal" : "", a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
       .on_click((_e, cx) => {
         this.usingKeys = false;
         this.listFocus.focus();
@@ -3223,6 +3265,7 @@ export default class Mentions extends View {
         .when(Boolean(a.summary), (el) => el.child(line(div()).max_h(30).overflow_hidden().whitespace_normal().line_height("15px").text_color(t.muted).child(a.summary)))
         .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
           .child(badge(t, undefined, r.kindLabel))
+          .when(a.audience === "internal", (el) => el.child(badge(t, undefined, "Internal")))
           .when(!this.at.slug, (el) => el.child(line(label(this.projectName(a.project)))))
           .when(Boolean(a.cardId), (el) => el.child(mono(line(label(shortCard(a.cardId))).text_size(TEXT.micro)).tooltip(a.cardId))))
         .when(a.tags.length > 0, (el) => el.child(line(label(a.tags.map((x) => `#${x}`).join("  "))))));
@@ -3238,8 +3281,10 @@ export default class Mentions extends View {
   projectEmpty(v, t) {
     const slug = this.at.slug, bad = this.index.problems[0];
     if (!this.index.loaded || this.index.slug !== slug) return emptyState(t, { icon: "refresh-cw", title: "Reading artifacts\u2026", help: "" });
+    if (v.hidden > 0) return emptyState(t, { icon: "bookmark", title: "Nothing for you here", help: v.hidden === 1 ? "1 internal artifact is hidden." : `${v.hidden} internal artifacts are hidden.` },
+      button(t, "m-project-everyone", { variant: "outline", text: "Show all", surface: "card", act: (cx) => this.setProjectUI({ audience: "all" }, cx) }));
     if (v.total > 0) return emptyState(t, { icon: "search", title: "Nothing matches these filters", help: "Clear them to see everything." },
-      button(t, "m-project-reset", { variant: "outline", text: "Clear filters", surface: "card", act: (cx) => { this.projectInput.set_value(""); this.setProjectUI(freshProjectUI(), cx); } }));
+      button(t, "m-project-reset", { variant: "outline", text: "Clear filters", surface: "card", act: (cx) => { this.projectInput.set_value(""); this.setProjectUI({ ...freshProjectUI(), audience: this.pui.audience }, cx); } }));
     if (bad) return emptyState(t, { icon: "file", title: "Can't read the artifact index", help: this.indexProblem(bad), detail: `~/.projects/${bad.slug}/artifacts/index.json` });
     return emptyState(t, { icon: "bookmark", title: "No saved artifacts yet", help: "Save a file or link from the Session tab, or add one with nexus:", detail: `nexus artifact add ${slug ?? "<project>"} <path|url>` },
       button(t, "m-project-session", { variant: "outline", text: "Open Session", surface: "card", act: (cx) => this.setScope("session", cx) }));
@@ -3249,19 +3294,28 @@ export default class Mentions extends View {
     return problem === "version" ? "It was written by a newer nexus than this panel knows." : "The file isn't a valid index. nexus will say what's wrong with it.";
   }
 
-  // The month, and the period's artifacts under it (beside it in a wide panel), newest first.
+  // The month, and under it, at every width, the period's artifacts, newest first.
   calendarPage(v, t) {
-    const beside = this.panelWidth >= CAL_BESIDE, entries = v.cal.entries, shown = entries.slice(0, this.projectRows), more = entries.length - shown.length;
-    const list = v_flex().flex_1().min_w(0).min_h(0).child(this.periodHead(v.cal, t))
-      .child(v_flex().id("m-cal-list").flex_1().min_h(0).w_full().px(6).pb(6).gap(1).overflow_y_scrollbar().track_scroll(this.projectScroll)
-        .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
-        .on_scroll_wheel((_e, cx) => this.growProjectList(entries, cx))
-        .children(entries.length ? shown.map((e) => this.calendarEntry(e, v, t)) : [v.empty ? this.projectEmpty(v, t) : this.periodEmpty(v.cal, t)])
-        .when(more > 0, (el) => el.child(this.moreLine(more, t)))
-        .children(this.indexProblems(v, t)));
-    const month = this.monthGrid(v.cal, t);
-    return beside ? h_flex().flex_1().min_h(0).w_full().items_stretch().child(month.w(CAL_W)).child(list.border_l(1).border_color(alpha(t.foreground, "12")))
-      : v_flex().flex_1().min_h(0).w_full().child(month.w_full().border_b(1).border_color(alpha(t.foreground, "12"))).child(list);
+    const entries = v.cal.entries, shown = entries.slice(0, this.projectRows), more = entries.length - shown.length, { gen, dim } = this.calFade;
+    return v_flex().flex_1().min_h(0).w_full()
+      .child(h_flex().flex_none().w_full().justify_center().border_b(1).border_color(alpha(t.foreground, "12")).child(this.monthGrid(v.cal, t).w_full().max_w(CAL_MAX_W)))
+      .child(this.periodHead(v.cal, t))
+      // A new id starts afresh, so the dimmed first frame isn't itself eased.
+      .child(v_flex().id(`m-cal-fade-${gen}`).flex_1().min_h(0).w_full().opacity(dim ? 0.5 : 1).transition("opacity", CAL_MOTION)
+        .child(v_flex().id("m-cal-list").flex_1().min_h(0).w_full().px(6).pb(6).overflow_y_scrollbar().track_scroll(this.projectScroll)
+          .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
+          .on_scroll_wheel((_e, cx) => this.growProjectList(entries, cx))
+          .children(entries.length ? shown.map((e) => this.revealing(e, this.calendarEntry(e, v, t))) : [v.empty ? this.projectEmpty(v, t) : this.periodEmpty(v.cal, t)])
+          .when(more > 0, (el) => el.child(this.moreLine(more, t)))
+          .children(this.indexProblems(v, t))));
+  }
+
+  // A line of the bundle just opened grows into its place.
+  revealing(e, line) {
+    const m = this.calReveal;
+    if (!m || e.parentId !== m.gid) return line;
+    return div().id(`m-cal-in-${e.id}`).flex_none().w_full().overflow_hidden().h(m.shown ? CAL_ROW_H : 0).opacity(m.shown ? 1 : 0)
+      .transition("height", CAL_MOTION).transition("opacity", CAL_MOTION).child(line);
   }
 
   monthGrid(c, t) {
@@ -3270,30 +3324,32 @@ export default class Mentions extends View {
     const small = (s) => cell(h_flex().h(18)).text_size(TEXT.micro).text_color(t.dim).child(s);
     const pick = (what) => (_e, cx) => { this.usingKeys = false; this.listFocus.focus(); this.pickPeriod(what, cx); };
     const gutter = (el) => el.w(28).flex_none().items_center().justify_center();
-    return v_flex().id("m-cal-month").flex_none().px(10).pt(4).pb(8).gap(2)
-      .child(h_flex().items_center().gap(2).h(ROW.md).pl(4)
+    return v_flex().id("m-cal-month").flex_none().px(10).pt(4).pb(10).gap(2)
+      .child(h_flex().items_center().gap(2).h(ROW.md).pl(8)
         .child(label(monthTitle(c.month)).flex_1().text_size(TEXT.title).font_semibold().text_color(t.foreground))
         .child(nav("m-cal-prev", "chevron-left", "Previous month (<)", -1))
         .child(button(t, "m-cal-today", { text: "Today", act: (cx) => { this.usingKeys = false; this.listFocus.focus(); this.showToday(cx); } }))
         .child(nav("m-cal-next", "chevron-right", "Next month (>)", 1)))
       .child(h_flex().gap(2).child(gutter(h_flex().h(18)).text_size(TEXT.micro).text_color(t.dim).child("W")).children(WEEKDAYS.map(small)))
       .children(c.weeks.map((w) => h_flex().id(`m-cal-row-${w.week}`).gap(2)
-        .child(mono(gutter(h_flex().id(`m-cal-${w.week}`)).h(30).rounded(RADIUS.sm).text_size(TEXT.micro).cursor_pointer()
+        .child(mono(gutter(h_flex().id(`m-cal-${w.week}`)).h(32).rounded(RADIUS.md).text_size(TEXT.micro).cursor_pointer()
           .role("button").aria_selected(w.on).accessibility_label(`Week ${w.n}`).tooltip(w.on ? "Back to the whole month" : `Show week ${w.n}`)
           .text_color(w.on ? t.solid_foreground : t.dim).when(w.on, (el) => el.bg(t.solid).font_medium())
-          .when(!w.on, (el) => el.hover((s) => s.bg(alpha(t.foreground, "0a")).text_color(t.foreground)))
-          .on_click(pick(w.week)).child(String(w.n))))
-        .children(w.days.map((d) => this.dayCell(d, cell(v_flex().id(`m-cal-${d.day}`)), pick(d.day), t)))));
+          .when(!w.on, (el) => el.hover((s) => s.bg(alpha(t.foreground, "0a")).text_color(t.foreground)).active((s) => s.bg(alpha(t.foreground, "26"))))
+          .on_click(pick(w.week)).pb(7).child(String(w.n)))) // level with the dates, which have dots under them
+        // A picked week is one band, not seven boxes.
+        .child(h_flex().flex_1().min_w(0).gap(2).rounded(RADIUS.md).when(w.on, (el) => el.bg(alpha(t.foreground, "12")))
+          .children(w.days.map((d) => this.dayCell(d, cell(v_flex().id(`m-cal-${d.day}`)), pick(d.day), t))))));
   }
 
-  // One fill always means "this is what the list shows"; today is told by its colour.
+  // One solid fill always means "this is what the list shows"; today is told by its colour, a day with nothing by a quieter number.
   dayCell(d, el, onClick, t) {
     const n = `${d.count} ${d.count === 1 ? "artifact" : "artifacts"}`, name = `${dayTitle(d.day)}: ${d.count ? n : "nothing"}`;
-    const ink = d.on ? t.solid_foreground : d.today ? t.accent : d.inMonth ? t.foreground : alpha(t.foreground, "59");
-    return el.h(30).gap(3).rounded(RADIUS.sm).cursor_pointer().role("button").aria_selected(d.on)
+    const ink = d.on ? t.solid_foreground : d.today ? t.accent : !d.inMonth ? alpha(t.foreground, "59") : d.count ? t.foreground : t.muted;
+    return el.h(32).gap(3).rounded(RADIUS.md).cursor_pointer().role("button").aria_selected(d.on)
       .accessibility_label(name + (d.today ? ", today" : "")).tooltip(d.count ? `${name}. The month's busiest day has ${d.peak}.` : name)
       .when(d.on, (s) => s.bg(t.solid))
-      .when(!d.on, (s) => s.when(d.inWeek, (x) => x.bg(alpha(t.foreground, "12"))).hover((h) => h.bg(alpha(t.foreground, d.inWeek ? "1a" : "0a"))))
+      .when(!d.on, (s) => s.hover((h) => h.bg(alpha(t.foreground, "0f"))).active((h) => h.bg(alpha(t.foreground, "26"))))
       .on_click(onClick)
       .child(div().flex_none().text_size(TEXT.body).line_height("14px").text_color(ink).when(d.today || d.on, (s) => s.font_semibold()).child(String(d.n)))
       .child(h_flex().flex_none().h(4).gap(2).children(Array.from({ length: d.level }, () =>
@@ -3305,7 +3361,7 @@ export default class Mentions extends View {
     const dim = (el) => el.flex_none().text_size(TEXT.label).text_color(t.dim);
     return h_flex().id("m-cal-period").flex_none().h(ROW.lg).px(14).gap(8).items_center().min_w(0)
       .child(label(c.title).text_size(TEXT.body).font_semibold().text_color(t.foreground))
-      .when(c.count > 0 && this.panelWidth >= 420, (el) => el.child(dim(div()).child(`${c.count} ${c.count === 1 ? "artifact" : "artifacts"}`)))
+      .when(c.count > 0 && this.panelWidth >= 420, (el) => el.child(dim(div()).child(`\u00b7 ${c.count} ${c.count === 1 ? "artifact" : "artifacts"}`)))
       .child(div().flex_1().min_w(0))
       .when(c.undated > 0, (el) => el.child(dim(div().id("m-cal-undated")).child(`${c.undated} undated`)
         .tooltip("No valid created or modified date in the index, so not on the calendar. Cards and List show them.")))
@@ -3315,35 +3371,71 @@ export default class Mentions extends View {
   periodEmpty(c, t) {
     const last = c.latest;
     return emptyState(t, { icon: "bookmark", title: `Nothing on ${c.title}`.replace(/^Nothing on (?=Week|\w+ \d{4}$)/, "Nothing in "), help: last ? "" : "None of these artifacts has a date." },
-      last ? button(t, "m-cal-latest", { variant: "outline", text: `Go to ${dayTitle(last)}`, surface: "card", act: (cx) => this.setCalendar({ month: monthOf(last), pick: last }, cx) }) : null);
+      last ? button(t, "m-cal-latest", { variant: "outline", text: `Go to ${dayTitle(last)}`, surface: "card", act: (cx) => { this.usingKeys = false; this.setCalendar({ month: monthOf(last), pick: last }, cx); } }) : null);
   }
 
-  // A line of the Calendar's list: a section or a bundle, which fold, or an artifact, which opens as in List.
+  // Herdr can't turn an icon, so a fold's two arrows cross-fade in one slot.
+  foldArrow(e, t) {
+    const way = (name, on) => div().id(`m-cal-${name}-${e.id}`).absolute().top(0).left(0).opacity(on ? 1 : 0).when(!this.usingKeys, (el) => el.transition("opacity", CAL_MOTION))
+      .child(svg(`${MOD}/icons/chevron-${name}.svg`).size(12).flex_none().text_color(t.dim));
+    return div().relative().size(12).flex_none().child(way("right", e.isClosed)).child(way("down", !e.isClosed));
+  }
+
+  // What can be done to a line's artifact, laid over its date so that nothing moves.
+  entryActions(e, t) {
+    const r = e.row, pinned = r.artifact.pinned, armed = this.armed === r.id, busy = this.busy.has(r.id);
+    const one = (key, tip, look) => button(t, `m-cal-${key}-${e.id}`, { size: "micro", surface: "card", color: t.muted, label: tip, ...look }).cursor_pointer().tooltip(tip)
+      .when(busy, (el) => el.opacity(0.64))
+      .on_mouse_down("left", (_ev, cx) => cx.stop_propagation()) // or the line under it shows as pressed
+      .on_click((_ev, cx) => { cx.stop_propagation(); this.usingKeys = false; this.listFocus.focus(); this.pickEntry(e, cx); this.act(key, r, cx); });
+    const icon = (name) => ({ icon: `${MOD}/icons/${name}.svg` });
+    return h_flex().absolute().top(-1).right(0).h(20).gap(2).items_center()
+      .when(!armed && !r.gone && this.canAnnotate(r), (el) => el.child(one("a", "Annotate in Plannotator (a)", icon("plannotator"))))
+      .when(!armed, (el) => el.child(one("p", pinned ? "Unpin (p)" : "Pin (p)", icon(pinned ? "pin-off" : "pin"))))
+      .child(one("x", "Remove from Artifacts. The file stays on disk. (x)", armed ? { text: "Remove?", color: t.ansi1, on: true } : icon("trash-2")));
+  }
+
+  // A line of the Calendar's list: a section or a bundle, which fold, or an artifact, which opens. All on one click.
   calendarEntry(e, v, t) {
-    const selected = v.selId === e.id, ringed = selected && this.usingKeys && this.listFocus?.is_focused();
-    const press = (act) => (ev, cx) => { this.usingKeys = false; this.listFocus.focus(); act(ev, cx); };
-    const chevron = () => svg(`${MOD}/icons/chevron-${e.isClosed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim);
-    if (e.type === "section") return sectionHead(t, `m-cal-${e.id}`, e.title, { px: 7, mark: chevron() }).mt(2).rounded(RADIUS.md).border_1().border_color(ringed ? t.accent : "#00000000")
+    const ringed = v.selId === e.id && this.usingKeys && this.listFocus?.is_focused();
+    // The line the keys would start from is lit only once they are used, or it was picked.
+    const selected = v.selId === e.id && (ringed || this.cal.sel === e.id || (Boolean(e.row) && this.pui.sel === e.row.id));
+    const press = (_ev, cx) => { this.usingKeys = false; this.listFocus.focus(); this.pressEntry(e, cx); };
+    if (e.type === "section") return sectionHead(t, `m-cal-${e.id}`, e.title, { px: 7, mark: h_flex().w(14).flex_none().justify_center().child(this.foldArrow(e, t)) }).rounded(RADIUS.md).border_1().border_color(ringed ? t.accent : "#00000000")
       .cursor_pointer().hover((s) => s.text_color(t.foreground)).role("button").accessibility_label(`${e.title}, ${e.count}, ${e.isClosed ? "closed" : "open"}`)
-      .on_click(press((_ev, cx) => this.foldEntry(e, cx))).child(count(t, e.count));
-    const r = e.row, a = r?.artifact, crumbs = (e.kinds ? [e.kinds, e.crumbs.join(" \u203a ")] : [e.crumbs.join(" \u203a ")]).join(" \u00b7 ");
-    return rowFill(t, selected, h_flex().id(`m-cal-${e.id}`).flex_none().w_full().min_w(0).items_start().gap(8).pl(7 + (e.depth - 1) * 20).pr(7).py(5).rounded(RADIUS.md).border_1())
-      .border_color(ringed ? t.accent : "#00000000").cursor_pointer()
-      .accessibility_label([e.title, r?.kindLabel ?? e.kinds, a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
-      .on_click(press((ev, cx) => {
-        if (!r) { this.foldEntry(e, cx); return; }
-        this.pickEntry(e, cx);
-        if (ev?.click_count >= 2 && !r.gone) this.openPreview(r, cx);
+      .on_click(press).child(count(t, e.count));
+    const r = e.row, a = r?.artifact, internal = r ? a.audience === "internal" : e.internal, armed = Boolean(r) && this.armed === r.id;
+    const offer = Boolean(r) && (armed || (this.hoverCard ? this.hoverCard === e.id : ringed));
+    const when = mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(e.when));
+    return rowFill(t, selected, h_flex().id(`m-cal-${e.id}`).flex_none().h(CAL_ROW_H).w_full().min_w(0).items_start().gap(8).pl(7 + (e.depth - 1) * 22).pr(7).pt(5).rounded(RADIUS.md).border_1())
+      .border_color(ringed ? t.accent : "#00000000").cursor_pointer().active((s) => s.bg(alpha(t.foreground, "1a")))
+      .role("button").accessibility_label([e.title, r?.kindLabel ?? e.kinds, internal ? "internal" : "", a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
+      .on_click(press)
+      .when(Boolean(r), (el) => el.on_hover((on, cx) => {
+        const next = on ? e.id : this.hoverCard === e.id ? null : this.hoverCard;
+        if (next !== this.hoverCard) { this.hoverCard = next; cx.notify(); }
       }))
-      .child(h_flex().h(17).flex_none().items_center().child(r ? svg(`${MOD}/icons/${e.icon}.svg`).size(14).flex_none().text_color(t.muted) : h_flex().w(14).justify_center().child(chevron())))
-      .child(v_flex().flex_1().min_w(0).gap(2)
-        .child(h_flex().h(17).min_w(0).gap(6).items_center()
+      .child(h_flex().h(18).w(14).flex_none().items_center().justify_center().child(r ? svg(`${MOD}/icons/${e.icon}.svg`).size(14).flex_none().text_color(t.muted) : this.foldArrow(e, t)))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(h_flex().h(18).min_w(0).gap(6).items_center()
           .when(Boolean(a?.pinned), (el) => el.child(svg(`${MOD}/icons/pin.svg`).size(12).flex_none().text_color(t.accent)))
-          .child(label(e.title).flex_1().text_size(TEXT.body).font_medium().text_color(r?.gone ? t.muted : t.foreground))
-          .when(Boolean(r?.gone), (el) => el.child(badge(t, undefined, "Missing file", { color: t.ansi3 })))
-          .child(badge(t, undefined, r ? r.kindLabel : String(e.count), { mono: !r }))
-          .child(mono(div().flex_none().min_w(38).text_right().text_size(TEXT.label).text_color(t.dim).child(e.when))))
-        .child(label(crumbs).text_size(TEXT.label).text_color(t.dim)));
+          .child(label(e.title).text_size(TEXT.body).font_medium().text_color(r?.gone ? t.muted : t.foreground))
+          .when(internal, (el) => el.child(badge(t, undefined, "Internal")))
+          .when(Boolean(r?.gone), (el) => el.child(badge(t, undefined, "Missing file", { color: t.ansi3 }))))
+        .child(label([e.kinds ?? r.kindLabel, e.crumbs.join(" \u203a ")].filter(Boolean).join(" \u00b7 ")).text_size(TEXT.label).text_color(t.dim))
+        .when(Boolean(r), (el) => el.tooltip(r.gone ? `No longer on disk: ${shortPath(r.path, home(), 64)}` : r.url ?? shortPath(r.path, home(), 64))))
+      // The date and the actions share one slot, wide enough for either.
+      .child(h_flex().relative().h(18).flex_none().min_w(r ? 64 : 0).gap(6).items_center().justify_end()
+        .when(!r, (el) => el.child(badge(t, undefined, String(e.count), { mono: true })))
+        .child(when.opacity(offer ? 0 : 1))
+        .when(offer, (el) => el.child(this.entryActions(e, t))));
+  }
+
+  // One line at any width: what the keys do to a line first, then the rest where there's room.
+  calendarHints(t) {
+    const w = this.panelWidth;
+    return this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["a"], "annotate"], [["p"], "pin"], [["x"], "remove"],
+      ...(w >= 480 ? [[["<", ">"], "month"]] : []), ...(w >= 720 ? [[["v"], "cards"], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]] : [])]).h(BADGE.sm.h).overflow_hidden();
   }
 
   moreLine(n, t) { return div().flex_none().py(8).text_size(TEXT.label).text_color(t.dim).text_center().child(`${n} more\u2026`); }
@@ -3358,7 +3450,9 @@ export default class Mentions extends View {
     const cards = this.projectLayout === "cards", cols = this.gridCols();
     const rows = v.rows.slice(0, this.projectRows), more = v.rows.length - rows.length;
     return v_flex().flex_1().min_h(0).w_full()
-      .child(this.pills(t, "m-kinds", "m-kind", ARTIFACT_KINDS, v.kind, v.counts, (kind, cx) => this.setProjectUI({ kind }, cx)))
+      .child(h_flex().flex_none().w_full().items_start()
+        .child(this.pills(t, "m-kinds", "m-kind", ARTIFACT_KINDS, v.kind, v.counts, (kind, cx) => this.setProjectUI({ kind }, cx)).flex_1().min_w(0))
+        .child(div().flex_none().pt(6).pr(12).child(this.audienceSwitch(t))))
       .when(this.pui.tagsOpen || Boolean(this.pui.tag), (el) => el.child(this.tagBar(v, t)))
       .child(this.projectLayout === "calendar" && v.total > 0 ? this.calendarPage(v, t) : v_flex().id(cards ? "m-project-grid" : "m-project-list").flex_1().min_h(0).w_full().px(cards ? 10 : 6).py(4).gap(cards ? 8 : 1).overflow_y_scrollbar().track_scroll(this.projectScroll)
         .on_mouse_down("left", () => { this.usingKeys = false; this.listFocus.focus(); })
@@ -3381,14 +3475,13 @@ export default class Mentions extends View {
   projectInspector(v, t) {
     const r = v.cur;
     if (!r) return null;
-    const title = v.entry?.title ?? r.name;
     const a = r.artifact, busy = this.busy.has(r.id), armed = this.armed === r.id, cards = this.projectLayout === "cards";
     const act = (key, text, icon, shown = key) => actionButton(t, { id: `saved-${key}`, text, icon, key: shown, primary: key === "enter", onClick: (_e, cx) => this.act(key, r, cx) });
     return v_flex().id("m-project-detail").flex_none().gap(6).px(12).py(10)
       .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "05")).text_size(TEXT.body)
-      .child(label(title).font_semibold().text_size(TEXT.title).text_color(t.foreground).when(title !== r.name, (el) => el.tooltip(r.name)))
-      // A card already shows its summary, so the grid gets the room; so does the Calendar's list, under its month.
-      .when(Boolean(a.summary) && !cards && !(v.cal && this.panelWidth < CAL_BESIDE), (el) => el.child(div().max_h(51).overflow_hidden().whitespace_normal().line_height("17px").text_color(t.muted).child(a.summary)))
+      .child(label(r.name).font_semibold().text_size(TEXT.title).text_color(t.foreground))
+      // A card already shows its summary, so the grid gets the room.
+      .when(Boolean(a.summary) && !cards, (el) => el.child(div().max_h(51).overflow_hidden().whitespace_normal().line_height("17px").text_color(t.muted).child(a.summary)))
       .child(mono(label(r.isUrl ? r.url : shortPath(r.path, home(), 64)).text_size(TEXT.label).text_color(t.dim)).tooltip(r.url ?? r.path))
       .when(r.gone, (el) => el.child(div().text_size(TEXT.label).text_color(t.muted).child("The file is no longer on disk.")))
       .child(h_flex().flex_wrap().items_center().gap(4)
@@ -4026,10 +4119,11 @@ export default class Mentions extends View {
       // Asked for here, so only what is on screen gets a picture; each file is tried once, and a pass with nothing to do is cheap.
       if (this.inProjectCards() && !checking()) this.cacheArtifacts(v, cx);
       return el.child(this.projectList(v, t))
-        .when(Boolean(v.cur), (s) => s.child(this.projectInspector(v, t)))
+        // The Calendar's lines open on a click and carry their own actions, so its list gets this room.
+        .when(Boolean(v.cur) && !this.inCalendar(), (s) => s.child(this.projectInspector(v, t)))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], nextLayout(this.projectLayout).label.toLowerCase()], ...(this.inCalendar() ? [[["<", ">"], "month"]] : []), [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])))
+          .child(this.inCalendar() ? this.calendarHints(t) : this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], nextLayout(this.projectLayout).label.toLowerCase()], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])))
         .when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     if (inFiles) {

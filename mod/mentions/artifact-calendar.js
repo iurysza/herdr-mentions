@@ -253,7 +253,7 @@ export function buildCalendar(rows, cal, { now = Date.now(), projectName = (s) =
       if (g.items.length === 1) { entries.push(item(lead, id, 1, [...from, ...sourceCrumbs(a)])); continue; }
       const gid = `${section}:bundle:${g.key}`;
       opened[gid] = cal.open[gid] ?? unfold;
-      entries.push({ id: gid, gid, type: "bundle", isHeader: true, depth: 1, parentId: id, isClosed: !opened[gid], title: g.title, count: g.items.length, crumbs: from,
+      entries.push({ id: gid, gid, type: "bundle", isHeader: true, depth: 1, parentId: id, isClosed: !opened[gid], title: g.title, count: g.items.length, crumbs: from, internal: g.items.every((x) => x.row.artifact.audience === "internal"),
         kinds: kindSummary(g.items), when: when(g.items.reduce((b, x) => x.at > b.at ? x : b)) });
       // The bundle's own line names the project and card once for all of them.
       if (opened[gid]) for (const x of g.items) entries.push(item(x, gid, 2, sourceCrumbs(x.row.artifact).length ? sourceCrumbs(x.row.artifact) : [x.row.artifact.url ?? baseName(x.row.artifact.path)]));

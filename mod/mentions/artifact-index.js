@@ -29,7 +29,10 @@ export const PROJECT_LAYOUTS = [{ key: "cards", label: "Cards" }, { key: "list",
 /** The layout `v` goes to next. */
 export const nextLayout = (key) => PROJECT_LAYOUTS[(PROJECT_LAYOUTS.findIndex((l) => l.key === key) + 1) % PROJECT_LAYOUTS.length];
 
-export const freshProjectUI = () => ({ q: "", kind: "all", tag: null, pinned: false, tagsOpen: false, sel: null });
+/** Whose artifacts show: Iury's own, or also what agents hand each other. The first is the default. */
+export const AUDIENCES = [{ key: "user", label: "For me" }, { key: "all", label: "All" }];
+
+export const freshProjectUI = () => ({ audience: "user", q: "", kind: "all", tag: null, pinned: false, tagsOpen: false, sel: null });
 
 // One record as the view uses it, or null when it can't be opened or named to the CLI. `project` is the folder it was read
 // from, whatever the record says.
@@ -42,6 +45,8 @@ function record(raw, project) {
     id: raw.id, project, path, url,
     title: text(raw.title) ?? (url || baseName(path)),
     kind: KIND_IDS.has(raw.kind) ? raw.kind : "other",
+    // Anything but "internal" is for the user: records from before there was an audience have none.
+    audience: raw.audience === "internal" ? "internal" : "user",
     source: url ? "url" : raw.source === "bundle" ? "bundle" : "file",
     previewMode: text(raw.previewMode) ?? "",
     exists: raw.exists !== false,
@@ -145,15 +150,18 @@ const hay = (a) => [a.title, a.summary, a.tags.join(" "), a.path, a.url, a.cardI
 
 /**
  * The rows for the filters in `ui`, in the order given (sortArtifacts). Every word of the search must match the title, summary,
- * tags, path or URL, or card. Each count is what its pill would show with the other filters kept.
+ * tags, path or URL, or card. Each count is what its pill would show with the other filters kept. `total` is what the audience
+ * holds before the other filters, and `hidden` how many internal artifacts pass them but not the audience.
  */
-export function buildProjectRows(artifacts, { q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now()) {
+export function buildProjectRows(artifacts, { audience = "user", q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now()) {
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const found = artifacts.filter((a) => {
+  const mine = audience === "all" ? artifacts : artifacts.filter((a) => a.audience !== "internal");
+  const hit = (a) => {
     if (!words.length) return true;
     const h = hay(a);
     return words.every((w) => h.includes(w));
-  });
+  };
+  const found = mine.filter(hit);
   const active = KIND_IDS.has(kind) ? kind : "all";
   const inKind = (a) => active === "all" || a.kind === active, inTag = (a) => !tag || a.tags.includes(tag), inPin = (a) => !pinned || a.pinned;
   const counts = Object.fromEntries(ARTIFACT_KINDS.map((k) => [k.id, 0])), tagCount = new Map();
@@ -162,8 +170,10 @@ export function buildProjectRows(artifacts, { q = "", kind = "all", tag = null, 
     if (inKind(a) && inPin(a)) for (const x of a.tags) tagCount.set(x, (tagCount.get(x) ?? 0) + 1);
   }
   const tags = [...tagCount].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1));
-  const rows = found.filter((a) => inKind(a) && inTag(a) && inPin(a)).map((a) => artifactRow(a, now));
-  return { rows, counts, tags, kind: active, total: artifacts.length, filtered: Boolean(words.length || active !== "all" || tag || pinned) };
+  const passes = (a) => inKind(a) && inTag(a) && inPin(a);
+  const rows = found.filter(passes).map((a) => artifactRow(a, now));
+  const hidden = mine === artifacts ? 0 : artifacts.filter((a) => a.audience === "internal" && hit(a) && passes(a)).length;
+  return { rows, counts, tags, kind: active, total: mine.length, hidden, filtered: Boolean(words.length || active !== "all" || tag || pinned) };
 }
 
 // ---- saving a session's mention, and the CLI ----
