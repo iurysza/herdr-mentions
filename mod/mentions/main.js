@@ -13,7 +13,7 @@ import { alpha } from "./fb/color.js";
 import { button } from "./fb/button.js";
 import { TEXT, RADIUS, ROW, BADGE } from "./fb/tokens.js";
 import { badge, blank, clearButton, count, field, rowFill, sectionHead, sectionLabel, segmented } from "./fb/parts.js";
-import { resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
+import { DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotatorSession } from "./fb/fb-actions.js";
 import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, markdownExcerpt, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
@@ -24,6 +24,16 @@ import { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, month
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
 const sh = (script, args = [], on = null) => on ? exec("sh", ["-c", script, "sh", ...args], { on }) : exec("sh", ["-c", script, "sh", ...args]);
+// macOS `open`, throwing when it fails. A page (`browser`) tries Zen Browser first, then the default app when Zen is missing or fails.
+const ZEN_BUNDLE = "app.zen-browser.zen";
+const isHtmlFile = (path) => /\.html?$/i.test(path ?? "");
+// What may go to the browser: web links, and file URLs of HTML pages only (a plain open of any other file URL could launch an app).
+const isBrowserUrl = (url) => /^https?:\/\//i.test(url ?? "") || /^file:\/\/\/[^?#]+\.html?(?:[?#]|$)/i.test(url ?? "");
+async function macOpen(args, { browser = false } = {}) {
+  if (browser && (await exec("/usr/bin/open", ["-b", ZEN_BUNDLE, ...args]).catch(() => null))?.code === 0) return;
+  const r = await exec("/usr/bin/open", args);
+  if (r?.code !== 0) throw new Error(r?.stderr?.trim() || `open exited with code ${r?.code}`);
+}
 const sqlQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
 const cwdVariants = (cwd) => {
   if (!cwd) return [];
@@ -884,6 +894,7 @@ export default class Mentions extends View {
       id: "m-fb",
       flatten: false,
       placeholder: "Filter files and links…",
+      actions: this.fileBrowserActions(),
       adapter: this.fileBrowserAdapter(),
     }, cx);
     if (checking()) return;
@@ -946,6 +957,12 @@ export default class Mentions extends View {
       return this.browser.listFocus;
     }
     return this.listFocus;
+  }
+
+  // The file browser's built-in actions, with "open" going through ours: links and HTML files try Zen first.
+  fileBrowserActions() {
+    const open = (node) => node.kind === "url" ? this.openExternally(node.url) : this.openDefault(node.path);
+    return DEFAULT_ACTIONS.map((a) => a.id === "open" ? { ...a, run: open } : a);
   }
 
   fileBrowserAdapter() {
@@ -1148,9 +1165,8 @@ export default class Mentions extends View {
   }
 
   openExternally(url) {
-    if (!/^https?:\/\//i.test(url ?? "")) return null;
-    return exec("/usr/bin/open", [url])
-      .then(res => { if (res?.code !== 0) throw new Error(res?.stderr?.trim() || `open exited with code ${res?.code}`); })
+    if (!isBrowserUrl(url)) return null;
+    return macOpen([url], { browser: true })
       .catch(e => notify({ title: "Couldn't open this link", body: String(e), level: "error" }));
   }
 
@@ -2192,12 +2208,11 @@ export default class Mentions extends View {
   openDefault(absPath, on = this.machine()) {
     if (on) {
       return this.localCopy(absPath, on).then((local) => local
-        ? exec("/usr/bin/open", ["--", local]).then(r => { if (r.code !== 0) throw new Error(r.stderr.trim() || `open exited with code ${r.code}`); })
+        ? macOpen(["--", local], { browser: isHtmlFile(absPath) })
         : Promise.reject(new Error(`Couldn't copy it from ${on}.`)))
         .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
     }
-    return exec("/usr/bin/open", ["--", absPath])
-      .then(r => { if (r.code !== 0) throw new Error(r.stderr.trim() || `open exited with code ${r.code}`); })
+    return macOpen(["--", absPath], { browser: isHtmlFile(absPath) })
       .catch(e => notify({ title: "Couldn't open this file", body: String(e), level: "error" }));
   }
 
@@ -3019,7 +3034,7 @@ export default class Mentions extends View {
       if (key === "]") { this.stepPreview(1, cx); return true; }
       if (key === "s") { this.togglePreviewSource(cx); return true; }
       if (key === "o") {
-        if (this.previewItem.isUrl) exec("open", [this.previewItem.url]);
+        if (this.previewItem.isUrl) this.openExternally(this.previewItem.url);
         else this.openDefault(this.previewItem.path, this.machineOf(this.previewItem));
         return true;
       }
@@ -4085,8 +4100,8 @@ export default class Mentions extends View {
       if (st.external) return this.openExternally(r.url);
       if (isPlannotator && plannotatorUrl) {
         if (st.plannotator) st.plannotator.detached = true;
-        exec("open", [plannotatorUrl]);
-      } else if (r.isUrl) exec("open", [this.bNav.url || r.url]);
+        this.openExternally(plannotatorUrl);
+      } else if (r.isUrl) this.openExternally(isBrowserUrl(this.bNav.url) ? this.bNav.url : r.url);
       else this.openDefault(r.path, this.machineOf(r));
     };
     const nav = this.previewNav();

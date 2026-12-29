@@ -31,6 +31,9 @@ ${strip("artifact-search.js")}
 ${strip("artifact-index.js")}; return { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside, ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const calendar = new Function("model", `const { baseName, clock, safeSlice } = model;
 ${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick };`)(model);
+// How a page opens: Zen Browser first, then plain open.
+const zen = (...args) => ({ command: "/usr/bin/open", args: ["-b", "app.zen-browser.zen", ...args] });
+const opened = (...args) => ({ command: "/usr/bin/open", args });
 const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R", name: "relatório's draft.txt" };
 
@@ -181,10 +184,77 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.act("enter", url, cx), true);
     assert.equal(previewed, url);
     assert.equal(mod.act("o", url, cx), true);
-    assert.deepEqual(launched, [{ command: "/usr/bin/open", args: [url.url] }]);
+    assert.deepEqual(launched, [zen(url.url)]);
     assert.deepEqual(calls, []);
     assert.equal(mod.act("e", url, cx), false);
     assert.equal(mod.act("e", { ...row, isImg: true }, cx), false);
+  });
+
+  // Every way a page leaves the panel, with what `open` gets for it.
+  const PAGE = "/Users/u/out/Report.HTML", LINK = "https://example.com/a", MOVED = "https://example.com/b", NOTE = "http://localhost:61726/s/1";
+  const t0 = new Proxy({}, { get: () => "#808080" });
+  const byId = (node, id) => !node || typeof node !== "object" ? null : node.ops?.id === id ? node : (node.kids || []).reduce((f, c) => f ?? byId(c, id), null);
+  const link = { ...row, path: null, isUrl: true, url: LINK, name: "a" }, page = { ...row, path: PAGE, name: "Report.HTML" };
+  const previewing = (mod, r, st, nav = "") => {
+    mod.state = {};
+    Object.assign(mod, { previewItem: r, previewOn: null, previewState: { mode: "preview", ...st }, bNav: { url: nav, title: "" }, externalDomains: [], splitCalendar: () => false, previewNav: () => null, browserViewport: () => element() });
+  };
+  const button = async (mod) => { const b = byId(mod.previewView(t0), "m-p-ext"); assert.ok(b, "the preview has an open button"); await b.ops.on_click({}, {}); };
+  const files = (node) => async (mod) => { const { cx, tasks } = makeCx(); mod.init({}, cx); tasks.length = 0; mod.state = {}; mod.browser.runAction("open", node, cx); await Promise.all(tasks); };
+  const pages = {
+    "openExternally, web link": [[LINK], (mod) => mod.openExternally(LINK)],
+    "openExternally, file URL": [["file:///a/b%20c.html#x"], (mod) => mod.openExternally("file:///a/b%20c.html#x")],
+    "o on a link": [[LINK], (mod) => mod.act("o", link, {})],
+    "o on an HTML file": [["--", PAGE], (mod) => { mod.state = {}; mod.act("o", page, {}); }],
+    "o in a link preview": [[LINK], (mod) => { previewing(mod, link, { kind: "url" }); mod.key("o", {}); }],
+    "o in an HTML preview": [["--", PAGE], (mod) => { previewing(mod, page, { kind: "html" }); mod.key("o", {}); }],
+    "button on a link preview, at the page it moved to": [[MOVED], (mod) => { previewing(mod, link, { kind: "url" }, MOVED); return button(mod); }],
+    "button on a link preview showing no web page": [[LINK], (mod) => { previewing(mod, link, { kind: "url" }, "about:blank"); return button(mod); }],
+    "button on a listed site's preview": [[LINK], (mod) => { previewing(mod, link, { kind: "url", external: true }); return button(mod); }],
+    "button on an HTML preview": [["--", PAGE], (mod) => { previewing(mod, page, { kind: "html" }); return button(mod); }],
+    "button on a Plannotator preview": [[NOTE], (mod) => { previewing(mod, page, { kind: "plannotator", plannotator: { url: NOTE } }); return button(mod); }],
+    "Files tab, link": [[LINK], files({ id: "l", kind: "url", url: LINK, name: "a" })],
+    "Files tab, HTML file": [["--", "/a/b.htm"], files({ id: "h", kind: "file", path: "/a/b.htm", name: "b.htm" })],
+  };
+  const opensOf = (launched) => launched.filter((l) => l.command.endsWith("open"));
+  const settleOpens = () => new Promise((done) => setImmediate(done));
+
+  await check("every page opens in Zen Browser first, and only there when Zen takes it", async () => {
+    for (const [name, [args, go]] of Object.entries(pages)) {
+      const { mod, launched, notices } = make();
+      await go(mod);
+      await settleOpens();
+      assert.deepEqual(opensOf(launched), [zen(...args)], name);
+      assert.deepEqual(notices, [], name);
+    }
+  });
+
+  await check("without Zen, or when it fails, every page falls back to plain open; one notice if that fails too", async () => {
+    for (const [name, [args, go]] of Object.entries(pages)) {
+      for (const how of ["exits non-zero", "rejects", "both fail"]) {
+        const { mod, launched, notices } = make({ result: (command, a) => {
+          if (command !== "/usr/bin/open" || (a[0] !== "-b" && how !== "both fail")) return { code: 0, stdout: "", stderr: "" };
+          if (how === "rejects") return Promise.reject(new Error("spawn failed"));
+          return { code: 1, stdout: "", stderr: "Unable to find application" };
+        } });
+        await go(mod);
+        await settleOpens();
+        assert.deepEqual(opensOf(launched), [zen(...args), opened(...args)], `${name}: Zen ${how}`);
+        assert.equal(notices.length, how === "both fail" ? 1 : 0, `${name}: Zen ${how}`);
+      }
+    }
+  });
+
+  await check("files that aren't HTML keep their default app, and unsafe URLs never reach open", async () => {
+    for (const path of ["/a/x.pdf", "/a/x.png", "/a/x.md", "/a/x.html.txt", "/a/html", "/a/page.html/notes.md"]) {
+      const { mod, launched } = make();
+      await mod.openDefault(path, null);
+      await files({ id: "f", kind: "file", path, name: "f" })(mod);
+      assert.deepEqual(opensOf(launched), [opened("--", path), opened("--", path)], path);
+    }
+    const { mod, launched } = make();
+    for (const url of ["javascript:alert(1)", "javascript:alert(1)//https://x.com/a.html", "file:///Applications/Calculator.app", "file:///a/run.command", "file:///a/run.command?x.html", "-a", "", null]) assert.equal(mod.openExternally(url), null, String(url));
+    assert.deepEqual(launched, []);
   });
 
   await check("inspector offers Preview, Annotate, Neovim, Default app, and Copy path — with Herdr Files and Diff removed", () => {
@@ -409,7 +479,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.browser.selectedNode()?.url, "https://github.com/o/r");
     assert.equal(mod.browser.key("enter", cx), true);
     assert.equal(mod.browser.isPreviewOpen(), false, "external URL does not stay in preview");
-    assert.deepEqual(launched.at(-1), { command: "/usr/bin/open", args: ["https://github.com/o/r"] });
+    assert.deepEqual(launched.at(-1), zen("https://github.com/o/r"));
 
     // Esc clears filter first, then returns to tracked terminal pane.
     mod.browser.state = { ...mod.browser.state, query: "app" };
@@ -649,7 +719,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.previewItem ?? null, null);
     const lookups = launched.filter((c) => /# LINK_LOOKUP/.test(c.args[1] ?? "")), opens = () => launched.filter((c) => !lookups.includes(c));
     assert.deepEqual(lookups.map((c) => c.args.slice(4)), [[open.url]], "a listed site isn't even looked up in the picture cache");
-    assert.deepEqual(opens(), [{ command: "/usr/bin/open", args: [pr.url] }, { command: "/usr/bin/open", args: [jira.url] }]);
+    assert.deepEqual(opens(), [zen(pr.url), zen(jira.url)]);
     // The card draws the unfurl face with the URL's title, and the hover mark shows only while hovered.
     const t = new Proxy({}, { get: () => "#808080" });
     assert.ok(texts(mod.artifactThumb(pr, t)).includes("sumup/mobile-platform-images #81"));
@@ -730,6 +800,11 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(launched.length, 1, "copied once");
     await mod.openDefault(src);
     assert.deepEqual(launched[1], { command: "/usr/bin/open", args: ["--", copy] });
+    // A linked machine's HTML page is copied here, then goes to Zen.
+    const web = make({ result: { code: 0, stdout: "ok", stderr: "" } });
+    Object.assign(web.mod, { cacheId: "v1", remoteCopies: new Map(), state: { machine: "jetson-nano", home: "/home/remote" } });
+    await web.mod.openDefault("/home/remote/report.html");
+    assert.deepEqual(web.launched[1], zen("--", await web.mod.localCopy("/home/remote/report.html")));
     // Enter on a remote file previews it (Herdr Files and Neovim are this Mac's), and no Neovim is offered.
     let previewed = null;
     mod.openPreview = (r) => { previewed = r; };
