@@ -22,12 +22,14 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 const model = (() => {
   const c = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(__dirname, "model.js"), "utf8").replace(/^export (function|const) /gm, "$1 ")
-    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, markdownExcerpt, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf };", c);
+    + "\nglobalThis.m = { parseJson, safeSlice, removeDomain, GONE, SLIM_SKIP_PERL, AGENTS, THUMB_W, THUMB_H, audioProgress, formatAudioTime, nextAudioRate, coverPlan, coverRect, pdfPageCount, textFace, DEFAULT_EXTERNAL_DOMAINS, externalDomains, linkCard, markdownExcerpt, opensExternally, canAnnotateInPlannotator, describeProblem, describePreviewProblem, shortPath, remoteCachePath, splitAddress, pickRow, previewKind, previewSequence, artifactCategory, fileTypeLabel, buildFileBrowserRoots, buildView, buildRows, selectIn, stepKey, baseName, editorLanguage, ageOf, clock };", c);
   return c.m;
 })();
 // artifact-index.js as main.js imports it, in a scope of its own over the same model.
 const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind } = model;
-${strip("artifact-index.js")}; return { ARTIFACT_KINDS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
+${strip("artifact-index.js")}; return { ARTIFACT_KINDS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
+const calendar = new Function("model", `const { baseName, clock, safeSlice } = model;
+${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick };`)(model);
 const FILE = "/Users/u/work tree/relatório's draft.txt";
 const row = { path: FILE, line: 42, isUrl: false, isImg: false, kind: "R", name: "relatório's draft.txt" };
 
@@ -83,6 +85,7 @@ function make({ result = { code: 0, stdout: "", stderr: "" }, error = null, over
     ...fbCtx.__fb,
     ...model,
     ...saved,
+    ...calendar,
     extractHtmlTitle: () => "T",
     ARTIFACT_CATEGORIES: [
       { id: "all", label: "All" }, { id: "images", label: "Images" }, { id: "videos", label: "Videos" },
@@ -1377,6 +1380,79 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       }
       mod.setScope("session", cx);
       assert.equal(mod.key("v", cx), false, "v is the Project scope's own");
+    });
+  });
+
+  await check("v goes Cards, List, Calendar and round again; c opens the Calendar; the filters and the selection stay", async () => {
+    await projectView({ app: indexText(rec(1), rec(2, { kind: "spec" }), rec(3, { kind: "spec" })) }, async ({ mod, cx }) => {
+      mod.cacheArtifacts = () => {};
+      const seen = [mod.projectLayout], drawn = () => allIds(mod.render(cx));
+      mod.setProjectUI({ kind: "spec" }, cx);
+      mod.key("j", cx);
+      const sel = mod.projectView().selId;
+      for (let i = 0; i < 3; i++) { mod.key("v", cx); seen.push(mod.projectLayout); mod.render(cx); }
+      assert.deepEqual(seen, ["cards", "list", "calendar", "cards"]);
+      assert.deepEqual([mod.projectView().selId, mod.pui.kind], [sel, "spec"]);
+      assert.ok(!drawn().includes("m-cal-month"));
+      mod.key("c", cx);
+      assert.equal(mod.projectLayout, "calendar");
+      assert.ok(drawn().includes("m-cal-month") && drawn().includes("m-cal-prev"));
+      assert.ok(!drawn().some((id) => /^m-(card|saved)-app/.test(id)));
+      findId(mod.render(cx), "m-layout-list").ops.on_click({}, cx);
+      assert.ok(!drawn().includes("m-cal-month") && drawn().includes("m-project-list"));
+      mod.setScope("session", cx);
+      assert.equal(mod.key("c", cx), false, "c is the Project scope's own");
+    });
+  });
+
+  await check("Calendar: a day and a week filter and let go, months turn, folds open, and the artifact keys still act", async () => {
+    const day = (n, o = {}) => ({ createdAt: `2026-12-${n}T12:00:00Z`, updatedAt: `2026-12-${n}T12:00:00Z`, ...o });
+    await projectView({ app: indexText(rec(1, day("08")), rec(2, day("09", { title: "Scout 01 a", cardId: "crd_01ABCDEFGHIJ" })), rec(3, day("09", { title: "Scout 02 b", cardId: "crd_01ABCDEFGHIJ", createdAt: "2026-12-09T13:00:00Z", updatedAt: "2026-12-09T13:00:00Z" })), rec(4, day("22")), rec(5, { createdAt: "", updatedAt: "soon" })) }, async ({ mod, cx }) => {
+      mod.setProjectLayout("calendar", cx);
+      mod.setCalendar({ month: "2026-12" }, cx);
+      const press = (id) => { const el = findId(mod.render(cx), id); assert.ok(el, `${id} drawn`); el.ops.on_click({}, cx); };
+      const count = () => mod.calendarView().cal.count, words = () => texts(mod.render(cx));
+      assert.equal(count(), 4);
+      assert.ok(words().includes("1 undated") && words().includes("December 2026"));
+      press("m-cal-2026-12-09");
+      assert.equal(count(), 2);
+      press("m-cal-2026-W50");
+      assert.equal(count(), 3);
+      press("m-cal-2026-W50");
+      assert.deepEqual([count(), mod.cal.pick], [4, null]);
+      press("m-cal-2026-12-09");
+      press("m-cal-2026-12-09");
+      assert.equal(count(), 4);
+      press("m-cal-next");
+      assert.equal(mod.calendarView().cal.month, "2027-01");
+      assert.ok(words().includes("Nothing in January 2027"), JSON.stringify(words()));
+      press("m-cal-latest");
+      assert.deepEqual([mod.cal.month, mod.cal.pick, count()], ["2026-12", "2026-12-22", 1]);
+      mod.key("<", cx);
+      assert.equal(mod.calendarView().cal.month, "2026-11");
+      press("m-cal-today");
+      assert.equal(mod.cal.pick, calendar.dayOf(Date.now()));
+      mod.setCalendar({ month: "2026-12", pick: "2026-12-09" }, cx);
+      const v = mod.calendarView();
+      assert.deepEqual([v.entry.type, v.cur], ["bundle", null], "the keyboard starts on the bundle, which has no actions");
+      assert.ok(!words().includes("Annotate") && !words().includes("Remove"));
+      mod.key("enter", cx);
+      mod.key("j", cx);
+      const did = [];
+      Object.assign(mod, { openPreview: (r) => did.push(r.name), openPlannotator: (r) => did.push(`a ${r.name}`), togglePin: (r) => did.push(`p ${r.name}`), removeArtifact: (r) => did.push(`x ${r.name}`) });
+      const on = mod.calendarView().cur;
+      on.gone = false;
+      for (const k of ["enter", "a", "p", "x"]) assert.equal(mod.key(k, cx), true, k);
+      assert.deepEqual(did, ["Scout 02 b", "a Scout 02 b", "p Scout 02 b", "x Scout 02 b"]);
+      assert.deepEqual(plain(mod.shownRows().map((r) => r.name)), ["Scout 02 b", "Scout 01 a"], "Prev and Next walk what the Calendar shows");
+      mod.command("calendar:2026-12-08", cx);
+      assert.deepEqual([mod.cal.pick, count()], ["2026-12-08", 1], "a script names a day as a click picks it");
+      mod.command("calendar:2026-W50", cx);
+      assert.equal(count(), 3);
+      press("m-cal-section:created");
+      assert.equal(mod.calendarView().cal.entries.length, 1);
+      mod.panelWidth = 900;
+      assert.ok(findId(mod.render(cx), "m-cal-month"), "drawn beside the list too");
     });
   });
 

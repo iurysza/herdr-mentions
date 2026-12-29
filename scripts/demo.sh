@@ -3,6 +3,7 @@
 # to read and a project index. Its own app home, core and HOME; the live app, its keys and its layout are never touched.
 #
 #   demo.sh up            start it (NEXUS_BIN: a nexus with `artifact`; default: the one on PATH)
+#   demo.sh calendar      swap the index for a synthetic month, for the Calendar
 #   demo.sh sync          copy the mod in again
 #   demo.sh do <cmd...>   run herdr-app, herdr-ctl, hc or nexus inside it
 #   demo.sh down          stop it and delete it
@@ -78,6 +79,7 @@ SVG
 
 case ${1-} in
   up) up ;;
+  calendar) node "$repo/scripts/demo-calendar.mjs" "$P/artifacts" ;;
   sync) sync ;;
   do) shift; run "$@" ;;
   down)
@@ -87,5 +89,5 @@ case ${1-} in
     # Its Chrome can outlive it; the profile folder names this demo's alone.
     pkill -f -- "--user-data-dir=$A/data/mentions-browser/profile" || true
     sh "$room" down ;;
-  *) sed -n '2,8p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,9p' "$0" >&2; exit 2 ;;
 esac

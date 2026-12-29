@@ -25,7 +25,9 @@ const isWeb = (url) => /^https?:\/\/[^/?#\s]/i.test(url ?? "");
 export const isSlug = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
 
 /** How the Project scope draws its rows; the first is the default. */
-export const PROJECT_LAYOUTS = [{ key: "cards", label: "Cards" }, { key: "list", label: "List" }];
+export const PROJECT_LAYOUTS = [{ key: "cards", label: "Cards" }, { key: "list", label: "List" }, { key: "calendar", label: "Calendar" }];
+/** The layout `v` goes to next. */
+export const nextLayout = (key) => PROJECT_LAYOUTS[(PROJECT_LAYOUTS.findIndex((l) => l.key === key) + 1) % PROJECT_LAYOUTS.length];
 
 export const freshProjectUI = () => ({ q: "", kind: "all", tag: null, pinned: false, tagsOpen: false, sel: null });
 
@@ -45,6 +47,7 @@ function record(raw, project) {
     exists: raw.exists !== false,
     tags: [...new Set(list(raw.tags).filter((x) => text(x)))],
     summary: text(raw.summary), pinned: raw.pinned === true, cardId: text(raw.cardId),
+    taskId: text(raw.taskId), sessionId: text(raw.sessionId), createdAt: text(raw.createdAt) ?? "",
     updatedAt: text(raw.updatedAt) ?? text(raw.createdAt) ?? "",
   };
 }
