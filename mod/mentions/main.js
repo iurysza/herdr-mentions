@@ -693,6 +693,20 @@ while [ $# -ge 2 ]; do
   n=$n.png
   if [ -s "$d/$n" ]; then touch "$d/$n"; printf 'hit\\t%s\\n' "$n"; else printf 'miss\\t%s\\n' "$n"; fi
 done`;
+// A link's picture is kept until the day ends, so reopening the panel doesn't visit every link again. The day is in the
+// name, so a new picture never takes the path of one already drawn. $1 the cache folder, then URLs. One line per URL:
+// "hit|miss<TAB>name". A page on this Mac changes as you work on it, so it is never kept.
+const LINK_LOOKUP = `# LINK_LOOKUP
+PATH=$PATH:/sbin
+d=$1; shift; mkdir -p "$d" || exit 1
+day=$(date +%F)
+for u in "$@"; do
+  case $u in http://localhost*|https://localhost*|http://127.*|https://127.*|http://\\[::1\\]*|https://\\[::1\\]*) printf 'miss\\t\\n'; continue;; esac
+  n=$(printf '%s|%s' "$day" "$u" | md5 -q)
+  [ -n "$n" ] || { printf 'miss\\t\\n'; continue; }
+  n=link-$n.png
+  if [ -s "$d/$n" ]; then printf 'hit\\t%s\\n' "$n"; else printf 'miss\\t%s\\n' "$n"; fi
+done`;
 // Size path pairs: each readable file's first bytes after a \\036<index>\\037 mark.
 const READ_HEADS = `# EXCERPTS
 i=0; while [ $# -ge 2 ]; do [ -r "$2" ] && [ -f "$2" ] && { printf '\\036%s\\037' "$i"; head -c "$1" "$2" 2>/dev/null; }; i=$((i+1)); shift 2; done; true`;
@@ -855,9 +869,9 @@ export default class Mentions extends View {
       adapter: this.fileBrowserAdapter(),
     }, cx);
     if (checking()) return;
-    // Bound the shared caches: card pictures nobody looked up for 30 days, and QuickLook scratch folders a crashed
+    // Bound the shared caches: card pictures nobody looked up for 30 days, link pictures after 7, and QuickLook scratch folders a crashed
     // view left behind. Per-view files stay: a live view may still draw them, and close() removes its own.
-    sh('d="$1"; [ -d "$d" ] || exit 0; find "$d/thumbs" -type f -name "*.png" -mtime +30 -delete 2>/dev/null; find "$d" -maxdepth 1 -type d -name "*-ql" -mtime +1 -exec rm -rf {} + 2>/dev/null; true',
+    sh('d="$1"; [ -d "$d" ] || exit 0; find "$d/thumbs" -type f \\( -name "*.png" -mtime +30 -o -name "link-*.png" -mtime +7 \\) -delete 2>/dev/null; find "$d" -maxdepth 1 -type d -name "*-ql" -mtime +1 -exec rm -rf {} + 2>/dev/null; true',
       [`${appHome()}/${CACHE}`]).catch(() => null);
     try { cx.bind_keys(BROWSER_CLAIMED.map((k) => ({ keystroke: k, action: `mentions-browser::${k}`, context: BROWSER_CTX }))); } catch { /* ignore */ }
     if (p?.overlay) cx.timer.after(0, () => this.activeFocus()?.focus());
@@ -1468,6 +1482,19 @@ export default class Mentions extends View {
     return out;
   }
 
+  // The same for web links, by URL. Returns Map url -> {hit, name}.
+  async lookupLinks(rows) {
+    const out = new Map();
+    if (!rows.length) return out;
+    const res = await sh(LINK_LOOKUP, [`${appHome()}/${THUMBS}`, ...rows.map((r) => r.url)]).catch(() => null);
+    const lines = res?.code === 0 ? res.stdout.split("\n") : [];
+    rows.forEach((r, i) => {
+      const [state, name] = (lines[i] ?? "").split("\t");
+      if (/^link-[0-9a-f]+\.png$/.test(name ?? "")) out.set(r.url, { hit: state === "hit", name: `${THUMBS}/${name}`.slice(CACHE.length + 1) });
+    });
+    return out;
+  }
+
   // Read the head of several text/HTML files in one shell: one process per batch, not one per card.
   async readHeads(rows, on = this.machine()) {
     const res = await sh(READ_HEADS, rows.flatMap((r) => [String(r.previewKind === "html" ? 8192 : 16384), r.path]), on).catch(() => null);
@@ -1550,10 +1577,12 @@ export default class Mentions extends View {
         try {
           // Local files first ask the shared cache (one shell for the batch); hits draw at once, one notify for all.
           const local = on ? [] : qlTodo.filter((r) => r.previewKind !== "url" && r.path && !this.qlThumbs.has(this.thumbKey(r)) && !(r.artifact && /\.svg$/i.test(r.path)));
-          const known = await this.lookupThumbs(local);
+          const links = qlTodo.filter((r) => r.previewKind === "url" && !this.qlThumbs.has(this.thumbKey(r)));
+          const [known, knownLinks] = await Promise.all([this.lookupThumbs(local), this.lookupLinks(links)]);
+          const cachedAs = (r) => r.previewKind === "url" ? knownLinks.get(r.url) : known.get(r.path);
           let hits = 0;
-          for (const r of local) {
-            const t = known.get(r.path);
+          for (const r of [...local, ...links]) {
+            const t = cachedAs(r);
             if (t?.hit) { this.qlThumbs.set(this.thumbKey(r), `${CACHE}/${t.name}`); hits++; }
           }
           if (hits && !this.closed) cx.notify();
@@ -1568,7 +1597,7 @@ export default class Mentions extends View {
               : r.previewKind === "image" ? this.generateImageCover(r.path, on)
               : this.generateQuickLook(r.path, 960, true, on)).catch(() => null);
             // Made under this view's name, then moved into the shared cache whole, so another view never draws half a crop.
-            const dest = known.get(r.path)?.name;
+            const dest = cachedAs(r)?.name;
             if (rel && dest) {
               const dir = `${appHome()}/${CACHE}`;
               const res = await sh('mkdir -p "$(dirname "$2")" && mv -f "$1" "$2" && printf ok', [`${appHome()}/${rel}`, `${dir}/${dest}`]).catch(() => null);

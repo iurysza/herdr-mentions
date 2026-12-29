@@ -494,6 +494,21 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     assert.equal(mod.qlThumbs.get("/r/b.png"), "cache/mentions/thumbs/def.png", "and stored under its shared name");
   });
 
+  await check("a kept link picture is drawn without shooting the link again, and a new one is stored under its shared name", async () => {
+    const urls = ["https://a.test/", "https://b.test/"], names = ["0", "1"].map((c) => `link-${c.repeat(32)}.png`);
+    const { mod } = make({ result: (cmd, args) => /# LINK_LOOKUP/.test(args?.[1] ?? "")
+      ? { code: 0, stdout: `hit\t${names[0]}\nmiss\t${names[1]}\n`, stderr: "" } : { code: 0, stdout: "ok", stderr: "" } });
+    Object.assign(mod, { externalDomains: [], qlThumbs: new Map(), htmlTitles: new Map(), excerpts: new Map(), pdfPages: new Map(), closed: false, cacheId: "c", cacheSerial: 0, state: {} });
+    mod.view = () => ({ view: "artifacts", rows: urls.map((url) => ({ url, previewKind: "url", isUrl: true })) });
+    const shot = [];
+    mod.generateLinkShot = async (u) => { shot.push(u); return "cache/one.png"; };
+    const { cx, tasks } = makeCx();
+    mod.cacheArtifacts(mod.view(), cx);
+    for (let i = 0; i < tasks.length; i++) await tasks[i];
+    assert.deepEqual(shot, [urls[1]]);
+    assert.deepEqual(urls.map((u) => mod.qlThumbs.get(u)), names.map((n) => `cache/mentions/thumbs/${n}`));
+  });
+
   await check("cards fill their box: pictures are cropped to the card shape and laid over it like object-fit cover", async () => {
     const { mod, launched } = make({ result: { code: 0, stdout: "  pixelWidth: 960\n  pixelHeight: 960\n", stderr: "" } });
     assert.equal(await mod.coverCrop("/cache/p.png", "top"), true);
@@ -581,7 +596,9 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     mod.openPreview(jira, cx); // a card click
     assert.equal(previewed, 0, "no inline browser for listed sites");
     assert.equal(mod.previewItem ?? null, null);
-    assert.deepEqual(launched, [{ command: "/usr/bin/open", args: [pr.url] }, { command: "/usr/bin/open", args: [jira.url] }]);
+    const lookups = launched.filter((c) => /# LINK_LOOKUP/.test(c.args[1] ?? "")), opens = () => launched.filter((c) => !lookups.includes(c));
+    assert.deepEqual(lookups.map((c) => c.args.slice(4)), [[open.url]], "a listed site isn't even looked up in the picture cache");
+    assert.deepEqual(opens(), [{ command: "/usr/bin/open", args: [pr.url] }, { command: "/usr/bin/open", args: [jira.url] }]);
     // The card draws the unfurl face with the URL's title, and the hover mark shows only while hovered.
     const t = new Proxy({}, { get: () => "#808080" });
     assert.ok(texts(mod.artifactThumb(pr, t)).includes("sumup/mobile-platform-images #81"));
@@ -594,7 +611,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
     mod.hoverCard = open.id;
     assert.equal(hasMark(mod.artifactCard(open, v, t)), false, "inline links get no external mark");
     mod.openExternally("javascript:alert(1)");
-    assert.equal(launched.length, 2, "only http(s) goes to open");
+    assert.equal(opens().length, 2, "only http(s) goes to open");
   });
 
   await check("markdown card lines keep a fixed height and never shrink into each other", () => {
