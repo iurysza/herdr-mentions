@@ -4,7 +4,7 @@
 //
 // Days, weeks and months are named "2026-12-29", "2026-W53" and "2026-12". A day is the local one; stepping from day to day is
 // done in UTC, where every day has 24 hours.
-import { baseName, clock, safeSlice } from "./model.js";
+import { clock, safeSlice } from "./model.js";
 
 const DAY_MS = 86400000;
 const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -143,6 +143,28 @@ export function sourceCrumbs(a) {
   return (foldersOf(a) ?? a.path.split("/").slice(-2, -1)).map(folderName).filter(Boolean);
 }
 
+const FILLER = new Set(["a", "an", "and", "for", "in", "into", "of", "on", "the", "to", "with"]);
+const stems = (s) => (String(s ?? "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => !FILLER.has(w)).map((w) => w.replace(/(..)s$/, "$1"));
+const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
+
+/** Whether most of a folder's words are already in a title: "Okf iwe bench" under "OKF / iwe Isolated Benchmark". */
+export function restates(folder, title) {
+  const has = stems(title), own = stems(folder);
+  return own.filter((w) => has.some((h) => sameWord(w, h))).length * 2 > own.length || !own.length;
+}
+
+/**
+ * The quiet line under an artifact's title, in List and Calendar: "Report · #architecture #nexus". Its kind, its project (`project`,
+ * given only when several show), a link's site, then its tags, or without tags the folders that say something new: not a shelf, nor
+ * what the title or the bundle it is in (`under`) already says. Board card IDs are for the tooltip.
+ */
+export function rowSubtitle(r, { project = null, under = null } = {}) {
+  const a = r.artifact, crumbs = sourceCrumbs(a), tags = a.tags.map((x) => `#${x}`).join(" ");
+  const site = a.url && !r.name.toLowerCase().includes(crumbs[0].toLowerCase()) ? crumbs[0] : null;
+  const folders = a.url || tags ? [] : crumbs.filter((c) => !SHELVES.has(c.toLowerCase()) && !restates(c, r.name) && !(under && restates(c, under)));
+  return [r.kindLabel, project, site, tags || folders.join(" \u203a ")].filter(Boolean).join(" \u00b7 ");
+}
+
 /** The icon that says what an artifact is. */
 export function kindIcon(r) {
   if (r.previewKind === "video") return "film";
@@ -203,9 +225,10 @@ const SECTIONS = [["created", "Created"], ["modified", "Modified"]];
  * The Calendar for the artifact rows the filters leave (`buildProjectRows`).
  * `weeks` is the grid. `entries` is the list under it, flat and in screen order, as stepKey walks it: a section, a bundle, or an
  * item that carries its artifact row. An empty section is left out. `opened` says which folds are open, `undated` counts the rows
- * with no valid date, `latest` is the last day with any activity.
+ * with no valid date, `latest` is the last day with any activity. `projectName` names each line's project; leave it out when only
+ * one project shows.
  */
-export function buildCalendar(rows, cal, { now = Date.now(), projectName = (s) => s, cardName = (s) => s, unfold = false } = {}) {
+export function buildCalendar(rows, cal, { now = Date.now(), projectName = null, unfold = false } = {}) {
   const today = dayOf(now), month = cal.month ?? monthOf(today), shown = inPeriod({ month, pick: cal.pick });
   const perDay = new Map(), peaks = new Map(), found = { created: [], modified: [] }, inView = new Set();
   let undated = 0;
@@ -247,16 +270,15 @@ export function buildCalendar(rows, cal, { now = Date.now(), projectName = (s) =
     entries.push({ id, gid: id, type: "section", isHeader: true, depth: 0, parentId: null, isClosed: !opened[id], title: name, count: items.length });
     if (!opened[id]) continue;
     for (const g of bundleItems(items)) {
-      const lead = g.items[0], a = lead.row.artifact, cards = new Set(g.items.map((x) => x.row.artifact.cardId));
-      const from = [projectName(a.project), ...(a.cardId && cards.size === 1 ? [cardName(a.cardId)] : [])];
-      const item = (x, parentId, depth, crumbs) => ({ id: `${section}:${x.row.id}`, type: "item", isHeader: false, depth, parentId, row: x.row, title: x.title, crumbs, when: when(x), icon: kindIcon(x.row) });
-      if (g.items.length === 1) { entries.push(item(lead, id, 1, [...from, ...sourceCrumbs(a)])); continue; }
+      const lead = g.items[0], a = lead.row.artifact, project = projectName?.(a.project) ?? null;
+      const item = (x, parentId, depth, from) => ({ id: `${section}:${x.row.id}`, type: "item", isHeader: false, depth, parentId, row: x.row, title: x.title, sub: rowSubtitle(x.row, from), when: when(x), icon: kindIcon(x.row) });
+      if (g.items.length === 1) { entries.push(item(lead, id, 1, { project })); continue; }
       const gid = `${section}:bundle:${g.key}`;
       opened[gid] = cal.open[gid] ?? unfold;
-      entries.push({ id: gid, gid, type: "bundle", isHeader: true, depth: 1, parentId: id, isClosed: !opened[gid], title: g.title, count: g.items.length, crumbs: from, internal: g.items.every((x) => x.row.artifact.audience === "internal"),
-        kinds: kindSummary(g.items), when: when(g.items.reduce((b, x) => x.at > b.at ? x : b)) });
-      // The bundle's own line names the project and card once for all of them.
-      if (opened[gid]) for (const x of g.items) entries.push(item(x, gid, 2, sourceCrumbs(x.row.artifact).length ? sourceCrumbs(x.row.artifact) : [x.row.artifact.url ?? baseName(x.row.artifact.path)]));
+      entries.push({ id: gid, gid, type: "bundle", isHeader: true, depth: 1, parentId: id, isClosed: !opened[gid], title: g.title, count: g.items.length, cardId: g.items.every((x) => x.row.artifact.cardId === a.cardId) ? a.cardId : null, internal: g.items.every((x) => x.row.artifact.audience === "internal"),
+        sub: [kindSummary(g.items), project].filter(Boolean).join(" \u00b7 "), when: when(g.items.reduce((b, x) => x.at > b.at ? x : b)) });
+      // The bundle's own line names the project once for all of them.
+      if (opened[gid]) for (const x of g.items) entries.push(item(x, gid, 2, { under: g.title }));
     }
   }
   return { month, pick: cal.pick, title: periodTitle({ month, pick: cal.pick }), weeks, entries, opened, undated, latest, inView, count: inView.size };

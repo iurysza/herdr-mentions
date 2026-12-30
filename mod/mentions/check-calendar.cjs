@@ -10,7 +10,7 @@ const inScope = (files, names) => `(() => { ${files.map(strip).join("\n")}\nretu
 const m = new Function(`const model = ${inScope(["model.js"], "ageOf, artifactCategory, baseName, clock, fileTypeLabel, linkCard, parseJson, previewKind, safeRange, safeSlice, stepKey")};
 const { ageOf, artifactCategory, baseName, clock, fileTypeLabel, linkCard, parseJson, previewKind, safeSlice, safeRange } = model;
 return { ...model, ...${inScope(["artifact-search.js", "artifact-index.js"], "parseArtifactIndex, buildProjectRows, PROJECT_LAYOUTS, nextLayout")},
-  ...${inScope(["artifact-calendar.js"], "isoWeek, weekDays, monthWeeks, shiftMonth, addDays, stampMs, dayOf, activityLevel, togglePick, freshCalendar, displayTitle, titlePrefix, sourceCrumbs, runFolder, kindIcon, bundleItems, kindSummary, buildCalendar, periodTitle")} };`)();
+  ...${inScope(["artifact-calendar.js"], "isoWeek, weekDays, monthWeeks, shiftMonth, addDays, stampMs, dayOf, activityLevel, togglePick, freshCalendar, displayTitle, titlePrefix, sourceCrumbs, runFolder, kindIcon, bundleItems, kindSummary, restates, rowSubtitle, buildCalendar, periodTitle")} };`)();
 let passed = 0;
 const check = (name, fn) => { fn(); passed++; console.log("ok  " + name); };
 
@@ -108,7 +108,7 @@ check("bundles: card, then run, then title; the kind that concludes leads; newes
   const c = cal(items);
   assert.deepEqual(lines(c), ["Created", "  Alone", "  Scout", "  Run b", "  Findings", "  Chat b", "  Lone card"]);
   const b = c.entries.find((e) => e.title === "Findings");
-  assert.deepEqual([b.type, b.count, b.isClosed, b.kinds], ["bundle", 3, true, "1 report, 1 spec, 1 media file"]);
+  assert.deepEqual([b.type, b.count, b.isClosed, b.sub], ["bundle", 3, true, "1 report, 1 spec, 1 media file"]);
   assert.deepEqual(names(cal(items, { open: { [b.gid]: true } })).filter((n) => ["Findings", "Contract", "Flow"].includes(n)), ["Findings", "Contract", "Flow"]);
   assert.equal(names(cal(items, {}, { unfold: true })).length, items.length, "a search opens every bundle");
   for (const [title, want] of [["Calendar view: decision log", "Calendar view"], ["Agent bench — run", "Agent bench"], ["Panelist 3 Opus", "Panelist"], ["Nexus Dev Guide", null], ["2026 roadmap", null]]) assert.equal(m.titlePrefix(title), want, title);
@@ -121,7 +121,7 @@ check("without a card or a run ID, the folder a run wrote to bundles its files; 
   assert.equal(m.runFolder({ project: "app", path: "/h/dev/app/a.md" }), null);
   const c = cal([at("2026-12-26-tabs-audit/shots/a.png", "Wide", { kind: "media" }), at("2026-12-26-tabs-audit/b.md", "Findings"), at("reports/x.md", "One"), at("reports/y.md", "Two")]);
   assert.deepEqual(lines(c).sort(), ["  One", "  Tabs audit", "  Two", "Created"].sort());
-  assert.equal(c.entries.find((e) => e.type === "bundle").kinds, "1 report, 1 media file");
+  assert.equal(c.entries.find((e) => e.type === "bundle").sub, "1 report, 1 media file");
   assert.ok(!m.buildCalendar(rowsOf(at("a/x.md", "One"), { ...at("b/x.md", "Two") }), m.freshCalendar(), { now: NOW }).entries.some((e) => e.type === "bundle"));
 });
 
@@ -131,10 +131,30 @@ check("rows say where they come from and what they are", () => {
   assert.deepEqual(src({ path: "/h/.projects/app/artifacts/a.md" }), []);
   assert.deepEqual(src({ path: "/h/dev/my-repo/a.md" }), ["My repo"]);
   assert.deepEqual(src({ url: "https://www.example.com/docs?q=1" }), ["example.com"]);
-  const c = cal([rec("One", local("2026-12-29"), { cardId: "crd_1", path: "/h/.projects/app/artifacts/reports/one.md" })], {}, { projectName: () => "App", cardName: (x) => `card ${x}` });
-  assert.deepEqual(c.entries[1].crumbs, ["App", "card crd_1", "Reports"]);
   const icon = (o) => m.kindIcon(rowsOf(rec("x", "", o))[0]);
   assert.deepEqual([icon({}), icon({ kind: "spec" }), icon({ kind: "media", path: "/a.mp4", previewMode: "binary" }), icon({ kind: "link", path: null, url: "https://a.b" })], ["file-text", "square-pen", "film", "link"]);
+});
+
+check("a subtitle names the project only among several, and never a card ID or a folder the title already says", () => {
+  const sub = (title, rel, o, opts) => m.rowSubtitle(rowsOf(rec(title, "", { path: rel && `/h/.projects/app/artifacts/${rel}`, cardId: "crd_01MB3Q80BYF6P5BNNN2ZJSJD65", ...o }))[0], opts);
+  const okf = ["OKF / iwe Isolated Benchmark on Nexus (Astra 6.3)", "okf-iwe-benchmark/report.html"];
+  assert.equal(sub(...okf, { tags: ["architecture", "nexus"] }), "Report \u00b7 #architecture #nexus");
+  assert.equal(sub(...okf, { tags: ["nexus"] }, { project: "App" }), "Report \u00b7 App \u00b7 #nexus");
+  assert.equal(sub(...okf), "Report");
+  assert.equal(sub("Backup Strategy for ~/.projects & Project KBs", "projects-backup-design/a.html"), "Report");
+  assert.equal(sub("Findings", "reports/a.md"), "Report", "a shelf says nothing");
+  assert.equal(sub("Studio", "studios/sidebar-project-hierarchy/v1/studio.html", { kind: "studio" }), "Studio \u00b7 Sidebar project hierarchy \u203a V1");
+  assert.equal(sub("Findings", "tabs-audit/a.md", {}, { under: "Tabs audit" }), "Report", "its bundle says it");
+  assert.equal(sub("Offline guide", null, { kind: "link", url: "https://www.example.com/a", tags: ["sync"] }), "Link \u00b7 example.com \u00b7 #sync");
+  assert.equal(sub("https://example.com/a", null, { kind: "link", url: "https://example.com/a" }), "Link");
+  assert.deepEqual([m.restates("Okf iwe bench", okf[0]), m.restates("Sync audit", "Sync queue"), m.restates("Tabs audit", "Findings")], [true, false, false]);
+});
+
+check("Calendar lines and bundle heads name the project only when every project shows", () => {
+  const items = [rec("Solo", local("2026-12-28")), rec("Flow", local("2026-12-20"), { cardId: "crd_01ABCDEFGHIJ" }), rec("Plan", local("2026-12-20"), { cardId: "crd_01ABCDEFGHIJ" })];
+  const lines = (opts) => cal(items, {}, { unfold: true, ...opts }).entries.filter((e) => e.type !== "section").map((e) => [e.type, e.sub, e.cardId ?? null]);
+  assert.deepEqual(lines({}), [["item", "Report", null], ["bundle", "2 reports", "crd_01ABCDEFGHIJ"], ["item", "Report", null], ["item", "Report", null]]);
+  assert.deepEqual(lines({ projectName: () => "App" }).map(([, s]) => s), ["Report \u00b7 App", "2 reports \u00b7 App", "Report", "Report"]);
 });
 
 check("j, k, h and l walk and fold the Calendar's lines", () => {

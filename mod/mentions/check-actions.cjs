@@ -30,7 +30,7 @@ const saved = new Function("model", `const { ageOf, artifactCategory, baseName, 
 ${strip("artifact-search.js")}
 ${strip("artifact-index.js")}; return { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside, ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const calendar = new Function("model", `const { baseName, clock, safeSlice } = model;
-${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick };`)(model);
+${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, rowSubtitle, shiftMonth, togglePick };`)(model);
 // How a page opens: Zen Browser first, then plain open.
 const zen = (...args) => ({ command: "/usr/bin/open", args: ["-b", "app.zen-browser.zen", ...args] });
 const opened = (...args) => ({ command: "/usr/bin/open", args });
@@ -197,7 +197,7 @@ async function check(name, fn) { await fn(); passed++; console.log("ok  " + name
   const link = { ...row, path: null, isUrl: true, url: LINK, name: "a" }, page = { ...row, path: PAGE, name: "Report.HTML" };
   const previewing = (mod, r, st, nav = "") => {
     mod.state = {};
-    Object.assign(mod, { previewItem: r, previewOn: null, previewState: { mode: "preview", ...st }, bNav: { url: nav, title: "" }, externalDomains: [], splitCalendar: () => false, previewNav: () => null, browserViewport: () => element() });
+    Object.assign(mod, { previewItem: r, previewOn: null, previewState: { mode: "preview", ...st }, bNav: { url: nav, title: "" }, externalDomains: [], splitView: () => false, previewNav: () => null, browserViewport: () => element() });
   };
   const button = async (mod) => { const b = byId(mod.previewView(t0), "m-p-ext"); assert.ok(b, "the preview has an open button"); await b.ops.on_click({}, {}); };
   const files = (node) => async (mod) => { const { cx, tasks } = makeCx(); mod.init({}, cx); tasks.length = 0; mod.state = {}; mod.browser.runAction("open", node, cx); await Promise.all(tasks); };
@@ -1587,8 +1587,8 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       assert.equal(mod.previewItem, null);
       resize(900);
       const tree = draw();
-      assert.equal(findId(tree, "m-cal-rail").ops.w, 392);
-      assert.ok(findId(tree, "m-cal-detail"));
+      assert.equal(findId(tree, "m-split-rail").ops.w, 392);
+      assert.ok(findId(tree, "m-split-detail"));
       assert.ok(!findId(tree, "m-preview-back"));
       const first = mod.calendarView().cal.entries.find((e) => e.row);
       assert.equal(mod.previewItem.id, first.row.id);
@@ -1685,6 +1685,117 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
     });
   });
 
+  await check("List and Calendar subtitles: no project in one project's list, its name among all; the board card only in the tooltip", async () => {
+    const day = { createdAt: "2026-12-09", updatedAt: "2026-12-09", tags: ["perf"] };
+    const files = { app: indexText(rec(1, { ...day, cardId: "crd_01ABCDEFGHIJ" })), other: indexText(rec(2, day)) };
+    const tips = (node) => !node || typeof node !== "object" ? [] : [node.ops?.tooltip, ...(node.kids || []).flatMap(tips)].filter(Boolean);
+    for (const [labels, want] of [[{ project: "app" }, ["Report \u00b7 #perf"]], [{}, ["Report \u00b7 APP \u00b7 #perf", "Report \u00b7 OTHER \u00b7 #perf"]]]) {
+      await projectView(files, async ({ mod, cx }) => {
+        mod.setCalendar({ month: "2026-12" }, cx);
+        for (const [layout, width] of [["list", 420], ["list", 1400], ["calendar", 420]]) {
+          mod.panelWidth = width;
+          mod.setProjectLayout(layout, cx);
+          const page = mod.projectList(mod.splitRows(), T);
+          assert.deepEqual(plain(texts(page).filter((w) => w.startsWith("Report \u00b7"))).sort(), want, `${layout} ${width}`);
+          assert.ok(!texts(page).some((w) => /crd/.test(w)), layout);
+          assert.ok(tips(page).some((w) => w.endsWith("crd_01ABCDEFGHIJ")), layout);
+        }
+      }, { labels });
+    }
+  });
+
+  await check("List split: rail, first artifact, click, hover actions, keys, filter, resize and layout switch", async () => {
+    await projectView({ app: indexText(rec(1, { path: __filename }), rec(2, { kind: "spec" }), rec(3, { path: __filename })) }, async ({ mod, cx, tasks }) => {
+      const timers = [];
+      cx.timer.after = (ms, fn) => timers.push(fn);
+      const draw = () => { mod.render(cx); timers.splice(0).forEach((fn) => fn(cx)); return mod.render(cx); };
+      const resize = (width) => mod.render(cx).ops.on_size_change({ width }, cx), row = (n) => findId(mod.render(cx), `m-saved-app|art_0000000${n}`);
+      const action = (n, key) => findId(mod.render(cx), `m-list-app|art_0000000${n}-${key}`);
+      mod.setProjectLayout("list", cx);
+      resize(899);
+      assert.ok(!findId(draw(), "m-split-rail") && findId(draw(), "m-project-detail"));
+      row(3).ops.on_click({ click_count: 1 }, cx);
+      assert.equal(mod.previewItem, null, "narrow, one click only selects");
+      resize(900);
+      const tree = draw();
+      assert.equal(findId(tree, "m-split-rail").ops.w, 392);
+      assert.ok(findId(tree, "m-split-detail") && !findId(tree, "m-project-detail") && !findId(tree, "m-preview-back"));
+      assert.equal(mod.previewItem.name, "Doc 3");
+      row(1).ops.on_click({ click_count: 1 }, cx);
+      assert.deepEqual([mod.previewItem.name, mod.projectView().selId], ["Doc 1", "app|art_00000001"]);
+
+      assert.ok(!action(3, "p"), "nothing at rest");
+      row(3).ops.on_hover(true, cx);
+      assert.ok(action(3, "a") && action(3, "p") && action(3, "x"));
+      action(3, "x").ops.on_click({}, cx);
+      assert.deepEqual([mod.armed, mod.previewItem.name], ["app|art_00000003", "Doc 3"]);
+      assert.ok(texts(row(3)).includes("Remove?"));
+      mod.armed = null;
+
+      mod.usingKeys = true;
+      mod.key("j", cx);
+      assert.deepEqual([mod.previewItem.name, mod.hoverCard], ["Doc 2", null]);
+      mod.key("]", cx);
+      mod.key("k", cx);
+      mod.key("k", cx);
+      assert.equal(mod.previewItem.name, "Doc 3");
+      mod.key("]", cx);
+      assert.equal(mod.previewItem.name, "Doc 1", "Next skips other kinds and stays in the list");
+      mod.setProjectUI({ kind: "spec" }, cx);
+      draw();
+      assert.equal(mod.previewItem.name, "Doc 2", "a filter shows its first artifact");
+      mod.setProjectUI({ q: "nothing" }, cx);
+      assert.ok(texts(draw()).includes("No artifact to preview"));
+      mod.setProjectUI({ kind: "all", q: "" }, cx);
+      draw();
+      await settle(tasks);
+
+      const seq = mod.previewSeq;
+      mod.setCalendar({ month: "2026-12" }, cx);
+      mod.setProjectLayout("calendar", cx);
+      draw();
+      mod.setProjectLayout("list", cx);
+      draw();
+      assert.equal(mod.previewSeq, seq, "the same page stays up between List and Calendar");
+      resize(899);
+      assert.equal(mod.previewItem, null);
+      row(1).ops.on_click({ click_count: 2 }, cx);
+      assert.ok(findId(mod.render(cx), "m-preview-back"));
+      mod.closePreview(cx);
+      resize(900);
+      draw();
+      mod.setProjectLayout("cards", cx);
+      assert.equal(mod.previewItem, null);
+    });
+  });
+
+  await check("List split: held keys open only the last page, Enter goes into it and Escape comes back", async () => {
+    const link = (n) => rec(n, { kind: "link", path: null, url: `https://site${n}.example/docs` });
+    await projectView({ app: indexText(link(1), link(2), link(3)) }, async ({ mod, cx, tasks }) => {
+      const timers = [], sent = [];
+      cx.timer.after = (ms, fn) => timers.push({ ms, fn });
+      const flush = async () => { const due = timers.splice(0); due.forEach(({ fn }) => fn(cx)); await settle(tasks); return due; };
+      mod.ensureBrowser = async () => true;
+      mod.browserSend = (x) => sent.push(x);
+      mod.panelWidth = 1400;
+      mod.setProjectLayout("list", cx);
+      mod.usingKeys = true;
+      mod.render(cx);
+      await flush();
+      mod.key("j", cx);
+      mod.key("j", cx);
+      findId(mod.render(cx), "m-browser-view").ops.on_size_change({ width: 1008, height: 841 }, cx);
+      assert.ok(timers.some(({ ms }) => ms === 100));
+      await flush();
+      assert.deepEqual(plain(sent.filter((x) => x.t === "open").map((x) => [x.url, x.size.w])), [["https://site1.example/docs", 1008]]);
+      assert.equal(mod.browserFocus.is_focused(), false, "the list keeps the keyboard");
+      mod.key("enter", cx);
+      assert.equal(mod.browserFocus.is_focused(), true);
+      mod.browserKey({ key: "escape" }, cx);
+      assert.deepEqual([mod.listFocus.is_focused(), mod.previewItem.name], [true, "Doc 1"]);
+    });
+  });
+
   await check("Calendar: at every width the month is above the list and capped, with no details bar", async () => {
     await projectView({ app: indexText(rec(1, { createdAt: "2026-12-08T12:00:00Z" })) }, async ({ mod, cx }) => {
       mod.setProjectLayout("calendar", cx);
@@ -1697,8 +1808,9 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
         assert.equal(findId(page, "m-cal-month").ops.max_w, 440);
         assert.ok(!findId(mod.render(cx), "m-project-detail"), "the lines carry their own actions");
       }
+      mod.panelWidth = 420;
       mod.setProjectLayout("list", cx);
-      assert.ok(findId(mod.render(cx), "m-project-detail"), "List keeps its bar");
+      assert.ok(findId(mod.render(cx), "m-project-detail"), "a narrow List keeps its bar");
     });
   });
 
@@ -1713,7 +1825,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       mod.setCalendar({ month: "2026-12", pick: "2026-12-09" }, cx);
       tick();
       const line = (title) => mod.calendarView().cal.entries.find((e) => e.title === title), draw = (e) => findId(mod.render(cx), `m-cal-${e.id}`);
-      const inEntry = (e, key) => findId(mod.render(cx), `m-cal-${key}-${e.id}`);
+      const inEntry = (e, key) => findId(mod.render(cx), `m-cal-${e.id}-${key}`);
       const bundle = mod.calendarView().cal.entries.find((e) => e.type === "bundle"), solo = line("Solo");
       draw(solo).ops.on_click({}, cx);
       assert.deepEqual(did, [], "a missing file opens nothing");

@@ -19,7 +19,7 @@ import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXT
 
 import { ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
 import { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside } from "./artifact-search.js";
-import { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, shiftMonth, togglePick } from "./artifact-calendar.js";
+import { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, rowSubtitle, shiftMonth, togglePick } from "./artifact-calendar.js";
 
 const TAIL = 2000000;
 // A shell script with literal argv, here or on a linked machine (`on`, e.g. "jetson-nano").
@@ -661,7 +661,9 @@ const PROJECT_CARD_PAGE = 24;
 // How long Remove waits for its second press.
 const ARM_MS = 4000;
 // The Calendar's month never grows past this: a day stays about as wide as in a 420 px panel, however wide this one is.
-const CAL_MAX_W = 440, CAL_SPLIT_W = 900, CAL_RAIL_W = 392;
+const CAL_MAX_W = 440;
+// From this width List and Calendar keep a rail this wide, divider included, and preview the selected artifact beside it.
+const SPLIT_W = 900, RAIL_W = 392;
 // A line of the Calendar's list. Fixed, so a bundle opens to exactly the height its lines take.
 const CAL_ROW_H = 46;
 // The Calendar moves only to answer a click, never a key: keys repeat too fast for it. A bigger bundle than this just opens.
@@ -1730,14 +1732,16 @@ export default class Mentions extends View {
 
   inCalendar() { return this.inProject() && this.projectLayout === "calendar"; }
 
-  splitCalendar() { return this.inCalendar() && this.panelWidth >= CAL_SPLIT_W; }
-  projectWidth() { return this.splitCalendar() ? CAL_RAIL_W : this.panelWidth; }
+  splitView() { return this.inProject() && this.projectLayout !== "cards" && this.panelWidth >= SPLIT_W; }
+  projectWidth() { return this.splitView() ? RAIL_W : this.panelWidth; }
 
   // Cards, List or Calendar: the filters and the selected artifact stay.
   setProjectLayout(layout, cx) {
     if (layout === this.projectLayout) return;
-    if (this.splitCalendar() && this.previewItem) this.closePreview(cx);
+    const split = this.splitView();
     this.projectLayout = layout;
+    // List and Calendar share the preview beside them; Cards has none.
+    if (split && !this.splitView() && this.previewItem) this.closePreview(cx);
     this.cal = { ...this.cal, sel: null }; // the artifact chosen in the other layout, not the last fold
     this.projectRows = this.projectPage();
     this.hoverCard = null;
@@ -1924,7 +1928,7 @@ export default class Mentions extends View {
     if (m && m.artifacts === artifacts && m.ui === ui && m.minute === minute && m.rev === rev) return m.v;
     const base = buildProjectRows(artifacts, ui, Date.now(), this.inside);
     const cur = base.rows.find((r) => r.id === ui.sel) ?? base.rows[0] ?? null;
-    const v = { ...base, view: "project", cur, selId: cur?.id ?? null, empty: !base.rows.length };
+    const v = { ...base, view: "project", cur, detail: cur, selId: cur?.id ?? null, empty: !base.rows.length };
     this.projectMemo = { artifacts, ui, minute, rev, v };
     return v;
   }
@@ -1933,9 +1937,9 @@ export default class Mentions extends View {
 
   // The Project rows laid out by date. `entry` is the line the keyboard is on and `cur` its artifact, null on a fold.
   calendarView() {
-    const base = this.projectView(), cal = this.cal, today = dayOf(Date.now()), m = this.calendarMemo, split = this.splitCalendar();
+    const base = this.projectView(), cal = this.cal, today = dayOf(Date.now()), m = this.calendarMemo, split = this.splitView();
     if (m && m.split === split && m.base === base && m.cal === cal && m.today === today) return m.v;
-    const c = buildCalendar(base.rows, cal, { projectName: (slug) => this.projectName(slug), cardName: shortCard, unfold: Boolean(this.pui.q.trim()) });
+    const c = buildCalendar(base.rows, cal, { projectName: this.at.slug ? null : (slug) => this.projectName(slug), unfold: Boolean(this.pui.q.trim()) });
     // A preview may have stepped on to another artifact since the line was chosen: the artifact wins.
     const at = c.entries.find((e) => e.id === cal.sel && (e.isHeader || e.row.id === base.selId));
     const selected = c.entries.find((e) => e.row && e.row.id === this.pui.sel);
@@ -1949,11 +1953,14 @@ export default class Mentions extends View {
     return v;
   }
 
+  // What the preview beside List or Calendar follows.
+  splitRows() { return this.inCalendar() ? this.calendarView() : this.projectView(); }
+
   // Reconcile on render so disk refreshes and removals follow the same rules as filters and clicks.
   syncDetail(v, cx) {
     const old = this.previewItem, r = v.detail;
     // On a day made up entirely of bundles, reveal the first one unless the user closed it.
-    const first = !r && v.cal.entries.find((e) => e.type === "bundle" && this.cal.open[e.id] === undefined);
+    const first = !r && v.cal?.entries.find((e) => e.type === "bundle" && this.cal.open[e.id] === undefined);
     if (!r && !old && !first) return;
     if (r && old?.id === r.id && (this.previewState?.kind === "plannotator" ||
       (old.gone === r.gone && old.path === r.path && old.url === r.url && old.artifact.stamp === r.artifact.stamp &&
@@ -1963,11 +1970,11 @@ export default class Mentions extends View {
     this.detailQueued = true;
     cx.timer.after(0, (cx) => {
       this.detailQueued = false;
-      if (this.closed || !this.splitCalendar() || this.previewItem !== old) return;
-      if (first && this.calendarView() === v) {
+      if (this.closed || !this.splitView() || this.previewItem !== old) return;
+      if (first && this.splitRows() === v) {
         this.cal = { ...this.cal, open: { ...this.cal.open, [first.id]: true } };
       }
-      const next = this.calendarView().detail;
+      const next = this.splitRows().detail;
       if (next) this.openPreview(next, cx);
       else this.closePreview(cx, false);
     });
@@ -2009,7 +2016,7 @@ export default class Mentions extends View {
     if (!e) return;
     this.cal = { ...this.cal, sel: e.id };
     if (e.row) {
-      if (this.splitCalendar() && this.previewItem?.id !== e.row.id) this.openPreview(e.row, cx);
+      if (this.splitView() && this.previewItem?.id !== e.row.id) this.openPreview(e.row, cx);
       else this.choose(e.row);
     }
     this.revealEntry(e.id, reveal);
@@ -2027,7 +2034,7 @@ export default class Mentions extends View {
   pressEntry(e, cx) {
     if (e.isHeader) { this.foldEntry(e, cx); return; }
     this.pickEntry(e, cx);
-    if (!this.splitCalendar()) {
+    if (!this.splitView()) {
       this.hoverCard = null; // the pointer never leaves the line when the preview takes the panel
       if (!e.row.gone) this.openPreview(e.row, cx);
     }
@@ -2043,17 +2050,20 @@ export default class Mentions extends View {
       else this.pickEntry(e, cx, true);
       return true;
     }
-    if (this.splitCalendar() && this.previewItem) {
-      if (key === "[" || key === "]") return this.stepPreview(key === "[" ? -1 : 1, cx);
-      if (key === "s") { this.togglePreviewSource(cx); return true; }
-      if (key === "enter" && v.cur && !this.isExternal(v.cur)) {
-        if (this.previewState?.mode === "preview" && ["html", "url", "plannotator"].includes(this.previewState.kind)) this.browserFocus.focus();
-        return true;
-      }
-    }
+    if (this.splitKey(key, v.cur, cx)) return true;
     if (!v.entry?.isHeader) return this.act(key, v.cur, cx);
     if (key !== "enter" && key !== "space") return false;
     this.foldEntry(v.entry, cx);
+    return true;
+  }
+
+  // The keys for the preview beside the list, while the list has the keyboard. Enter goes into a web page.
+  splitKey(key, r, cx) {
+    if (!this.splitView() || !this.previewItem) return false;
+    if (key === "[" || key === "]") return this.stepPreview(key === "[" ? -1 : 1, cx);
+    if (key === "s") { this.togglePreviewSource(cx); return true; }
+    if (key !== "enter" || !r || this.isExternal(r)) return false;
+    if (this.previewState?.mode === "preview" && ["html", "url", "plannotator"].includes(this.previewState.kind)) this.browserFocus.focus();
     return true;
   }
 
@@ -2142,7 +2152,8 @@ export default class Mentions extends View {
 
   pick(r, cx, reveal = false) {
     if (!r) return;
-    this.choose(r);
+    if (r.artifact && this.splitView() && this.previewItem?.id !== r.id) this.openPreview(r, cx);
+    else this.choose(r);
     if (r.artifact) {
       this.revealArtifact(r.id, reveal);
       cx.notify();
@@ -2407,7 +2418,7 @@ export default class Mentions extends View {
       request.sent = true;
       this.browserSend({ t: "open", url, size, zoom: this.bZoom, scheme: themeScheme(theme()) });
     });
-    if (!this.splitCalendar()) { start(cx); return; }
+    if (!this.splitView()) { start(cx); return; }
     // First mount waits for the viewport, not a guessed panel size. An unchanged viewport
     // (e.g. retry) may not issue another size event, so reuse its measurement after a beat.
     const keys = this.usingKeys;
@@ -2706,7 +2717,7 @@ export default class Mentions extends View {
   browserKey(e, cx) {
     if (e.key === "escape") {
       if (this.bDialog) { this.answerBrowserDialog(false); cx.notify(); return true; }
-      if (this.splitCalendar() && this.previewState?.kind !== "plannotator") this.listFocus.focus();
+      if (this.splitView() && this.previewState?.kind !== "plannotator") this.listFocus.focus();
       else this.closePreview(cx);
       return true;
     }
@@ -2746,7 +2757,7 @@ export default class Mentions extends View {
 
   openPreview(r, cx) {
     if (!r || r.isHeader) return;
-    const split = this.splitCalendar(), external = this.isExternal(r);
+    const split = this.splitView(), external = this.isExternal(r);
     if (external && !split) { this.openExternally(r.url); return; }
     this.bPausedForHide = false;
     this.choose(r);
@@ -2855,7 +2866,7 @@ export default class Mentions extends View {
     this.previewItem = r;
     const plannotator = { id: null, pid: null, url: null, stateFile: null, terminal, agentTitle, detached: false, stopped: false };
     this.previewState = { loading: true, kind: "plannotator", mode: "preview", plannotator, text: null, editor: null, error: null };
-    if (this.splitCalendar() && this.browserRequest) this.browserPause();
+    if (this.splitView() && this.browserRequest) this.browserPause();
     this.browserFocus?.focus();
     cx.notify();
 
@@ -2990,7 +3001,8 @@ export default class Mentions extends View {
     const target = delta < 0 ? nav?.prev : nav?.next;
     if (!target) return false;
     if (this.inFiles() && this.browser?.isPreviewOpen()) this.browser.openPreview(target.id, cx);
-    else if (this.splitCalendar()) this.pickEntry(this.calendarView().cal.entries.find((e) => e.row?.id === target.id), cx, true);
+    else if (this.splitView() && !this.inCalendar()) this.pick(target, cx, true);
+    else if (this.splitView()) this.pickEntry(this.calendarView().cal.entries.find((e) => e.row?.id === target.id), cx, true);
     else this.openPreview(target, cx);
     return true;
   }
@@ -3028,7 +3040,7 @@ export default class Mentions extends View {
     if (this.inFiles() && this.browser && this.browser.roots.length > 0) {
       return this.browser.key(key, cx);
     }
-    if (this.previewItem && !this.splitCalendar()) {
+    if (this.previewItem && !this.splitView()) {
       if (key === "escape" || key === "backspace" || key === "Backspace") { this.closePreview(cx); return true; }
       if (key === "[") { this.stepPreview(-1, cx); return true; }
       if (key === "]") { this.stepPreview(1, cx); return true; }
@@ -3067,7 +3079,10 @@ export default class Mentions extends View {
       if (key === "c") { this.setProjectLayout("calendar", cx); return true; }
       if (key === "i") { this.setProjectUI({ audience: this.pui.audience === "all" ? "user" : "all" }, cx); return true; }
       if (this.inCalendar()) return this.calendarKey(key, cx);
-      const v = this.projectView(), move = stepKey(key, v.rows, v.selId);
+      const v = this.projectView();
+      if (this.splitView()) this.hoverCard = null; // as in calendarKey
+      if (this.splitKey(key, v.cur, cx)) return true; // first: [ and ] step the list too, but only here do they keep to one kind
+      const move = stepKey(key, v.rows, v.selId);
       if (!move) return this.act(key, v.cur, cx);
       this.pick(v.rows.find((r) => r.id === move.sel), cx, true);
       return true;
@@ -3362,30 +3377,43 @@ export default class Mentions extends View {
         .child(count(t, n))));
   }
 
+  // Where a List or Calendar line points, and its board card, which the line itself leaves out.
+  rowTip(r) {
+    const where = r.gone ? `No longer on disk: ${shortPath(r.path, home(), 64)}` : r.url ?? shortPath(r.path, home(), 64);
+    return r.artifact.cardId ? `${where} \u00b7 ${r.artifact.cardId}` : where;
+  }
+
+  // An artifact in List. Beside a preview one click shows it, and pointing at it offers its actions; else the bar below has them.
   projectRow(r, v, t) {
-    const match = this.matchLine(r, t, 32);
+    const split = this.splitView(), match = this.matchLine(r, t, split ? 24 : 32);
     const a = r.artifact, selected = v.selId === r.id, ringed = selected && this.usingKeys && this.listFocus?.is_focused();
-    const dim = (s) => div().flex_none().text_size(TEXT.label).text_color(t.dim).child(s);
-    return rowFill(t, selected, v_flex().id(`m-saved-${r.id}`).flex_none().w_full().min_w(0).px(8).py(6).gap(4).rounded(RADIUS.md).border_1())
+    const offer = split && (this.armed === r.id || (this.hoverCard ? this.hoverCard === r.id : ringed));
+    const age = mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(r.age));
+    return rowFill(t, selected, v_flex().id(`m-saved-${r.id}`).flex_none().w_full().min_w(0).px(8).py(6).gap(2).rounded(RADIUS.md).border_1())
       .border_color(ringed ? t.accent : "#00000000").cursor_pointer()
       .accessibility_label([r.name, r.kindLabel, a.audience === "internal" ? "internal" : "", a.pinned ? "pinned" : "", r.gone ? "missing file" : ""].filter(Boolean).join(", "))
       .on_click((e, cx) => {
         this.usingKeys = false;
         this.listFocus.focus();
         this.pick(r, cx);
-        if (e?.click_count >= 2 && !r.gone) this.openPreview(r, cx);
+        if (!split && e?.click_count >= 2 && !r.gone) this.openPreview(r, cx);
       })
-      .child(h_flex().min_w(0).gap(6).items_center()
+      .when(split, (el) => el.on_hover((on, cx) => {
+        const next = on ? r.id : this.hoverCard === r.id ? null : this.hoverCard;
+        if (next !== this.hoverCard) { this.hoverCard = next; cx.notify(); }
+      }))
+      .child(h_flex().h(18).min_w(0).gap(6).items_center()
         .when(a.pinned, (el) => el.child(svg(`${MOD}/icons/pin.svg`).size(12).flex_none().text_color(t.accent)))
-        .child(label(r.name).flex_1().text_size(TEXT.body).font_medium().text_color(r.gone ? t.muted : t.foreground))
-        .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(r.age))))
-      .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
-        .child(badge(t, undefined, r.kindLabel))
-        .when(a.audience === "internal", (el) => el.child(badge(t, undefined, "Internal")))
-        .when(r.gone, (el) => el.child(badge(t, `m-missing-${r.id}`, "Missing file", { color: t.ansi3 })))
-        .when(!this.at.slug, (el) => el.child(dim(this.projectName(a.project))))
-        .when(Boolean(a.cardId), (el) => el.child(mono(dim(shortCard(a.cardId)))))
-        .when(a.tags.length > 0, (el) => el.child(label(a.tags.map((x) => `#${x}`).join("  ")).flex_1().text_size(TEXT.label).text_color(t.dim))))
+        .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+          .child(label(r.name).text_size(TEXT.body).font_medium().text_color(r.gone ? t.muted : t.foreground))
+          .when(a.audience === "internal", (el) => el.child(badge(t, undefined, "Internal")))
+          .when(r.gone, (el) => el.child(badge(t, `m-missing-${r.id}`, "Missing file", { color: t.ansi3 })))
+          .tooltip(this.rowTip(r)))
+        // The age and the actions share one slot, wide enough for either.
+        .child(h_flex().relative().h(18).flex_none().min_w(split ? 64 : 0).items_center().justify_end()
+          .child(age.opacity(offer ? 0 : 1))
+          .when(offer, (el) => el.child(this.rowActions(r, `m-list-${r.id}`, (cx) => this.pick(r, cx), t)))))
+      .child(label(rowSubtitle(r, { project: this.at.slug ? null : this.projectName(a.project) })).text_size(TEXT.label).text_color(t.dim).tooltip(this.rowTip(r)))
       .when(Boolean(match), (el) => el.child(match));
   }
 
@@ -3551,13 +3579,13 @@ export default class Mentions extends View {
     return div().relative().size(12).flex_none().child(way("right", e.isClosed)).child(way("down", !e.isClosed));
   }
 
-  // What can be done to a line's artifact, laid over its date so that nothing moves.
-  entryActions(e, t) {
-    const r = e.row, pinned = r.artifact.pinned, armed = this.armed === r.id, busy = this.busy.has(r.id);
-    const one = (key, tip, look) => button(t, `m-cal-${key}-${e.id}`, { size: "micro", surface: "card", color: t.muted, label: tip, ...look }).cursor_pointer().tooltip(tip)
+  // What can be done to a line's artifact, laid over its date so that nothing moves. `pick` selects the line first.
+  rowActions(r, id, pick, t) {
+    const pinned = r.artifact.pinned, armed = this.armed === r.id, busy = this.busy.has(r.id);
+    const one = (key, tip, look) => button(t, `${id}-${key}`, { size: "micro", surface: "card", color: t.muted, label: tip, ...look }).cursor_pointer().tooltip(tip)
       .when(busy, (el) => el.opacity(0.64))
       .on_mouse_down("left", (_ev, cx) => cx.stop_propagation()) // or the line under it shows as pressed
-      .on_click((_ev, cx) => { cx.stop_propagation(); this.usingKeys = false; this.listFocus.focus(); this.pickEntry(e, cx); this.act(key, r, cx); });
+      .on_click((_ev, cx) => { cx.stop_propagation(); this.usingKeys = false; this.listFocus.focus(); pick(cx); this.act(key, r, cx); });
     const icon = (name) => ({ icon: `${MOD}/icons/${name}.svg` });
     return h_flex().absolute().top(-1).right(0).h(20).gap(2).items_center()
       .when(!armed && !r.gone && this.canAnnotate(r), (el) => el.child(one("a", "Annotate in Plannotator (a)", icon("plannotator"))))
@@ -3569,7 +3597,7 @@ export default class Mentions extends View {
   calendarEntry(e, v, t) {
     const ringed = v.selId === e.id && this.usingKeys && this.listFocus?.is_focused();
     // The line the keys would start from is lit only once they are used, or it was picked.
-    const selected = this.splitCalendar() ? v.active?.id === e.id : v.selId === e.id && (ringed || this.cal.sel === e.id || (Boolean(e.row) && this.pui.sel === e.row.id));
+    const selected = this.splitView() ? v.active?.id === e.id : v.selId === e.id && (ringed || this.cal.sel === e.id || (Boolean(e.row) && this.pui.sel === e.row.id));
     const press = (_ev, cx) => { this.usingKeys = false; this.listFocus.focus(); this.pressEntry(e, cx); };
     if (e.type === "section") return sectionHead(t, `m-cal-${e.id}`, e.title, { px: 7, mark: h_flex().w(14).flex_none().justify_center().child(this.foldArrow(e, t)) }).rounded(RADIUS.md).border_1().border_color(ringed ? t.accent : "#00000000")
       .cursor_pointer().hover((s) => s.text_color(t.foreground)).role("button").accessibility_label(`${e.title}, ${e.count}, ${e.isClosed ? "closed" : "open"}`)
@@ -3580,7 +3608,7 @@ export default class Mentions extends View {
     const match = r ? this.matchLine(r, t, 24) : null; // in place of where it comes from: every line is as tall
     return rowFill(t, selected, h_flex().id(`m-cal-${e.id}`).flex_none().h(CAL_ROW_H).w_full().min_w(0).items_start().gap(8).pl(7 + (e.depth - 1) * 22).pr(7).pt(5).rounded(RADIUS.md).border_1())
       .border_color(ringed ? t.accent : "#00000000").cursor_pointer().active((s) => s.bg(alpha(t.foreground, "1a")))
-      .role("button").aria_selected(selected).accessibility_label([e.title, r?.kindLabel ?? e.kinds, internal ? "internal" : "", a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
+      .role("button").aria_selected(selected).accessibility_label([e.title, r?.kindLabel ?? e.sub, internal ? "internal" : "", a?.pinned ? "pinned" : "", r?.gone ? "missing file" : "", r ? "" : e.isClosed ? "closed" : "open"].filter(Boolean).join(", "))
       .on_click(press)
       .when(Boolean(r), (el) => el.on_hover((on, cx) => {
         const next = on ? e.id : this.hoverCard === e.id ? null : this.hoverCard;
@@ -3593,17 +3621,18 @@ export default class Mentions extends View {
           .child(label(e.title).text_size(TEXT.body).font_medium().text_color(r?.gone ? t.muted : t.foreground))
           .when(internal, (el) => el.child(badge(t, undefined, "Internal")))
           .when(Boolean(r?.gone), (el) => el.child(badge(t, undefined, "Missing file", { color: t.ansi3 }))))
-        .child(match ?? label([e.kinds ?? r.kindLabel, e.crumbs.join(" \u203a ")].filter(Boolean).join(" \u00b7 ")).text_size(TEXT.label).text_color(t.dim))
-        .when(Boolean(r), (el) => el.tooltip(r.gone ? `No longer on disk: ${shortPath(r.path, home(), 64)}` : r.url ?? shortPath(r.path, home(), 64))))
+        .child(match ?? label(e.sub).text_size(TEXT.label).text_color(t.dim))
+        .when(Boolean(r), (el) => el.tooltip(this.rowTip(r)))
+        .when(Boolean(e.cardId), (el) => el.tooltip(e.cardId)))
       // The date and the actions share one slot, wide enough for either.
       .child(h_flex().relative().h(18).flex_none().min_w(r ? 64 : 0).gap(6).items_center().justify_end()
         .when(!r, (el) => el.child(badge(t, undefined, String(e.count), { mono: true })))
         .child(when.opacity(offer ? 0 : 1))
-        .when(offer, (el) => el.child(this.entryActions(e, t))));
+        .when(offer, (el) => el.child(this.rowActions(r, `m-cal-${e.id}`, (cx) => this.pickEntry(e, cx), t))));
   }
 
   // One line at any width: what the keys do to a line first, then the rest where there's room.
-  calendarHints(t) {
+  lineHints(t) {
     const w = this.projectWidth();
     return this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["a"], "annotate"], [["p"], "pin"], [["x"], "remove"],
       ...(w >= 480 ? [[["<", ">"], "month"]] : []), ...(w >= 720 ? [[["v"], "cards"], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]] : [])]).h(BADGE.sm.h).overflow_hidden();
@@ -4288,8 +4317,9 @@ export default class Mentions extends View {
       .on_size_change((size, cx) => {
         const z = Number(settings()?.zoom) || 1;
         const w = Math.round((size?.width ?? 420) / z);
-        const crosses = (w >= CAL_SPLIT_W) !== (this.panelWidth >= CAL_SPLIT_W);
-        if (crosses && this.splitCalendar() && this.previewItem && this.previewState?.kind !== "plannotator") this.closePreview(cx, this.browserFocus.is_focused());
+        const crosses = (w >= SPLIT_W) !== (this.panelWidth >= SPLIT_W);
+        if (crosses && this.splitView() && this.previewItem && this.previewState?.kind !== "plannotator") this.closePreview(cx, this.browserFocus.is_focused());
+        if (crosses) this.hoverCard = null;
         if (crosses || Math.abs(w - this.panelWidth) >= 24) { this.panelWidth = w; cx.notify(); }
       })
       .on_key_down((e, cx) => {
@@ -4300,26 +4330,26 @@ export default class Mentions extends View {
         if (this.key(key, cx)) cx.stop_propagation();
       });
     if (project && this.pui.q.trim()) this.searchInside(cx);
-    const split = this.splitCalendar();
+    const split = this.splitView();
     if (split) this.syncDetail(v, cx);
     else if (!hasBrowser && this.previewItem) return el.child(this.previewView(t));
     if (this.settingsDlg) el.relative();
-    const rail = split ? v_flex().id("m-cal-rail").w(CAL_RAIL_W).flex_none().h_full().min_h(0).overflow_hidden()
+    const rail = split ? v_flex().id("m-split-rail").w(RAIL_W).flex_none().h_full().min_h(0).overflow_hidden()
       .border_r(1).border_color(alpha(t.foreground, "18")) : el;
     if (!browserExpanded) rail.child(this.header(v, t));
     if (project) {
       // Asked for here, so only what is on screen gets a picture; each file is tried once, and a pass with nothing to do is cheap.
       if (this.inProjectCards() && !checking()) this.cacheArtifacts(v, cx);
       rail.child(this.projectList(v, t))
-        // The Calendar's lines open on a click and carry their own actions, so its list gets this room.
-        .when(Boolean(v.cur) && !this.inCalendar(), (s) => s.child(this.projectInspector(v, t)))
+        // Lines that open on a click and carry their own actions need no bar, so the list gets this room.
+        .when(Boolean(v.cur) && !split && !this.inCalendar(), (s) => s.child(this.projectInspector(v, t)))
         .child(div().flex_none().px(12).py(7)
           .border_t(1).border_color(alpha(t.foreground, "12")).bg(alpha(t.foreground, "06"))
-          .child(this.inCalendar() ? this.calendarHints(t) : this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], nextLayout(this.projectLayout).label.toLowerCase()], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])));
+          .child(this.inCalendar() || split ? this.lineHints(t) : this.hints(t, [[["↵"], "open"], [["j", "k"], "move"], [["v"], nextLayout(this.projectLayout).label.toLowerCase()], [["/"], "search"], [["1"], "session"], [["esc"], "terminal"]])));
       if (split) el.child(h_flex().size_full().min_h(0).child(rail)
-        .child(v_flex().id("m-cal-detail").flex_1().min_w(0).h_full().overflow_hidden().bg(t.background)
+        .child(v_flex().id("m-split-detail").flex_1().min_w(0).h_full().overflow_hidden().bg(t.background)
           .child(this.previewItem ? this.previewView(t, { split: true }) : h_flex().size_full().items_center().justify_center()
-            .text_size(TEXT.body).text_color(t.dim).child(v.detail ? "Loading preview…" : v.cal.count ? "Expand a group to preview an artifact" : "No artifact to preview"))));
+            .text_size(TEXT.body).text_color(t.dim).child(v.detail ? "Loading preview…" : v.cal?.count ? "Expand a group to preview an artifact" : "No artifact to preview"))));
       return el.when(Boolean(this.settingsDlg), (s) => s.child(this.settingsBox(t)));
     }
     if (inFiles) {
