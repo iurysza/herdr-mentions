@@ -17,7 +17,7 @@ import { DEFAULT_ACTIONS, resolveNodeBin, startPlannotatorSession, stopPlannotat
 import { isRemoteTerminal, remoteFeedbackLabel } from "./fb/fb-model.js";
 import { AGENTS, ARTIFACT_CATEGORIES, splitAddress, remoteCachePath, DEFAULT_EXTERNAL_DOMAINS, addDomain, removeDomain, resetDomains, withExternalDomains, describePreviewProblem, describeProblem, shortPath, externalDomains, linkCard, opensExternally, canAnnotateInPlannotator, THUMB_H, THUMB_W, audioProgress, baseName, buildFileBrowserRoots, buildRows, selectIn, claudeProjectDir, clock, coverPlan, coverRect, createParser, SLIM_SKIP_PERL, cursorProjectDir, detectAgent, editorLanguage, extractFlag, extractHtmlTitle, formatAudioTime, nextAudioRate, pdfPageCount, textFace, fileTypeLabel, keepExisting, hardPaths, markGone, markdownExcerpt, GONE, parseJson, parseSession, pickRow, piSessionDir, previewKind, previewSequence, safeSlice, sessionStartOf, sessionTitle, softPaths, stepKey } from "./model.js";
 
-import { ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
+import { AUDIENCES, KIND_FILTERS, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, pressSubtitle, removeArgs, savedKeys, splitFiles, targetKey } from "./artifact-index.js";
 import { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside } from "./artifact-search.js";
 import { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, rowSubtitle, shiftMonth, togglePick } from "./artifact-calendar.js";
 
@@ -652,6 +652,11 @@ for s; do [ -f "$s/$f" ] && [ -r "$s/$f" ] && { printf '\\036%s\\037' "$s"; cat 
 // "ok", then for each path its "mtime-size", the time in ms ("" when it is not on disk), NUL-ended. A bundle is a folder: its index.html's.
 const DISK_STAMPS = `# DISK_STAMPS
 perl -MTime::HiRes=stat -e 'print "ok\\0"; for (@ARGV) { my @s = stat(-d $_ ? "$_/index.html" : $_); print((@s ? int($s[9] * 1000) . "-$s[7]" : -e $_ ? "0-0" : ""), "\\0") }' -- "$@"`;
+// One project's file, then those of the other projects that may hold a Press edition about every project (artifact-index.js).
+const READ_PROJECT_AND_PRESS = `# READ_PROJECTS and Press
+cd "$1" 2>/dev/null || exit 0; f=$2; own=$3
+show() { [ -f "$1/$f" ] && [ -r "$1/$f" ] && { printf '\\036%s\\037' "$1"; cat "$1/$f"; }; }
+show "$own"; grep -lE '"(front-page|weekly)"' */"$f" 2>/dev/null | while IFS= read -r p; do s=\${p%%/*}; [ "$s" = "$own" ] || show "$s"; done; exit 0`;
 const CATALOG_MS = 60000, ON_DISK_MS = 30000;
 const NEXUS_WAIT = 20000;
 // The Project list draws this many rows at first, and as many more each time it is scrolled near its end.
@@ -1855,8 +1860,9 @@ export default class Mentions extends View {
 
   projectName(slug) { return this.catalog.find((p) => p.slug === slug)?.name ?? slug; }
 
-  async readProjects(file, slugs = []) {
-    const r = await sh(READ_PROJECTS, [`${home()}/.projects`, file, ...slugs]);
+  // Every project's file, or one project's with the Press editions kept elsewhere.
+  async readProjects(file, slug = null) {
+    const r = await sh(slug ? READ_PROJECT_AND_PRESS : READ_PROJECTS, [`${home()}/.projects`, file, ...(slug ? [slug] : [])]);
     if (r.code !== 0) throw new Error(r.stderr.trim() || "Cannot read ~/.projects.");
     return r.stdout;
   }
@@ -1884,13 +1890,13 @@ export default class Mentions extends View {
     }
     this.followProject();
     const slug = this.at.slug, was = this.index;
-    const raw = await this.readProjects("artifacts/index.json", slug ? [slug] : []);
+    const raw = await this.readProjects("artifacts/index.json", slug);
     if (this.closed) return;
     // The terminal moved to another project meanwhile: that one is read instead.
     if (this.at.slug !== slug) { this.readProjectAgain = true; return; }
     const same = was.loaded && was.slug === slug && was.raw === raw;
     if (same && Date.now() - was.checkedAt < ON_DISK_MS) return;
-    const { artifacts, problems } = same ? was : mergeIndexes(splitFiles(raw));
+    const { artifacts, problems } = same ? was : mergeIndexes(splitFiles(raw), slug);
     const checked = await this.onDisk(artifacts);
     if (this.closed) return;
     if (this.at.slug !== slug) { this.readProjectAgain = true; return; }
@@ -1919,7 +1925,8 @@ export default class Mentions extends View {
     });
   }
 
-  // Another project's artifacts never show under this one's name.
+  // Another project's artifacts never show under this one's name. The Press editions about every project are here too, marked by
+  // their own project; buildProjectRows shows them only under Press.
   projectArtifacts() { return this.index.slug === this.at.slug ? this.index.artifacts : NO_ARTIFACTS; }
 
   // The Project rows for the filters as they stand; rebuilt when the index or a filter changes, and each minute for the ages.
@@ -1927,7 +1934,7 @@ export default class Mentions extends View {
     const artifacts = this.projectArtifacts(), rev = this.insideRev;
     const ui = this.pui, minute = Math.floor(Date.now() / 60000), m = this.projectMemo;
     if (m && m.artifacts === artifacts && m.ui === ui && m.minute === minute && m.rev === rev) return m.v;
-    const base = buildProjectRows(artifacts, ui, Date.now(), this.inside);
+    const base = buildProjectRows(artifacts, ui, Date.now(), this.inside, this.at.slug);
     const cur = base.rows.find((r) => r.id === ui.sel) ?? base.rows[0] ?? null;
     const v = { ...base, view: "project", cur, detail: cur, selId: cur?.id ?? null, empty: !base.rows.length };
     this.projectMemo = { artifacts, ui, minute, rev, v };
@@ -1940,7 +1947,8 @@ export default class Mentions extends View {
   calendarView() {
     const base = this.projectView(), cal = this.cal, today = dayOf(Date.now()), m = this.calendarMemo, split = this.splitView();
     if (m && m.split === split && m.base === base && m.cal === cal && m.today === today) return m.v;
-    const c = buildCalendar(base.rows, cal, { projectName: this.at.slug ? null : (slug) => this.projectName(slug), unfold: Boolean(this.pui.q.trim()) });
+    const c = buildCalendar(base.rows, cal, { projectName: this.at.slug ? null : (slug) => this.projectName(slug), unfold: Boolean(this.pui.q.trim()),
+      pressLine: this.pui.kind === "press" ? (r) => this.pressLine(r) : null });
     // A preview may have stepped on to another artifact since the line was chosen: the artifact wins.
     const at = c.entries.find((e) => e.id === cal.sel && (e.isHeader || e.row.id === base.selId));
     const selected = c.entries.find((e) => e.row && e.row.id === this.pui.sel);
@@ -3102,6 +3110,9 @@ export default class Mentions extends View {
     else if (this.inProject() && c.startsWith("filter:")) {
       this.projectInput.set_value(c.slice(7));
       this.setProjectUI({ q: c.slice(7) }, cx);
+    } else if (c.startsWith("kind:")) {
+      this.setScope("project", cx);
+      this.setProjectUI({ kind: c.slice(5) }, cx);
     } else if (/^calendar:\d{4}-(\d{2}-\d{2}|W\d{2})$/.test(c)) {
       // As a click on that day or week.
       this.setScope("project", cx);
@@ -3327,7 +3338,7 @@ export default class Mentions extends View {
   // A row of filter pills, one lit; pressing the lit one goes back to All.
   pills(t, id, cell, items, value, counts, pick) {
     return h_flex().id(id).flex_none().flex_wrap().items_center().gap(4).px(12).pt(6).pb(4)
-      .children(items.map(({ id, label: name }) => {
+      .children(items.map(({ id, label: name, tip }) => {
         const active = value === id;
         const n = counts[id] ?? 0;
         const isAll = id === "all";
@@ -3343,6 +3354,7 @@ export default class Mentions extends View {
             this.listFocus.focus();
             pick(active && !isAll ? "all" : id, cx);
           })
+          .when(Boolean(tip), (el) => el.tooltip(tip))
           .child(div().flex_none().child(name));
         if (n > 0 && (isAll || active)) {
           pill.child(mono(div().flex_none().text_size(TEXT.micro).text_color(active ? alpha(t.foreground, "bf") : t.dim).child(String(n))));
@@ -3377,6 +3389,8 @@ export default class Mentions extends View {
         .child(label(`#${name}`))
         .child(count(t, n))));
   }
+
+  pressLine(r) { return pressSubtitle(r, this.projectName(r.artifact.project)); }
 
   // Where a List or Calendar line points, and its board card, which the line itself leaves out.
   rowTip(r) {
@@ -3414,7 +3428,7 @@ export default class Mentions extends View {
         .child(h_flex().relative().h(18).flex_none().min_w(split ? 64 : 0).items_center().justify_end()
           .child(age.opacity(offer ? 0 : 1))
           .when(offer, (el) => el.child(this.rowActions(r, `m-list-${r.id}`, (cx) => this.pick(r, cx), t)))))
-      .child(label(rowSubtitle(r, { project: this.at.slug ? null : this.projectName(a.project) })).text_size(TEXT.label).text_color(t.dim).tooltip(this.rowTip(r)))
+      .child(label(v.kind === "press" ? this.pressLine(r) : rowSubtitle(r, { project: this.at.slug ? null : this.projectName(a.project) })).text_size(TEXT.label).text_color(t.dim).tooltip(this.rowTip(r)))
       .when(Boolean(match), (el) => el.child(match));
   }
 
@@ -3462,9 +3476,9 @@ export default class Mentions extends View {
         .when(Boolean(match), (el) => el.child(match))
         .when(Boolean(a.summary) && !match, (el) => el.child(line(div()).max_h(30).overflow_hidden().whitespace_normal().line_height("15px").text_color(t.muted).child(a.summary)))
         .child(h_flex().min_w(0).gap(6).items_center().overflow_hidden()
-          .child(badge(t, undefined, r.kindLabel))
+          .child(badge(t, undefined, v.kind === "press" ? r.edition ?? this.projectName(a.project) : r.kindLabel))
           .when(a.audience === "internal", (el) => el.child(badge(t, undefined, "Internal")))
-          .when(!this.at.slug, (el) => el.child(line(label(this.projectName(a.project)))))
+          .when(!this.at.slug && v.kind !== "press", (el) => el.child(line(label(this.projectName(a.project)))))
           .when(Boolean(a.cardId), (el) => el.child(mono(line(label(shortCard(a.cardId))).text_size(TEXT.micro)).tooltip(a.cardId))))
         .when(a.tags.length > 0, (el) => el.child(line(label(a.tags.map((x) => `#${x}`).join("  "))))));
   }
@@ -3477,17 +3491,21 @@ export default class Mentions extends View {
   }
 
   projectEmpty(v, t) {
-    const slug = this.at.slug, bad = this.index.problems[0];
+    const slug = this.at.slug, bad = this.problemsHere()[0], ui = this.pui;
     if (!this.index.loaded || this.index.slug !== slug) return emptyState(t, { icon: "refresh-cw", title: "Reading artifacts\u2026", help: "" });
     if (this.searching && this.pui.q.trim()) return emptyState(t, { icon: "search", title: "Searching inside files\u2026", help: "" });
     if (v.hidden > 0) return emptyState(t, { icon: "bookmark", title: "Nothing for you here", help: v.hidden === 1 ? "1 internal artifact is hidden." : `${v.hidden} internal artifacts are hidden.` },
       button(t, "m-project-everyone", { variant: "outline", text: "Show all", surface: "card", act: (cx) => this.setProjectUI({ audience: "all" }, cx) }));
+    if (ui.kind === "press" && !ui.q.trim() && !ui.tag && !ui.pinned && !bad) return emptyState(t, { icon: "file-text", title: "No Press editions yet", help: "Daily reports, Front Pages and Weekly Editions show up here." });
     if (v.total > 0) return emptyState(t, { icon: "search", title: "Nothing matches these filters", help: "Clear them to see everything." },
       button(t, "m-project-reset", { variant: "outline", text: "Clear filters", surface: "card", act: (cx) => { this.projectInput.set_value(""); this.setProjectUI({ ...freshProjectUI(), audience: this.pui.audience }, cx); } }));
     if (bad) return emptyState(t, { icon: "file", title: "Can't read the artifact index", help: this.indexProblem(bad), detail: `~/.projects/${bad.slug}/artifacts/index.json` });
     return emptyState(t, { icon: "bookmark", title: "No saved artifacts yet", help: "Save a file or link from the Session tab, or add one with nexus:", detail: `nexus artifact add ${slug ?? "<project>"} <path|url>` },
       button(t, "m-project-session", { variant: "outline", text: "Open Session", surface: "card", act: (cx) => this.setScope("session", cx) }));
   }
+
+  // Another project's bad index matters here only to Press, which reads it too.
+  problemsHere() { return this.index.problems.filter((p) => !this.at.slug || p.slug === this.at.slug || this.pui.kind === "press"); }
 
   indexProblem({ problem }) {
     return problem === "version" ? "It was written by a newer nexus than this panel knows." : "The file isn't a valid index. nexus will say what's wrong with it.";
@@ -3643,7 +3661,7 @@ export default class Mentions extends View {
 
   // What the list leaves out: projects whose index can't be read, and files a search couldn't look into.
   indexProblems(v, t) {
-    const notes = (v.empty && !v.total ? [] : this.index.problems).map((p) => `${this.projectName(p.slug)} is left out. ${this.indexProblem(p)}`);
+    const notes = (v.empty && !v.total ? [] : this.problemsHere()).map((p) => `${this.projectName(p.slug)} is left out. ${this.indexProblem(p)}`);
     const unread = this.pui.q.trim() ? this.projectArtifacts().filter((a) => insideOf(this.inside, a)?.unread).length : 0;
     if (unread) notes.push(`${unread} ${unread === 1 ? "file" : "files"} couldn't be searched inside, only by title and details.`);
     return notes.map((s) => div().flex_none().px(8).py(6).text_size(TEXT.label).text_color(t.dim).whitespace_normal().child(s));
@@ -3654,7 +3672,7 @@ export default class Mentions extends View {
     const rows = v.rows.slice(0, this.projectRows), more = v.rows.length - rows.length;
     return v_flex().flex_1().min_h(0).w_full()
       .child(h_flex().flex_none().w_full().items_start()
-        .child(this.pills(t, "m-kinds", "m-kind", ARTIFACT_KINDS, v.kind, v.counts, (kind, cx) => this.setProjectUI({ kind }, cx)).flex_1().min_w(0))
+        .child(this.pills(t, "m-kinds", "m-kind", KIND_FILTERS, v.kind, v.counts, (kind, cx) => this.setProjectUI({ kind }, cx)).flex_1().min_w(0))
         .child(div().flex_none().pt(6).pr(12).child(this.audienceSwitch(t))))
       .when(this.pui.tagsOpen || Boolean(this.pui.tag), (el) => el.child(this.tagBar(v, t)))
       .child(this.projectLayout === "calendar" && v.total > 0 ? this.calendarPage(v, t) : v_flex().id(cards ? "m-project-grid" : "m-project-list").flex_1().min_h(0).w_full().px(cards ? 10 : 6).py(4).gap(cards ? 8 : 1).overflow_y_scrollbar().track_scroll(this.projectScroll)

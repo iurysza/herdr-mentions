@@ -29,4 +29,27 @@ for (const [d, n] of [[8, 3], [9, 1], [12, 5], [13, 2], [15, 1], [19, 4], [20, 2
 add(1, 12, "Sync queue handoff", "handoffs/sync-queue.md", { audience: "internal" });
 add(2, 14, "Cold start worker report", "crew/cold-start.md", { audience: "internal" });
 add(0, 0, "Imported sketch", "imported.md", { undated: true });
+// Press: each report covers one day and is written the next morning.
+const root = path.join(dir, "../.."), journal = path.join(root, "_journal"), editions = [];
+const dayKey = (days) => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+const page = (file, kicker, headline) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `<!doctype html><meta charset="utf-8"><title>${kicker}</title><style>:root{color-scheme:light dark}body{max-width:620px;margin:0 auto;padding:48px 32px;font:17px/1.6 Georgia,serif;background:light-dark(#fbfaf7,#171716);color:light-dark(#22211f,#e6e3dc)}small{font:13px system-ui;opacity:.65}h1{font-size:36px;line-height:1.15;margin:8px 0 20px}hr{border:0;border-top:1px solid;opacity:.2;margin:28px 0}</style><small>${kicker}</small><h1>${headline}</h1><p>The offline queue now survives a restart, and every event replays once, in order.</p><hr><h2>Shipped</h2><p>Cold start is 180 ms faster on the slowest test phone.</p><h2>Next</h2><p>Push notifications wait for a decision on quiet hours.</p>`);
+};
+const edition = (list, project, title, file, tags, days, summary) => {
+  page(file, title, summary);
+  const at = ago(days, 6);
+  list.push({ id: `art_${(0x1000 + items.length + editions.length).toString(16).padStart(8, "0")}`, project, title, kind: "report", source: "file", path: file, relPath: null, url: null, previewMode: "browser",
+    exists: true, bytes: 100, tags, summary, pinned: false, cardId: null, taskId: null, author: "press", sessionId: null, createdAt: at, updatedAt: at });
+};
+const news = ["The offline queue survives a restart", "Cold start drops by 180 ms", "Two crash fixes reach the beta", "Quiet hours need a decision", "Release checklist is ready"];
+news.forEach((headline, i) => {
+  const day = dayKey(i + 1);
+  edition(items, "beacon-app", `Daily Report ${day}`, path.join(root, "beacon-app/journal", `${day}.html`), ["press"], i, headline);
+  edition(editions, "_journal", `Front Page ${day}`, path.join(journal, "front-page", `${day}.html`), ["press", "front-page"], i, `${headline}, and three more projects moved`);
+});
+const sunday = now.getDay() || 7, thursday = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() - sunday - 3)), week = `${thursday.getUTCFullYear()}-W${String(Math.ceil(((thursday - Date.UTC(thursday.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7)).padStart(2, "0")}`; // of last week's Thursday
+edition(editions, "_journal", `Weekly Edition ${week}`, path.join(journal, "weekly", `${week}.html`), ["press", "weekly"], sunday - 1, "A week of quieter, faster apps");
+fs.mkdirSync(path.join(journal, "artifacts"), { recursive: true });
+fs.writeFileSync(path.join(journal, "artifacts/index.json"), JSON.stringify({ schemaVersion: 1, project: "_journal", updatedAt: ago(0, 0), artifacts: editions }, null, 2));
 fs.writeFileSync(path.join(dir, "index.json"), JSON.stringify({ schemaVersion: 1, project: "beacon-app", updatedAt: ago(0, 0), artifacts: items }, null, 2));

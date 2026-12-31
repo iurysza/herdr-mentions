@@ -28,7 +28,7 @@ const model = (() => {
 // artifact-index.js as main.js imports it, in a scope of its own over the same model.
 const saved = new Function("model", `const { ageOf, artifactCategory, baseName, fileTypeLabel, linkCard, parseJson, previewKind, safeRange } = model;
 ${strip("artifact-search.js")}
-${strip("artifact-index.js")}; return { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside, ARTIFACT_KINDS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
+${strip("artifact-index.js")}; return { INSIDE_FILE_MAX, INSIDE_TOTAL_MAX, READ_INSIDE, insideDoc, insideOf, insideSnippet, nextInside, splitInside, KIND_FILTERS, AUDIENCES, PROJECT_LAYOUTS, addArgs, buildProjectRows, canSaveRow, detectProject, freshProjectUI, mergeIndexes, nexusError, nextLayout, parseCatalog, pinArgs, pressSubtitle, removeArgs, savedKeys, splitFiles, targetKey };`)(model);
 const calendar = new Function("model", `const { baseName, clock, safeSlice } = model;
 ${strip("artifact-calendar.js")}; return { WEEKDAYS, buildCalendar, dayOf, dayTitle, freshCalendar, monthOf, monthTitle, rowSubtitle, shiftMonth, togglePick };`)(model);
 // How a page opens: Zen Browser first, then plain open.
@@ -1931,6 +1931,47 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       focus.labels = { project: "quiet" };
       await reload();
       assert.ok(words().includes("Nothing for you here"));
+    });
+  });
+
+  await check("Press: this project's reports with everyone's editions in every layout, on the day they cover; a click previews one", async () => {
+    const press = (n, name, o) => rec(n, { path: `/none/${name}.html`, previewMode: "browser", tags: ["press"], createdAt: "2026-12-24T06:45:00Z", updatedAt: "2026-12-24T06:45:00Z", ...o });
+    const files = { app: indexText(rec(1), press(2, "2026-12-23", { title: "Daily" })), _journal: indexText(press(3, "front-page/2026-12-23", { title: "Everyone", tags: ["press", "front-page"], summary: "Headline" })),
+      other: indexText(press(4, "other/2026-12-23", { title: "Theirs" }), rec(5, { title: "Private" })) };
+    await projectView(files, async ({ mod, cx, names, at: focus, reload }) => {
+      Object.assign(mod, { cacheArtifacts() {}, browserOpen() {}, browserPause() {} });
+      const words = () => texts(mod.render(cx)), press = (id) => findId(mod.render(cx), id).ops.on_click({ click_count: 1 }, cx);
+      assert.deepEqual(names().sort(), ["Daily", "Doc 1"], "All stays this project's own");
+      press("m-kind-press");
+      mod.setCalendar({ month: "2026-12", pick: "2026-12-23" }, cx);
+      for (const layout of ["cards", "list", "calendar"]) {
+        mod.setProjectLayout(layout, cx);
+        assert.deepEqual(names(), ["Everyone", "Daily"], layout);
+        const w = words();
+        assert.ok(layout === "cards" ? w.includes("Front Page") && w.includes("APP") : w.includes("Front Page \u00b7 Headline") && w.includes("APP"), `${layout} ${JSON.stringify(w)}`);
+      }
+      assert.deepEqual(plain(mod.calendarView().cal.entries.map((e) => e.title)), ["Press", "Everyone", "Daily"]);
+      for (const a of mod.index.artifacts) a.exists = true;
+      mod.projectMemo = null;
+      mod.panelWidth = 1000;
+      press("m-saved-app|art_00000002".replace("m-saved-", "m-cal-press:"));
+      assert.equal(mod.previewItem?.name, "Daily");
+      mod.setProjectLayout("list", cx);
+      press("m-saved-_journal|art_00000003");
+      assert.equal(mod.previewItem?.name, "Everyone");
+      press("m-kind-press");
+      assert.equal(mod.pui.kind, "all", "a second press goes back to All");
+      mod.command("kind:press", cx);
+      assert.deepEqual(names(), ["Everyone", "Daily"], "a script can open it");
+      mod.closePreview(cx);
+      focus.labels = {};
+      await reload();
+      mod.setProjectUI({ kind: "press" }, cx);
+      assert.deepEqual(names().sort(), ["Daily", "Everyone", "Theirs"], "with no project, every report");
+    });
+    await projectView({ app: indexText(rec(1)) }, async ({ mod, cx }) => {
+      mod.setProjectUI({ kind: "press" }, cx);
+      for (const layout of ["cards", "list", "calendar"]) { mod.setProjectLayout(layout, cx); assert.ok(texts(mod.render(cx)).includes("No Press editions yet"), layout); }
     });
   });
 

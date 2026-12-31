@@ -125,6 +125,17 @@ check("without a card or a run ID, the folder a run wrote to bundles its files; 
   assert.ok(!m.buildCalendar(rowsOf(at("a/x.md", "One"), { ...at("b/x.md", "Two") }), m.freshCalendar(), { now: NOW }).entries.some((e) => e.type === "bundle"));
 });
 
+check("a Press report stands on the day it covers, not the day it was written; without a day it stays where it was", () => {
+  const press = (title, name, o) => rec(title, local("2026-12-24", 6, 45), { path: `/h/.projects/app/journal/${name}.html`, tags: ["press"], taskId: "tsk_1", updatedAt: local("2026-12-25"), ...o });
+  const items = [press("Daily", "2026-12-23"), press("Front", "2026-12-23", { tags: ["press", "front-page"] }), press("Week", "2026-W52"), press("Essay", "essay"), rec("Note", local("2026-12-24"))];
+  const days = Object.fromEntries(cal(items).weeks.flatMap((w) => w.days).map((d) => [d.day, d.count]));
+  assert.deepEqual(["2026-12-23", "2026-12-24", "2026-12-25", "2026-12-27"].map((d) => days[d]), [2, 2, 1, 1]);
+  const wed = cal(items, { pick: "2026-12-23" }, { pressLine: (r) => r.edition ?? "App" });
+  assert.deepEqual(lines(wed), ["Press", "  Daily", "  Front"], "each on its own line, never bundled");
+  assert.deepEqual(wed.entries.slice(1).map((e) => [e.sub, e.when]), [["App", "Dec 23"], ["Front Page", "Dec 23"]], "a day, not a made-up time");
+  assert.deepEqual(names(cal(items, { pick: "2026-12-24" })).sort(), ["Essay", "Note"]);
+});
+
 check("rows say where they come from and what they are", () => {
   const src = (o) => m.sourceCrumbs({ project: "app", url: null, path: "", ...o });
   assert.deepEqual(src({ path: "/h/.projects/app/artifacts/browser-10x/decision-room/a.md" }), ["Browser 10x", "Decision room"]);

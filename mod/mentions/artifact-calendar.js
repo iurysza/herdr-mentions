@@ -1,6 +1,7 @@
 // The Project scope's Calendar, the logic with no Herdr in it: which day an artifact was created and modified, the month grid
 // with its ISO weeks and activity dots, and the period's artifacts as sections, bundles and rows. Modelled on Iury's Obsidian
-// notes-calendar 1.5.0. Dates come from the index's createdAt and updatedAt only, never from a file's own times.
+// notes-calendar 1.5.0. Dates come from the index's createdAt and updatedAt only, never from a file's own times. A Press report
+// is the exception: it stands on the day it covers (`covered`, from artifact-index.js), not the morning after, when it was written.
 //
 // Days, weeks and months are named "2026-12-29", "2026-W53" and "2026-12". A day is the local one; stepping from day to day is
 // done in UTC, where every day has 24 hours.
@@ -219,23 +220,25 @@ export function kindSummary(items) {
 
 // ---- the view ----
 
-const SECTIONS = [["created", "Created"], ["modified", "Modified"]];
+const SECTIONS = [["press", "Press"], ["created", "Created"], ["modified", "Modified"]];
 
 /**
  * The Calendar for the artifact rows the filters leave (`buildProjectRows`).
  * `weeks` is the grid. `entries` is the list under it, flat and in screen order, as stepKey walks it: a section, a bundle, or an
  * item that carries its artifact row. An empty section is left out. `opened` says which folds are open, `undated` counts the rows
  * with no valid date, `latest` is the last day with any activity. `projectName` names each line's project; leave it out when only
- * one project shows.
+ * one project shows. `pressLine` words the line under a Press report, when only those show.
  */
-export function buildCalendar(rows, cal, { now = Date.now(), projectName = null, unfold = false } = {}) {
+export function buildCalendar(rows, cal, { now = Date.now(), projectName = null, unfold = false, pressLine = null } = {}) {
   const today = dayOf(now), month = cal.month ?? monthOf(today), shown = inPeriod({ month, pick: cal.pick });
-  const perDay = new Map(), peaks = new Map(), found = { created: [], modified: [] }, inView = new Set();
+  const perDay = new Map(), peaks = new Map(), found = { press: [], created: [], modified: [] }, inView = new Set();
   let undated = 0;
   for (const row of rows) {
     const created = stampMs(row.artifact.createdAt), updated = stampMs(row.artifact.updatedAt);
-    const at = { created, modified: updated !== null && (created === null || Math.abs(updated - created) >= SAME_SAVE_MS) ? updated : null };
-    if (at.created === null && at.modified === null) { undated++; continue; }
+    const press = stampMs(row.covered);
+    const at = press !== null ? { press, created: null, modified: null }
+      : { press, created, modified: updated !== null && (created === null || Math.abs(updated - created) >= SAME_SAVE_MS) ? updated : null };
+    if (at.press === null && at.created === null && at.modified === null) { undated++; continue; }
     const title = displayTitle(row.name), days = new Set();
     for (const [section] of SECTIONS) {
       if (at[section] === null) continue;
@@ -260,7 +263,7 @@ export function buildCalendar(rows, cal, { now = Date.now(), projectName = null,
     }),
   }));
 
-  const single = Boolean(cal.pick) && !picked, when = (x) => single ? clock(x.at) : shortDay(x.day);
+  const single = Boolean(cal.pick) && !picked, when = (x) => single && x.row.covered === null ? clock(x.at) : shortDay(x.day);
   const entries = [], opened = {};
   for (const [section, name] of SECTIONS) {
     const items = found[section];
@@ -269,9 +272,11 @@ export function buildCalendar(rows, cal, { now = Date.now(), projectName = null,
     opened[id] = cal.open[id] ?? true;
     entries.push({ id, gid: id, type: "section", isHeader: true, depth: 0, parentId: null, isClosed: !opened[id], title: name, count: items.length });
     if (!opened[id]) continue;
-    for (const g of bundleItems(items)) {
+    // Each edition is a page of its own, whoever wrote it, and the rows come with the day's Front Page first.
+    const groups = section === "press" ? items.sort((a, b) => b.at - a.at).map((x) => ({ items: [x] })) : bundleItems(items);
+    for (const g of groups) {
       const lead = g.items[0], a = lead.row.artifact, project = projectName?.(a.project) ?? null;
-      const item = (x, parentId, depth, from) => ({ id: `${section}:${x.row.id}`, type: "item", isHeader: false, depth, parentId, row: x.row, title: x.title, sub: rowSubtitle(x.row, from), when: when(x), icon: kindIcon(x.row) });
+      const item = (x, parentId, depth, from) => ({ id: `${section}:${x.row.id}`, type: "item", isHeader: false, depth, parentId, row: x.row, title: x.title, sub: pressLine ? pressLine(x.row) : rowSubtitle(x.row, from), when: when(x), icon: kindIcon(x.row) });
       if (g.items.length === 1) { entries.push(item(lead, id, 1, { project })); continue; }
       const gid = `${section}:bundle:${g.key}`;
       opened[gid] = cal.open[gid] ?? unfold;

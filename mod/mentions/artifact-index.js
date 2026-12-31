@@ -16,14 +16,16 @@ export const ARTIFACT_KINDS = [
   { id: "link", label: "Links", one: "Link" },
   { id: "other", label: "Other", one: "Other" },
 ];
+/** The filter pills: the kinds, and Press after All. Press is a set of reports, not a kind a record can have. */
+export const KIND_FILTERS = [ARTIFACT_KINDS[0], { id: "press", label: "Press", tip: "Daily reports, Front Pages and Weekly Editions" }, ...ARTIFACT_KINDS.slice(1)];
 const KIND_IDS = new Set(ARTIFACT_KINDS.map((k) => k.id).filter((id) => id !== "all"));
 const kindName = (id) => ARTIFACT_KINDS.find((k) => k.id === id)?.one ?? "Other";
 
 const text = (v) => (typeof v === "string" && v.trim() ? v : null);
 const list = (v) => (Array.isArray(v) ? v : []);
 const isWeb = (url) => /^https?:\/\/[^/?#\s]/i.test(url ?? "");
-/** A project's folder name, safe as a path segment and as a CLI word. */
-export const isSlug = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
+/** A project's folder name (or the Press's own `_journal`), safe as a path segment and as a CLI word. */
+export const isSlug = (s) => typeof s === "string" && /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(s);
 
 /** How the Project scope draws its rows; the first is the default. */
 export const PROJECT_LAYOUTS = [{ key: "cards", label: "Cards" }, { key: "list", label: "List" }, { key: "calendar", label: "Calendar" }];
@@ -52,7 +54,7 @@ function record(raw, project) {
     previewMode: text(raw.previewMode) ?? "",
     exists: raw.exists !== false,
     tags: [...new Set(list(raw.tags).filter((x) => text(x)))],
-    summary: text(raw.summary), pinned: raw.pinned === true, cardId: text(raw.cardId),
+    summary: text(raw.summary), pinned: raw.pinned === true, cardId: text(raw.cardId), author: text(raw.author),
     taskId: text(raw.taskId), relPath: text(raw.relPath), sessionId: text(raw.sessionId), createdAt: text(raw.createdAt) ?? "",
     updatedAt: text(raw.updatedAt) ?? text(raw.createdAt) ?? "",
   };
@@ -78,12 +80,53 @@ export function sortArtifacts(items) {
   return [...items].sort((a, b) => Number(b.pinned) - Number(a.pinned) || at(b) - at(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-/** Several projects' files (`[{ slug, raw }]`) as one sorted list, with the ones that could not be read named in `problems`. */
-export function mergeIndexes(files) {
-  const artifacts = [], problems = [];
-  for (const { slug, raw } of files) {
+// ---- Press ----
+
+/** Where Press editions about every project may be kept, besides the project the Press is set to file them under. */
+const PRESS_DESKS = new Set(["_journal", "chief-bridge"]);
+
+/** A report the Press wrote: tagged "press", or registered by it (its first editions are tagged "journal", with "press" as author). */
+export const isPress = (a) => a.kind === "report" && (a.author === "press" || a.tags.includes("press") || a.tags.includes("front-page") || (a.tags.includes("weekly") && PRESS_DESKS.has(a.project)));
+/** An edition about every project, by name; null for one project's own report, and for what isn't Press. */
+export const editionOf = (a) => !isPress(a) ? null : a.tags.includes("front-page") ? "Front Page" : a.tags.includes("weekly") ? "Weekly" : null;
+
+const dayKey = (y, m, d) => { const at = new Date(Date.UTC(y, m - 1, d)); return at.getUTCMonth() === m - 1 && at.getUTCDate() === d ? at.toISOString().split("T")[0] : null; };
+// The last day or ISO week a text names; a week is its Sunday, the last day it covers.
+function dayIn(s) {
+  let day = null;
+  for (const m of String(s ?? "").matchAll(/(?:^|\D)(20\d{2})-(?:(\d{2})-(\d{2})|W(\d{2}))(?!\d)/g)) {
+    const y = Number(m[1]), week = Number(m[4]);
+    if (m[2]) day = dayKey(y, Number(m[2]), Number(m[3])) ?? day;
+    else if (week >= 1 && week <= 53) day = new Date(Date.UTC(y, 0, 4 + week * 7 - (new Date(Date.UTC(y, 0, 4)).getUTCDay() || 7))).toISOString().split("T")[0];
+  }
+  return day;
+}
+
+/** The day a Press report is about, "2026-12-28": from its tags, file name, title, then folders, innermost first. Null when none says. */
+export function coveredDay(a) {
+  if (!isPress(a)) return null;
+  const [file, ...folders] = (a.path ?? a.url ?? "").split("/").reverse();
+  for (const s of [...a.tags, file, a.title, ...folders]) { const day = dayIn(s); if (day) return day; }
+  return null;
+}
+
+/** The quiet line under a Press report: which edition or whose report it is, then its headline. */
+export const pressSubtitle = (r, project) => [r.edition ?? project, r.artifact.summary].filter(Boolean).join(" \u00b7 ");
+
+/**
+ * Several projects' files (`[{ slug, raw }]`) as one sorted list, with the ones that could not be read named in `problems`.
+ * With `home`, the other projects give only their Press editions about every project, each page once.
+ */
+export function mergeIndexes(files, home = null) {
+  const artifacts = [], problems = [], pages = new Set();
+  for (const { slug, raw } of home ? [...files].sort((a, b) => Number(b.slug === home) - Number(a.slug === home)) : files) {
     const r = parseArtifactIndex(raw, slug);
-    artifacts.push(...r.artifacts);
+    for (const a of r.artifacts) {
+      const page = a.url ?? a.path;
+      if (home && slug !== home && (!editionOf(a) || pages.has(page))) continue;
+      pages.add(page);
+      artifacts.push(a);
+    }
     if (r.problem && r.problem !== "missing") problems.push({ slug, problem: r.problem });
   }
   return { artifacts: sortArtifacts(artifacts), problems };
@@ -143,7 +186,7 @@ function rowOf(a) {
   return {
     ...base, id: `${a.project}|${a.id}`, fk: `artifact:${a.project}|${a.id}`, artifact: a, depth: 0, isHeader: false, isFolder: false,
     isImg: kind === "image", previewKind: kind, category: artifactCategory(base), typeLabel: fileTypeLabel(base),
-    kindLabel: kindName(a.kind), at: Date.parse(a.updatedAt), inside: null,
+    kindLabel: kindName(a.kind), at: Date.parse(a.updatedAt), inside: null, edition: editionOf(a), covered: coveredDay(a),
   };
 }
 
@@ -163,6 +206,14 @@ function metaOf(a) {
   return m;
 }
 
+/** Press rows: pinned, then the newest day covered, then the day's Front Page and Weekly before the projects' own. Else as they were. */
+const EDITIONS = ["Front Page", "Weekly", null];
+const editionDay = (r) => r.covered ?? r.artifact.updatedAt.split("T")[0];
+const byEdition = (a, b) => {
+  const x = editionDay(a), y = editionDay(b);
+  return Number(b.artifact.pinned) - Number(a.artifact.pinned) || (x < y ? 1 : x > y ? -1 : 0) || EDITIONS.indexOf(a.edition) - EDITIONS.indexOf(b.edition);
+};
+
 const RANK = { title: 0, record: 1, inside: 2 }, NO_DOCS = new Map();
 
 /**
@@ -171,8 +222,10 @@ const RANK = { title: 0, record: 1, inside: 2 }, NO_DOCS = new Map();
  * then the rest of the record, then files, each in the order given; a row found by its file has the words found only there in
  * `inside`. Each count is what its pill would show with the other filters kept. `total` is what the audience holds before the
  * other filters, and `hidden` how many internal artifacts pass them but not the audience.
+ * With `home`, artifacts of other projects are Press editions (`mergeIndexes`) and show only under Press, which lists the newest
+ * day covered first.
  */
-export function buildProjectRows(artifacts, { audience = "user", q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now(), docs = NO_DOCS) {
+export function buildProjectRows(artifacts, { audience = "user", q = "", kind = "all", tag = null, pinned = false } = {}, now = Date.now(), docs = NO_DOCS, home = null) {
   const words = searchWords(q), forUser = (a) => audience === "all" || a.audience !== "internal";
   // Each match, with the words only its file holds.
   const found = [];
@@ -183,19 +236,24 @@ export function buildProjectRows(artifacts, { audience = "user", q = "", kind = 
     const doc = insideOf(docs, a);
     if (doc && holdsAll(doc, inside)) found.push({ a, rank: RANK.inside, inside });
   }
-  const active = KIND_IDS.has(kind) ? kind : "all";
-  const inKind = (a) => active === "all" || a.kind === active, inTag = (a) => !tag || a.tags.includes(tag), inPin = (a) => !pinned || a.pinned;
-  const counts = Object.fromEntries(ARTIFACT_KINDS.map((k) => [k.id, 0])), tagCount = new Map(), ranks = [[], [], []];
+  const press = kind === "press", active = press || KIND_IDS.has(kind) ? kind : "all";
+  const mine = (a) => !home || a.project === home, here = (a) => press || mine(a);
+  const inKind = (a) => here(a) && (active === "all" || (press ? isPress(a) : a.kind === active)), inTag = (a) => !tag || a.tags.includes(tag), inPin = (a) => !pinned || a.pinned;
+  const counts = Object.fromEntries(KIND_FILTERS.map((k) => [k.id, 0])), tagCount = new Map(), ranks = [[], [], []];
   let hidden = 0;
   for (const { a, rank, inside } of found) {
     const passes = inKind(a) && inTag(a) && inPin(a);
     if (!forUser(a)) { if (passes) hidden++; continue; }
-    if (inTag(a) && inPin(a)) { counts.all++; counts[a.kind]++; }
+    if (inTag(a) && inPin(a)) {
+      if (mine(a)) { counts.all++; counts[a.kind]++; }
+      if (isPress(a)) counts.press++;
+    }
     if (inKind(a) && inPin(a)) for (const x of a.tags) tagCount.set(x, (tagCount.get(x) ?? 0) + 1);
     if (passes) ranks[rank].push(artifactRow(a, now, inside));
   }
   const tags = [...tagCount].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1));
-  const total = artifacts.reduce((n, a) => n + Number(forUser(a)), 0);
+  if (press) for (const rows of ranks) rows.sort(byEdition);
+  const total = artifacts.reduce((n, a) => n + Number(here(a) && forUser(a)), 0);
   return { rows: ranks.flat(), counts, tags, kind: active, total, hidden, filtered: Boolean(words.length || active !== "all" || tag || pinned) };
 }
 

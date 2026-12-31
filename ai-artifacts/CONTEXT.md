@@ -22,6 +22,10 @@ flowchart LR
 A file, bundle or link saved to a project, recorded in `~/.projects/<slug>/artifacts/index.json` by `nexus artifact`. It outlives the session it came from.
 _Avoid_: mention, bookmark
 
+**Press**:
+The reports the Press writes: a project's daily report, and the two **editions** about every project, **Front Page** (a day) and **Weekly** (an ISO week). Its **covered day** is the day it is about, not the morning it was written.
+_Avoid_: journal, news
+
 **Scope**:
 Which of the panel's two lists shows: **Project** (artifacts) or **Session** (mentions).
 _Avoid_: view, tab

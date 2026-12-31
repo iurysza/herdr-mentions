@@ -5,7 +5,7 @@ const path = require("node:path");
 
 const strip = (f) => fs.readFileSync(path.join(__dirname, f), "utf8").replace(/^import [^;]*;\r?\n/gm, "").replace(/^export (function|const) /gm, "$1 ");
 const m = new Function(`${strip("model.js")}\n${strip("artifact-search.js")}\n${strip("artifact-index.js")}
-return { parseArtifactIndex, sortArtifacts, mergeIndexes, splitFiles, parseCatalog, detectProject, buildProjectRows, artifactRow, canSaveRow, saveTitle, targetKey, savedKeys, addArgs, pinArgs, removeArgs, nexusError, ARTIFACT_KINDS, PROJECT_LAYOUTS, freshProjectUI, textFace, markdownExcerpt, diffLines, fileTypeLabel, canAnnotateInPlannotator, READ_INSIDE, INSIDE_FILE_MAX, nextInside, splitInside, insideDoc, insideOf, insideSnippet };`)();
+return { parseArtifactIndex, sortArtifacts, mergeIndexes, splitFiles, parseCatalog, detectProject, buildProjectRows, artifactRow, canSaveRow, saveTitle, targetKey, savedKeys, addArgs, pinArgs, removeArgs, nexusError, ARTIFACT_KINDS, KIND_FILTERS, isPress, editionOf, coveredDay, pressSubtitle, PROJECT_LAYOUTS, freshProjectUI, textFace, markdownExcerpt, diffLines, fileTypeLabel, canAnnotateInPlannotator, READ_INSIDE, INSIDE_FILE_MAX, nextInside, splitInside, insideDoc, insideOf, insideSnippet };`)();
 let passed = 0;
 const check = (name, fn) => { fn(); passed++; console.log("ok  " + name); };
 
@@ -91,6 +91,51 @@ check("kind, tag, pinned and search filters combine, and counts keep the other f
   assert.equal(m.buildProjectRows(items, { q: "nothing" }, 0).total, 4);
 });
 
+// ---- Press ----
+
+const J = "/h/.projects";
+const front = (n, day, o = {}) => rec(n, { title: `Front Page ${day}`, path: `${J}/_journal/front-page/${day}.html`, tags: ["press", "front-page"], ...o });
+const daily = (n, slug, day, o = {}) => rec(n, { title: `Journal ${day}`, path: `${J}/${slug}/journal/${day}.html`, tags: ["press"], ...o });
+
+check("Press is the reports the Press wrote, today's tags and its first editions' alike", () => {
+  const one = (o, project = "app") => m.parseArtifactIndex(file(rec(1, o)), project).artifacts[0];
+  for (const [o, press, edition] of [
+    [{ tags: ["press"] }, true, null], [{ tags: ["press", "front-page"] }, true, "Front Page"], [{ tags: ["press", "weekly"] }, true, "Weekly"],
+    [{ tags: ["journal"], author: "press" }, true, null], [{ tags: ["journal", "front-page"], author: "press" }, true, "Front Page"], [{ tags: ["journal", "weekly"], author: "press" }, true, "Weekly"],
+    [{ tags: ["journal"], author: "t3n1" }, false, null], [{ tags: ["weekly"] }, false, null], [{ tags: ["press"], kind: "media" }, false, null], [{}, false, null],
+  ]) assert.deepEqual([m.isPress(one(o)), m.editionOf(one(o))], [press, edition], JSON.stringify(o));
+  for (const slug of ["_journal", "chief-bridge"]) assert.equal(m.editionOf(one({ tags: ["weekly"] }, slug)), "Weekly");
+});
+
+check("the day a report covers: tags, file name, title, then folders; a week is its Sunday; none is null", () => {
+  const day = (o) => m.coveredDay(parse(rec(1, { title: "T", path: "/w/a.html", tags: ["press"], ...o })).artifacts[0]);
+  for (const [o, want] of [
+    [{ path: "/w/2026-12-28.html" }, "2026-12-28"], [{ path: "/w/2026-12-30/daily-2026-12-29.html" }, "2026-12-29"], [{ path: "/w/2026-12-30/index.html" }, "2026-12-30"],
+    [{ title: "Report 2026-12-27" }, "2026-12-27"], [{ tags: ["press", "2026-12-26"], path: "/w/2026-12-28.html" }, "2026-12-26"], [{ tags: ["press", "date:2026-12-26"] }, "2026-12-26"],
+    [{ path: "/w/weekly/2026-W53.html" }, "2027-01-03"], [{ path: "/w/weekly/2026-W01.html" }, "2026-01-04"], [{ path: "/w/2026-W60.html" }, null],
+    [{ path: "/w/2026-02-30.html" }, null], [{ path: "/w/12026-12-281.html" }, null], [{}, null], [{ tags: [], path: "/w/2026-12-28.html" }, null],
+  ]) assert.equal(day(o), want, JSON.stringify(o));
+});
+
+check("one project's Press holds its own reports and everyone's editions, once each; its other filters never see them", () => {
+  const files = [
+    { slug: "_journal", raw: file(front(1, "2026-12-28"), front(2, "2026-12-27")) },
+    { slug: "app", raw: file(daily(3, "app", "2026-12-28", { updatedAt: "2026-12-30T00:00:00Z" }), rec(4), front(5, "2026-12-28")) },
+    { slug: "chief-bridge", raw: file(rec(6, { title: "Weekly", path: `${J}/_journal/weekly/2026-W52.html`, tags: ["press", "weekly"] }), rec(7)) },
+    { slug: "other", raw: file(daily(8, "other", "2026-12-28")) }];
+  const { artifacts } = m.mergeIndexes(files, "app"), view = (ui) => m.buildProjectRows(artifacts, ui, 0, undefined, "app"), ids = (v) => v.rows.map((r) => r.artifact.id.at(-1)).join("");
+  const press = view({ kind: "press" });
+  assert.equal(ids(press), "5326", "the newest day covered first, its Front Page before the project's own; no other project's daily");
+  assert.deepEqual(press.rows.map((r) => m.pressSubtitle(r, "App")), ["Front Page", "App", "Front Page", "Weekly"]);
+  assert.equal(m.pressSubtitle({ ...press.rows[0], artifact: { ...press.rows[0].artifact, summary: "Headline" } }, "App"), "Front Page \u00b7 Headline");
+  assert.deepEqual([press.kind, press.total, press.counts.all, press.counts.report, press.counts.press], ["press", 5, 3, 3, 4]);
+  assert.deepEqual([ids(view({})).split("").sort().join(""), view({}).total], ["345", 3]);
+  assert.equal(view({ kind: "report", q: "weekly" }).rows.length, 0);
+  assert.equal(ids(view({ kind: "press", q: "weekly" })), "6");
+  assert.equal(m.buildProjectRows(m.mergeIndexes(files).artifacts, { kind: "press" }, 0).rows.length, 6, "with no project, every report");
+  assert.deepEqual(m.KIND_FILTERS.map((k) => k.id), ["all", "press", ...m.ARTIFACT_KINDS.slice(1).map((k) => k.id)]);
+});
+
 check("a terminal's project: its label, then its space, then the deepest folder", () => {
   const projects = m.parseCatalog([
     { slug: "a", raw: JSON.stringify({ name: "Alpha", folders: [{ path: "/dev/tools" }], herdr: { spaceName: "Alpha Space" } }) },
@@ -104,6 +149,7 @@ check("a terminal's project: its label, then its space, then the deepest folder"
   assert.equal(at({ cwd: "/h/.projects/c/artifacts" }), "c");
   assert.equal(at({ cwd: "/dev" }), null);
   assert.deepEqual(m.splitFiles("\x1ea\x1f{1}\n\x1e../b\x1fx\x1ec\x1f"), [{ slug: "a", raw: "{1}\n" }, { slug: "c", raw: "" }]);
+  assert.deepEqual(m.splitFiles("\x1e_journal\x1fx"), [{ slug: "_journal", raw: "x" }]);
 });
 
 check("what can be saved, its title, and the nexus words", () => {
