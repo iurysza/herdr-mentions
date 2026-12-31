@@ -1389,6 +1389,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
   const settle = async (tasks) => { for (let i = 0; i < tasks.length; i++) await tasks[i]; tasks.length = 0; };
 
   // A real ~/.projects in a temp home, read by the mod's real shell scripts; `nexus` is recorded and answered by `nexus`.
+  let failStamps = false; // the disk check can't run
   async function projectView(files, fn, { nexus = () => ({ code: 0, stdout: "{}", stderr: "" }), terminal = "t1", labels = { project: "app" } } = {}) {
     const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "artifacts-")));
     const at = { terminal, labels };
@@ -1405,6 +1406,7 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
         result: (cmd, args) => {
           if (cmd === "nexus") { ran.push(plain(args)); return nexus(args, { write, homeDir }); }
           if (cmd === "sh" && /# (READ_PROJECTS|DISK_STAMPS|EXCERPTS)/.test(args[1])) {
+            if (failStamps && args[1].includes("# DISK_STAMPS")) return { code: 1, stdout: "", stderr: "" };
             const r = require("node:child_process").spawnSync("sh", args, { encoding: "utf8" });
             return { code: r.status, stdout: r.stdout, stderr: r.stderr };
           }
@@ -1682,6 +1684,34 @@ setTimeout(() => process.stdout.write(JSON.stringify({ decision: ${JSON.stringif
       assert.equal(sent.at(-1).t, "pause");
       mod.key("1", cx);
       assert.equal(mod.previewItem, null);
+    });
+  });
+
+  await check("List split: refreshes leave an unchanged page alone, even when the disk check fails; an edited file reloads", async () => {
+    await projectView({ app: indexText() }, async ({ mod, cx, tasks, write, homeDir, reload }) => {
+      const file = path.join(homeDir, "page.html"), timers = [], opened = [];
+      fs.writeFileSync(file, "<p>one</p>");
+      const index = (summary) => write("app", indexText(rec(1, { path: file, previewMode: "html", summary })));
+      cx.timer.after = (_ms, fn) => timers.push(fn);
+      Object.assign(mod, { ensureBrowser: async () => true, browserSend: (m) => { if (m.t === "open") opened.push(m.url); }, panelWidth: 1400 });
+      const tick = async () => { mod.index.checkedAt = 0; await reload(); for (let i = 0; i < 3; i++) { mod.render(cx); timers.splice(0).forEach((fn) => fn(cx)); await settle(tasks); } };
+      index("first");
+      mod.setProjectLayout("list", cx);
+      await tick();
+      assert.deepEqual(plain(opened), [`file://${file}`]);
+      await tick();
+      index("only the index changed");
+      await tick();
+      assert.equal(opened.length, 1, "nothing changed on disk");
+      const stamp = mod.index.artifacts[0].stamp;
+      assert.ok(stamp);
+      failStamps = true;
+      try { index("the disk check fails"); await tick(); } finally { failStamps = false; }
+      assert.equal(mod.index.artifacts[0].stamp, stamp);
+      assert.equal(opened.length, 1, "a failed disk check isn't an edit");
+      fs.writeFileSync(file, "<p>two, longer</p>");
+      await tick();
+      assert.equal(opened.length, 2, "an edit reloads it");
     });
   });
 

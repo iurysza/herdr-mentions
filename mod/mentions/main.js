@@ -1904,7 +1904,7 @@ export default class Mentions extends View {
   }
 
   // `exists` in the index is from its last write, so ask the disk, and for each file's time and size (see thumbKey). What it
-  // can't answer keeps the recorded value.
+  // can't answer keeps the recorded value, and the last stamp read: losing it would look like an edit and reload an open page.
   async onDisk(artifacts) {
     const paths = [...new Set(artifacts.filter((a) => a.path).map((a) => a.path))], stamps = new Map();
     for (let i = 0; i < paths.length; i += 400) {
@@ -1912,8 +1912,9 @@ export default class Mentions extends View {
       const [ok, ...got] = (r?.code === 0 ? r.stdout : "").split("\0");
       if (ok === "ok") part.forEach((p, j) => stamps.set(p, got[j] ?? ""));
     }
+    const last = new Map(this.index.artifacts.filter((a) => a.path && a.stamp !== undefined).map((a) => [a.path, a.stamp]));
     return artifacts.map((a) => {
-      const stamp = a.path ? stamps.get(a.path) : undefined;
+      const stamp = a.path ? stamps.get(a.path) ?? last.get(a.path) : undefined;
       return stamp === undefined || (a.exists === Boolean(stamp) && a.stamp === stamp) ? a : { ...a, exists: Boolean(stamp), stamp };
     });
   }

@@ -31,6 +31,7 @@ const IDLE_EXIT_MS = 2 * 60 * 1000; // shut Chromium + daemon down after 2 min w
 const REDRAW_MS = 500; // ask Chrome for the page again if it may have changed and no frame came for this long
 const PASSIVE_MIN_MS = 250; // a page that animates by itself (e.g. a spinner) is drawn at ~4 fps instead of 60 fps
 const ACTIVE_WINDOW_MS = 240; // full frame rate while user is scrolling/dragging/typing
+const LOADING_SHOW_MS = 120; // a page that only changes its own address (#hash, history.replaceState) "loads" for ~1 ms: no bar
 const JPEG_QUALITY = 90;
 const FRAME_RING = 6;
 // Only for profiles that are thrown away: never ask macOS for a keychain (where HOME has none, Chrome shows a system dialog).
@@ -495,6 +496,9 @@ class BrowserView {
     this.heldTimer = null;
     this.redrawTimer = null;
     this.resizeTimer = null;
+    this.loadingTimer = null;
+    this.loading = false; // what the panel was last told
+    this.mainFrame = null;
     this.navSeq = 0;
     this.backFloor = 0;
     this.pendingFloor = false;
@@ -513,6 +517,18 @@ class BrowserView {
       return;
     }
     this.sock.write(JSON.stringify(obj) + "\n");
+  }
+
+  // The page's own loads show the bar once they last; `now` is for an open, which the panel is already waiting on.
+  setLoading(on, now = false) {
+    clearTimeout(this.loadingTimer);
+    if (on && !now) {
+      if (!this.loading) this.loadingTimer = setTimeout(() => this.setLoading(true, true), LOADING_SHOW_MS);
+      return;
+    }
+    if (!on && !this.loading) return;
+    this.loading = on;
+    this.emit({ t: "loading", on });
   }
 
   send(method, params = {}) {
@@ -542,6 +558,7 @@ class BrowserView {
       id = created.id;
     }
     this.targetId = id;
+    this.mainFrame = id; // a tab's top frame has the tab's id
     const ws = new WebSocket(`ws://127.0.0.1:${CDP_PORT}/devtools/page/${id}`);
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("page ws failed")); });
     if (this.closed) { ws.close(); return; }
@@ -625,6 +642,8 @@ class BrowserView {
 
   async pauseStream() {
     this.paused = true;
+    this.loading = false; // the panel drops its bar when it pauses
+    clearTimeout(this.loadingTimer);
     clearTimeout(this.redrawTimer);
     clearTimeout(this.resizeTimer);
     // Close the page target immediately so its renderer (~200MB) and any JS/CSS timers drop to 0% CPU right away.
@@ -673,7 +692,7 @@ class BrowserView {
     this.lastInteractionAt = Date.now();
     this.paused = false;
     clearTimeout(idleTimer);
-    this.emit({ t: "loading", on: true });
+    this.setLoading(true, true);
     await this.ensureTarget();
     if (this.closed || seq !== this.navSeq) return;
     await this.applyMetrics();
@@ -684,7 +703,7 @@ class BrowserView {
     if (nav?.errorText) {
       this.pendingFloor = false;
       this.emit({ t: "error", message: `Failed to load page (${nav.errorText}).` });
-      this.emit({ t: "loading", on: false });
+      this.setLoading(false);
       return;
     }
     this.url = url;
@@ -811,8 +830,12 @@ class BrowserView {
       else this.ackTimer ??= setTimeout(() => this.flushAcks(), PASSIVE_MIN_MS);
       this.onFrame(p.data);
     } else if (m.method === "Page.frameStartedLoading") {
-      this.emit({ t: "loading", on: true });
+      if (p.frameId === this.mainFrame) this.setLoading(true);
+    } else if (m.method === "Page.frameStoppedLoading") {
+      // The only end a change of address within the page has: it fires no load event.
+      if (p.frameId === this.mainFrame) this.setLoading(false);
     } else if (m.method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.mainFrame = p.frame.id;
       this.url = p.frame.url;
       this.markActive();
       this.sendNavState();
@@ -820,7 +843,7 @@ class BrowserView {
       this.sendNavState();
       this.markActive(true);
     } else if (m.method === "Page.loadEventFired") {
-      this.emit({ t: "loading", on: false });
+      this.setLoading(false);
       this.sendNavState();
       this.markActive(true);
     } else if (m.method === "Page.windowOpen" && p?.url && /^https?:|^file:/i.test(p.url)) {
@@ -938,6 +961,7 @@ class BrowserView {
   close() {
     this.closed = true;
     clearInterval(this.heartbeat);
+    clearTimeout(this.loadingTimer);
     clearTimeout(this.heldTimer);
     clearTimeout(this.ackTimer);
     clearTimeout(this.redrawTimer);
